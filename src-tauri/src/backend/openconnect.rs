@@ -244,7 +244,7 @@ impl OpenConnectDesktopBackend {
     <os>{os_name}</os>\n\
     <arch>{arch}</arch>\n\
     <host-name>{host_name}</host-name>\n\
-    <client-version>GPClient Open 1.0.1</client-version>\n\
+    <client-version>GPClient Open 1.0.2</client-version>\n\
   </host-info>\n\
 </hip-report>"
         );
@@ -443,7 +443,7 @@ impl OpenConnectDesktopBackend {
         }
 
         // Capture available gateways listed by portal before the selection prompt:
-        //   GP-EXT-GW-GBZ (vpnextportal-gw-gbz.turkcell.com.tr) [priority 1]
+        //   GP-EXT-GW-A (gw-a.example.com) [priority 1]
         if !is_partial {
             if let Some(gw) = parse_gateway_entry(line) {
                 let mut rt = self.runtime.lock().unwrap();

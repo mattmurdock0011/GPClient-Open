@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { Dictionary } from "../i18n";
 import { PROTOCOL_OPTIONS, type SaveProfileInput, type VpnProfile, type VpnProtocol } from "../types/vpn";
 import { AppSelect } from "./AppSelect";
-import { IconClose } from "./Icons";
+import { IconClose, IconEye, IconEyeOff } from "./Icons";
 
 interface ProfileDialogProps {
   open: boolean;
@@ -30,6 +30,7 @@ export function ProfileDialog({
   const [authGroup, setAuthGroup] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [serverCertPin, setServerCertPin] = useState("");
   const [notes, setNotes] = useState("");
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -53,6 +54,7 @@ export function ProfileDialog({
     if (open) {
       setError(null);
       setPassword("");
+      setShowPassword(false);
       if (editing) {
         setName(editing.name);
         setProtocol(editing.protocol);
@@ -201,7 +203,9 @@ export function ProfileDialog({
 
           <div className="field-grid-2">
             <div className="field">
-              <label htmlFor="prof-username">{t.usernameLabel}</label>
+              <div className="field-label-row">
+                <label htmlFor="prof-username">{t.usernameLabel}</label>
+              </div>
               <input
                 id="prof-username"
                 type="text"
@@ -228,17 +232,28 @@ export function ProfileDialog({
                   </button>
                 )}
               </div>
-              <input
-                id="prof-password"
-                type="password"
-                className="text-input"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder={
-                  editing?.hasSavedPassword ? t.passwordPlaceholderSaved : t.passwordPlaceholderNew
-                }
-                autoComplete="current-password"
-              />
+              <div className="password-input-wrap">
+                <input
+                  id="prof-password"
+                  type={showPassword ? "text" : "password"}
+                  className="text-input has-trailing-btn"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder={
+                    editing?.hasSavedPassword ? t.passwordPlaceholderSaved : t.passwordPlaceholderNew
+                  }
+                  autoComplete="current-password"
+                />
+                <button
+                  type="button"
+                  className="input-trailing-btn"
+                  aria-label={showPassword ? dict.common.hidePassword : dict.common.showPassword}
+                  aria-pressed={showPassword}
+                  onClick={() => setShowPassword((prev) => !prev)}
+                >
+                  {showPassword ? <IconEyeOff /> : <IconEye />}
+                </button>
+              </div>
             </div>
           </div>
 

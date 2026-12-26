@@ -8,7 +8,7 @@ import {
   type VpnStatusSnapshot,
 } from "../types/vpn";
 import { AppSelect } from "./AppSelect";
-import { IconEdit, IconInfo, IconLock, IconPlus, IconStatusGlyph, IconTrash } from "./Icons";
+import { IconEdit, IconEye, IconEyeOff, IconInfo, IconLock, IconPlus, IconStatusGlyph, IconTrash } from "./Icons";
 
 interface ConnectViewProps {
   profiles: VpnProfile[];
@@ -58,6 +58,7 @@ export function ConnectView({
 }: ConnectViewProps) {
   const [search, setSearch] = useState("");
   const [oneTimePassword, setOneTimePassword] = useState("");
+  const [showQuickPassword, setShowQuickPassword] = useState(false);
   const [smsCode, setSmsCode] = useState("");
   const [selectedGateway, setSelectedGateway] = useState("");
   const [saveCertPin, setSaveCertPin] = useState(true);
@@ -351,19 +352,31 @@ export function ConnectView({
                 <label htmlFor="quick-connect-password">
                   {dict.connect.oneTimePasswordLabel} — {selectedProfile.name}
                 </label>
-                <input
-                  id="quick-connect-password"
-                  type="password"
-                  className="text-input"
-                  value={oneTimePassword}
-                  onChange={(e) => setOneTimePassword(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && oneTimePassword.length > 0) {
-                      void handlePrimaryAction();
-                    }
-                  }}
-                  autoComplete="current-password"
-                />
+                <div className="password-input-wrap">
+                  <input
+                    id="quick-connect-password"
+                    type={showQuickPassword ? "text" : "password"}
+                    className="text-input has-trailing-btn"
+                    value={oneTimePassword}
+                    placeholder={dict.connect.oneTimePasswordPlaceholder}
+                    onChange={(e) => setOneTimePassword(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && oneTimePassword.length > 0) {
+                        void handlePrimaryAction();
+                      }
+                    }}
+                    autoComplete="current-password"
+                  />
+                  <button
+                    type="button"
+                    className="input-trailing-btn"
+                    aria-label={showQuickPassword ? dict.common.hidePassword : dict.common.showPassword}
+                    aria-pressed={showQuickPassword}
+                    onClick={() => setShowQuickPassword((prev) => !prev)}
+                  >
+                    {showQuickPassword ? <IconEyeOff /> : <IconEye />}
+                  </button>
+                </div>
                 <span className="field-help">{dict.connect.oneTimePasswordHelp}</span>
               </div>
             </div>

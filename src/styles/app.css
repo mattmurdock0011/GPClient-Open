@@ -375,8 +375,8 @@
 /* Select & Inputs */
 .select-input,
 .text-input {
-  min-height: 36px;
-  padding: 6px 11px;
+  min-height: 38px;
+  padding: 7px 11px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-strong);
   background-color: var(--bg-input);
@@ -394,8 +394,36 @@
   width: 100%;
 }
 
-.text-input.mono {
-  font-family: var(--font-mono);
+.text-input.has-trailing-btn {
+  padding-right: 40px;
+}
+
+.password-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
+.input-trailing-btn {
+  position: absolute;
+  right: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background-color: transparent;
+  color: var(--text-secondary);
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.input-trailing-btn:hover {
+  background-color: var(--bg-surface-hover);
+  color: var(--text-primary);
 }
 
 /* Custom Accessible Dropdown (AppSelect) */
@@ -417,8 +445,8 @@
   justify-content: space-between;
   gap: 10px;
   width: 100%;
-  min-height: 36px;
-  padding: 6px 11px;
+  min-height: 38px;
+  padding: 7px 11px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-strong);
   background-color: var(--bg-input);
@@ -537,7 +565,12 @@
 .field-grid-2 {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
   gap: 12px;
+}
+
+.text-input.mono {
+  font-family: var(--font-mono);
 }
 
 .disclosure-group {
@@ -697,7 +730,11 @@
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  align-items: center;
+  align-items: stretch;
+}
+
+.sms-form .app-select-trigger {
+  min-height: 44px;
 }
 
 .sms-input {
@@ -913,16 +950,18 @@ dialog.app-dialog::backdrop {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-height: 24px;
 }
 
 .inline-link-btn {
-  padding: 2px 4px;
+  padding: 0 4px;
   min-height: 24px;
   border: 0;
   border-radius: 4px;
   background: transparent;
   color: var(--text-secondary);
   font-size: 12px;
+  line-height: 24px;
   text-decoration: underline;
   text-underline-offset: 2px;
 }
@@ -1078,6 +1117,15 @@ dialog.app-dialog::backdrop {
   .app-select-option {
     min-height: 44px;
     font-size: 15px;
+  }
+
+  .input-trailing-btn {
+    width: 38px;
+    height: 38px;
+  }
+
+  .text-input.has-trailing-btn {
+    padding-right: 46px;
   }
 
   .field-grid-2 {

@@ -7,26 +7,87 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.0.1)"
+        description: "Release tag (e.g. v1.0.2)"
         required: true
-        default: "v1.0.0"
+        default: "v1.0.2"
 
 permissions:
   contents: write
 
 jobs:
+  create-release:
+    name: Create Release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.create.outputs.tag }}
+      release_id: ${{ steps.create.outputs.release_id }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare draft GitHub Release
+        id: create
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+
+          cat <<'EOF' > release_notes.md
+          ## GPClient Open __TAG__
+
+          Cross-platform open-source OpenConnect & GlobalProtect VPN client built with **Rust (Edition 2024) + Tauri v2**.
+
+          ### What's New / Neler Yeni
+          - **Zero-shift Form Alignment:** Aligned `Username` and `Password` input baselines in the Profile dialog so toggling saved password actions never shifts the layout.
+          - **Password Visibility Toggle:** Added accessible Show/Hide password eye toggles to both the Profile dialog and the quick one-time password card.
+          - **Multi-Gateway GlobalProtect Support:** Automatic fastest-gateway TCP probe (`Auto`) or inline manual gateway selector (`Manual`), plus automatic Portal fallback.
+          - **Unified Accessible Dropdowns & Themed Scrollbars:** Custom keyboard-accessible `AppSelect` menus and dark/light scrollbar styling across every screen.
+          - **Multi-OS Automated Bundles:** Windows (`.exe` NSIS TR/EN setup & `.msi`), macOS (Apple Silicon `aarch64` & Intel `x64` `.dmg`), and Linux (`.deb`, `.rpm`, `.AppImage`).
+
+          See [`CHANGELOG.md`](https://github.com/mattmurdock0011/GPClient-Open/blob/main/CHANGELOG.md) for full details.
+          EOF
+          sed -i "s/__TAG__/${TAG}/g" release_notes.md
+
+          RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases" --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1 || true)
+          if [ -n "$RELEASE_ID" ]; then
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+              -f name="GPClient Open ${TAG}" \
+              -F body=@release_notes.md >/dev/null
+          else
+            RELEASE_ID=$(gh api --method POST "repos/${GITHUB_REPOSITORY}/releases" \
+              -f tag_name="${TAG}" \
+              -f name="GPClient Open ${TAG}" \
+              -F body=@release_notes.md \
+              -F draft=true \
+              -F prerelease=false \
+              --jq '.id')
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "release_id=${RELEASE_ID}" >> "$GITHUB_OUTPUT"
+
   publish-tauri:
+    name: Build (${{ matrix.label }})
+    needs: create-release
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: windows-latest
+          - label: Windows x64
+            platform: windows-latest
             args: ""
-          - platform: macos-latest
+          - label: macOS Apple Silicon (arm64)
+            platform: macos-latest
             args: "--target aarch64-apple-darwin"
-          - platform: macos-latest
+          - label: macOS Intel (x64)
+            platform: macos-latest
             args: "--target x86_64-apple-darwin"
-          - platform: ubuntu-22.04
+          - label: Linux x64
+            platform: ubuntu-22.04
             args: ""
 
     runs-on: ${{ matrix.platform }}
@@ -43,11 +104,27 @@ jobs:
         with:
           targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
       - name: Install Linux dependencies
         if: matrix.platform == 'ubuntu-22.04'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libsecret-1-dev
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libsecret-1-dev \
+            libfuse2
 
       - name: Install frontend dependencies
         run: npm ci
@@ -56,10 +133,29 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPIMAGE_EXTRACT_AND_RUN: "1"
         with:
-          tagName: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-          releaseName: "GPClient Open ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
-          releaseBody: "Cross-platform desktop builds for Windows, macOS (Apple Silicon & Intel), and Linux."
-          releaseDraft: true
-          prerelease: false
+          releaseId: ${{ needs.create-release.outputs.release_id }}
           args: ${{ matrix.args }}
+
+  publish-release:
+    name: Publish Release
+    needs: [create-release, publish-tauri]
+    if: ${{ !cancelled() && needs.create-release.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish release once platform builds are uploaded
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
+        run: |
+          ASSETS=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets" --jq 'length')
+          echo "Uploaded assets count: ${ASSETS}"
+          if [ "${ASSETS}" -gt 0 ]; then
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+              -F draft=false >/dev/null
+            echo "Release ${RELEASE_ID} published."
+          else
+            echo "No assets were uploaded; leaving release as draft."
+            exit 1
+          fi
