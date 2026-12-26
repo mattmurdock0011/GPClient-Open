@@ -1,0 +1,28 @@
+pub mod openconnect;
+
+#[cfg(windows)]
+pub mod conpty_win;
+
+#[cfg(not(windows))]
+pub mod pty_unix;
+
+use crate::models::{AppSettings, VpnProfile, VpnStatusSnapshot};
+
+/// Platform-agnostic VPN engine boundary.
+///
+/// Desktop targets (Windows, macOS, Linux) use `OpenConnectDesktopBackend`.
+/// Mobile targets (Android VpnService + JNI libopenconnect, iOS NEPacketTunnelProvider)
+/// can implement this exact trait without modifying the UI, profile store, or settings layer.
+pub trait VpnBackend: Send + Sync {
+    fn backend_kind(&self) -> &'static str;
+    fn status(&self) -> VpnStatusSnapshot;
+    fn connect(
+        &self,
+        profile: &VpnProfile,
+        password: String,
+        settings: &AppSettings,
+    ) -> Result<(), String>;
+    fn submit_sms(&self, code: &str) -> Result<(), String>;
+    fn respond_cert(&self, accept: bool) -> Result<(), String>;
+    fn disconnect(&self) -> Result<(), String>;
+}

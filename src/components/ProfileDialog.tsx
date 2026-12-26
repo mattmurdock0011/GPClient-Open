@@ -1,0 +1,303 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { Dictionary } from "../i18n";
+import { PROTOCOL_OPTIONS, type SaveProfileInput, type VpnProfile, type VpnProtocol } from "../types/vpn";
+import { AppSelect } from "./AppSelect";
+import { IconClose } from "./Icons";
+
+interface ProfileDialogProps {
+  open: boolean;
+  editing: VpnProfile | null;
+  dict: Dictionary;
+  onClose: () => void;
+  onSave: (input: SaveProfileInput) => Promise<void>;
+  onClearPassword: (profileId: string) => Promise<void>;
+}
+
+export function ProfileDialog({
+  open,
+  editing,
+  dict,
+  onClose,
+  onSave,
+  onClearPassword,
+}: ProfileDialogProps) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+
+  const [name, setName] = useState("");
+  const [protocol, setProtocol] = useState<VpnProtocol>("gp");
+  const [server, setServer] = useState("");
+  const [useDirectGateway, setUseDirectGateway] = useState(true);
+  const [authGroup, setAuthGroup] = useState("");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [serverCertPin, setServerCertPin] = useState("");
+  const [notes, setNotes] = useState("");
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  const protocolSelectOptions = useMemo(
+    () =>
+      PROTOCOL_OPTIONS.map((opt) => ({
+        value: opt.value,
+        label: opt.label,
+        meta: opt.value,
+      })),
+    []
+  );
+
+  useEffect(() => {
+    const dlg = dialogRef.current;
+    if (!dlg) return;
+
+    if (open) {
+      setError(null);
+      setPassword("");
+      if (editing) {
+        setName(editing.name);
+        setProtocol(editing.protocol);
+        setServer(editing.server);
+        setUseDirectGateway(editing.useDirectGateway);
+        setAuthGroup(editing.authGroup);
+        setUsername(editing.username);
+        setServerCertPin(editing.serverCertPin);
+        setNotes(editing.notes);
+        setAdvancedOpen(false);
+      } else {
+        setName("");
+        setProtocol("gp");
+        setServer("");
+        setUseDirectGateway(true);
+        setAuthGroup("");
+        setUsername("");
+        setServerCertPin("");
+        setNotes("");
+        setAdvancedOpen(false);
+      }
+      if (!dlg.open) dlg.showModal();
+    } else if (dlg.open) {
+      dlg.close();
+    }
+  }, [open, editing]);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim()) {
+      setError(dict.profileDialog.errNameRequired);
+      return;
+    }
+    if (!server.trim()) {
+      setError(dict.profileDialog.errServerRequired);
+      return;
+    }
+
+    setSaving(true);
+    setError(null);
+    try {
+      await onSave({
+        id: editing?.id ?? null,
+        name: name.trim(),
+        server: server.trim(),
+        protocol,
+        useDirectGateway,
+        authGroup: authGroup.trim(),
+        username: username.trim(),
+        password: editing ? (password.length > 0 ? password : null) : password,
+        serverCertPin: serverCertPin.trim(),
+        notes: notes.trim(),
+      });
+      onClose();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const t = dict.profileDialog;
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="app-dialog"
+      onCancel={(e) => {
+        e.preventDefault();
+        onClose();
+      }}
+    >
+      <form onSubmit={handleSubmit} noValidate>
+        <div className="dialog-header">
+          <h2 className="dialog-title">{editing ? t.editTitle : t.createTitle}</h2>
+          <button
+            type="button"
+            className="btn btn-ghost btn-icon"
+            onClick={onClose}
+            aria-label={dict.common.close}
+          >
+            <IconClose />
+          </button>
+        </div>
+
+        <div className="dialog-body">
+          {error && (
+            <div className="notice-banner error" role="alert">
+              {error}
+            </div>
+          )}
+
+          <div className="field">
+            <label htmlFor="prof-name">{t.nameLabel}</label>
+            <input
+              id="prof-name"
+              type="text"
+              className="text-input"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder={t.namePlaceholder}
+              required
+            />
+          </div>
+
+          <div className="field">
+            <label htmlFor="prof-protocol">{t.protocolLabel}</label>
+            <AppSelect<VpnProtocol>
+              id="prof-protocol"
+              fullWidth
+              value={protocol}
+              options={protocolSelectOptions}
+              onChange={(v) => setProtocol(v)}
+            />
+          </div>
+
+          <div className="field">
+            <label htmlFor="prof-server">{t.serverLabel}</label>
+            <input
+              id="prof-server"
+              type="text"
+              className="text-input mono"
+              value={server}
+              onChange={(e) => setServer(e.target.value)}
+              placeholder={t.serverPlaceholder}
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              required
+            />
+          </div>
+
+          {protocol === "gp" && (
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={useDirectGateway}
+                onChange={(e) => setUseDirectGateway(e.target.checked)}
+              />
+              <span className="setting-copy">
+                <span className="setting-title">{t.directGatewayLabel}</span>
+                <span className="field-help">{t.directGatewayHelp}</span>
+              </span>
+            </label>
+          )}
+
+          <div className="field-grid-2">
+            <div className="field">
+              <label htmlFor="prof-username">{t.usernameLabel}</label>
+              <input
+                id="prof-username"
+                type="text"
+                className="text-input"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                placeholder={t.usernamePlaceholder}
+                autoComplete="username"
+                autoCapitalize="none"
+                spellCheck={false}
+              />
+            </div>
+
+            <div className="field">
+              <div className="field-label-row">
+                <label htmlFor="prof-password">{t.passwordLabel}</label>
+                {editing?.hasSavedPassword && (
+                  <button
+                    type="button"
+                    className="inline-link-btn"
+                    onClick={() => onClearPassword(editing.id)}
+                  >
+                    {t.clearSavedPassword}
+                  </button>
+                )}
+              </div>
+              <input
+                id="prof-password"
+                type="password"
+                className="text-input"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder={
+                  editing?.hasSavedPassword ? t.passwordPlaceholderSaved : t.passwordPlaceholderNew
+                }
+                autoComplete="current-password"
+              />
+            </div>
+          </div>
+
+          <details
+            className="disclosure-group"
+            open={advancedOpen}
+            onToggle={(e) => setAdvancedOpen((e.currentTarget as HTMLDetailsElement).open)}
+          >
+            <summary className="disclosure-summary">{t.advancedOptions}</summary>
+            <div className="disclosure-body">
+              <div className="field">
+                <label htmlFor="prof-group">{t.authGroupLabel}</label>
+                <input
+                  id="prof-group"
+                  type="text"
+                  className="text-input"
+                  value={authGroup}
+                  onChange={(e) => setAuthGroup(e.target.value)}
+                  placeholder={t.authGroupPlaceholder}
+                />
+              </div>
+
+              <div className="field">
+                <label htmlFor="prof-pin">{t.certPinLabel}</label>
+                <input
+                  id="prof-pin"
+                  type="text"
+                  className="text-input mono"
+                  value={serverCertPin}
+                  onChange={(e) => setServerCertPin(e.target.value)}
+                  placeholder={t.certPinPlaceholder}
+                  spellCheck={false}
+                />
+              </div>
+
+              <div className="field">
+                <label htmlFor="prof-notes">{t.notesLabel}</label>
+                <input
+                  id="prof-notes"
+                  type="text"
+                  className="text-input"
+                  value={notes}
+                  onChange={(e) => setNotes(e.target.value)}
+                  placeholder={t.notesPlaceholder}
+                />
+              </div>
+            </div>
+          </details>
+        </div>
+
+        <div className="dialog-footer">
+          <button type="button" className="btn" onClick={onClose}>
+            {dict.common.cancel}
+          </button>
+          <button type="submit" className="btn btn-primary" disabled={saving}>
+            {dict.common.save}
+          </button>
+        </div>
+      </form>
+    </dialog>
+  );
+}

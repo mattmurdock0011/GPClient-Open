@@ -1,0 +1,157 @@
+export type VpnProtocol =
+  | "gp"
+  | "anyconnect"
+  | "fortinet"
+  | "pulse"
+  | "nc"
+  | "f5"
+  | "array";
+
+export type VpnState =
+  | "disconnected"
+  | "connecting"
+  | "waiting_for_cert_approval"
+  | "waiting_for_sms"
+  | "verifying_sms"
+  | "connected"
+  | "disconnecting"
+  | "error";
+
+export type LanguageCode = "tr" | "en";
+export type ThemeMode = "light" | "system" | "dark";
+
+export interface VpnProfile {
+  id: string;
+  name: string;
+  server: string;
+  protocol: VpnProtocol;
+  useDirectGateway: boolean;
+  authGroup: string;
+  username: string;
+  hasSavedPassword: boolean;
+  serverCertPin: string;
+  notes: string;
+  lastConnectedAt: string | null;
+}
+
+export interface SaveProfileInput {
+  id: string | null;
+  name: string;
+  server: string;
+  protocol: VpnProtocol;
+  useDirectGateway: boolean;
+  authGroup: string;
+  username: string;
+  password: string | null;
+  serverCertPin: string;
+  notes: string;
+}
+
+export interface AppSettings {
+  theme: ThemeMode;
+  language: LanguageCode;
+  systemTrayFlyout: boolean;
+  atLogin: "dont_start" | "start_minimized" | "start_and_show";
+  onManualLaunch: "show_main" | "minimized";
+
+  trafficRouting: "system_vpn" | "local_proxy";
+  localProxyPort: number;
+  reportedOs: "linux" | "win" | "mac";
+  clientVersion: string;
+  gatewaySelection: "auto" | "manual";
+  gatewayIpPreference: "auto" | "ipv4" | "ipv6";
+  ipv4OnlyTunnel: boolean;
+  forceTcpTransport: boolean;
+  disableXmlPost: boolean;
+  customHostname: string;
+  reconnectTimeout: number;
+  mtu: number | null;
+  dpdInterval: number | null;
+
+  hipEnabled: boolean;
+  hipGenerationMode: "auto" | "custom_script";
+  hipScriptPath: string;
+  hipDetector: string;
+  lastHipReportAt: string | null;
+
+  rememberUsernames: boolean;
+  rememberPasswords: boolean;
+  rememberSessionCookies: boolean;
+  useSystemBrowser: boolean;
+  browser: "auto" | "edge" | "chrome" | "firefox" | "safari";
+  clientCertEnabled: boolean;
+  clientCertPath: string;
+
+  ignoreCertErrors: boolean;
+
+  logLevel: "error" | "warn" | "info" | "debug" | "trace";
+  openconnectPath: string;
+
+  checkUpdatesAuto: boolean;
+  featureHighlights: boolean;
+}
+
+export interface PersistedStore {
+  activeProfileId: string | null;
+  profiles: VpnProfile[];
+  settings: AppSettings;
+}
+
+export interface VpnStatusSnapshot {
+  state: VpnState;
+  message: string;
+  activeProfileId: string | null;
+  activeServer: string;
+  assignedIp: string;
+  tunnelProtocol: string;
+  connectedAtEpochMs: number | null;
+  pendingSmsPrompt: string | null;
+  pendingCertServer: string | null;
+  pendingCertPin: string | null;
+}
+
+export interface LogEntry {
+  timestamp: string;
+  level: string;
+  message: string;
+}
+
+export interface EnvironmentInfo {
+  os: string;
+  arch: string;
+  appVersion: string;
+  openconnectPath: string;
+  openconnectAvailable: boolean;
+  openconnectVersion: string;
+  logFilePath: string;
+  configFilePath: string;
+  backendKind: string;
+}
+
+export interface HipPreviewReport {
+  generatedAt: string;
+  osName: string;
+  hostName: string;
+  architecture: string;
+  xmlPreview: string;
+}
+
+export type RouteId =
+  | "connect"
+  | "settings/general"
+  | "settings/connection"
+  | "settings/hip"
+  | "settings/auth"
+  | "settings/tls"
+  | "settings/diagnostics"
+  | "settings/about";
+
+export const PROTOCOL_OPTIONS: { value: VpnProtocol; label: string; short: string }[] = [
+  { value: "gp", label: "Palo Alto GlobalProtect", short: "GlobalProtect" },
+  { value: "anyconnect", label: "Cisco AnyConnect / OpenConnect", short: "AnyConnect" },
+  { value: "fortinet", label: "Fortinet FortiGate SSL VPN", short: "Fortinet" },
+  { value: "pulse", label: "Ivanti / Pulse Connect Secure", short: "Pulse" },
+  { value: "nc", label: "Juniper Network Connect", short: "Juniper NC" },
+  { value: "f5", label: "F5 BIG-IP APM", short: "F5 BIG-IP" },
+  { value: "array", label: "Array Networks SSL VPN", short: "Array" },
+];

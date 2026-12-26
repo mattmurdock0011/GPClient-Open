@@ -1,0 +1,1071 @@
+import { useEffect, useRef, useState } from "react";
+import type { Dictionary } from "../i18n";
+import type {
+  AppSettings,
+  EnvironmentInfo,
+  HipPreviewReport,
+  LanguageCode,
+  RouteId,
+  ThemeMode,
+  VpnProfile,
+} from "../types/vpn";
+import { AppSelect } from "./AppSelect";
+import { SegmentedControl, SwitchRow } from "./Controls";
+import { BrandMark, IconClose, IconInfo, IconMonitor, IconMoon, IconSun } from "./Icons";
+import { vpnApi } from "../services/tauriApi";
+
+interface SettingsViewProps {
+  section: Exclude<RouteId, "connect">;
+  settings: AppSettings;
+  profiles: VpnProfile[];
+  envInfo: EnvironmentInfo | null;
+  dict: Dictionary;
+  onUpdateSettings: (next: AppSettings) => Promise<void>;
+  onResetSettings: () => Promise<void>;
+  onRevokePin: (profile: VpnProfile) => Promise<void>;
+  onOpenLogs: () => void;
+}
+
+export function SettingsView({
+  section,
+  settings,
+  profiles,
+  envInfo,
+  dict,
+  onUpdateSettings,
+  onResetSettings,
+  onRevokePin,
+  onOpenLogs,
+}: SettingsViewProps) {
+  const [clientVersionOpen, setClientVersionOpen] = useState(false);
+  const [tunablesOpen, setTunablesOpen] = useState(false);
+  const [hipPreview, setHipPreview] = useState<HipPreviewReport | null>(null);
+  const [resetMessage, setResetMessage] = useState<string | null>(null);
+
+  const clientVerDialogRef = useRef<HTMLDialogElement>(null);
+  const tunablesDialogRef = useRef<HTMLDialogElement>(null);
+  const hipDialogRef = useRef<HTMLDialogElement>(null);
+
+  const [draftVersion, setDraftVersion] = useState(settings.clientVersion);
+  const [draftHostname, setDraftHostname] = useState(settings.customHostname);
+  const [draftReconnect, setDraftReconnect] = useState(String(settings.reconnectTimeout));
+  const [draftMtu, setDraftMtu] = useState(settings.mtu ? String(settings.mtu) : "");
+  const [draftDpd, setDraftDpd] = useState(settings.dpdInterval ? String(settings.dpdInterval) : "");
+
+  useEffect(() => {
+    const dlg = clientVerDialogRef.current;
+    if (!dlg) return;
+    if (clientVersionOpen) {
+      setDraftVersion(settings.clientVersion);
+      if (!dlg.open) dlg.showModal();
+    } else if (dlg.open) {
+      dlg.close();
+    }
+  }, [clientVersionOpen, settings.clientVersion]);
+
+  useEffect(() => {
+    const dlg = tunablesDialogRef.current;
+    if (!dlg) return;
+    if (tunablesOpen) {
+      setDraftHostname(settings.customHostname);
+      setDraftReconnect(String(settings.reconnectTimeout));
+      setDraftMtu(settings.mtu ? String(settings.mtu) : "");
+      setDraftDpd(settings.dpdInterval ? String(settings.dpdInterval) : "");
+      if (!dlg.open) dlg.showModal();
+    } else if (dlg.open) {
+      dlg.close();
+    }
+  }, [tunablesOpen, settings.customHostname, settings.reconnectTimeout, settings.mtu, settings.dpdInterval]);
+
+  useEffect(() => {
+    const dlg = hipDialogRef.current;
+    if (!dlg) return;
+    if (hipPreview && !dlg.open) dlg.showModal();
+    if (!hipPreview && dlg.open) dlg.close();
+  }, [hipPreview]);
+
+  const patch = (partial: Partial<AppSettings>) => {
+    void onUpdateSettings({ ...settings, ...partial });
+  };
+
+  const handlePickCertificate = async () => {
+    const picked = await vpnApi.pickFile([
+      { name: "Client Certificate", extensions: ["p12", "pfx", "pem", "crt"] },
+    ]);
+    if (picked) {
+      patch({ clientCertPath: picked, clientCertEnabled: true });
+    }
+  };
+
+  const handlePickHipScript = async () => {
+    const picked = await vpnApi.pickFile([
+      { name: "HIP Script", extensions: ["sh", "bat", "cmd", "ps1", "exe"] },
+    ]);
+    if (picked) {
+      patch({ hipScriptPath: picked, hipGenerationMode: "custom_script" });
+    }
+  };
+
+  const handleReset = async () => {
+    if (!window.confirm(dict.settings.diagnostics.resetConfirm)) return;
+    await onResetSettings();
+    setResetMessage(dict.settings.diagnostics.resetDone);
+    window.setTimeout(() => setResetMessage(null), 3000);
+  };
+
+  const handlePreviewHip = async () => {
+    const report = await vpnApi.previewHipReport();
+    setHipPreview(report);
+  };
+
+  const hasCustomTunables =
+    Boolean(settings.customHostname) ||
+    settings.reconnectTimeout !== 300 ||
+    settings.mtu !== null ||
+    settings.dpdInterval !== null;
+
+  return (
+    <div className="content-container">
+      {/* 1. GENERAL */}
+      {section === "settings/general" && (
+        <>
+          <section className="section-block">
+            <h1 className="section-heading">{dict.settings.general.appearanceGroup}</h1>
+            <div className="setting-group">
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <span className="setting-title">{dict.settings.general.themeTitle}</span>
+                  <span className="setting-desc">{dict.settings.general.themeDesc}</span>
+                </div>
+                <div className="setting-control">
+                  <SegmentedControl<ThemeMode>
+                    ariaLabel={dict.settings.general.themeTitle}
+                    value={settings.theme}
+                    onChange={(v) => patch({ theme: v })}
+                    options={[
+                      { value: "light", label: dict.settings.general.themeLight, icon: <IconSun /> },
+                      { value: "system", label: dict.settings.general.themeSystem, icon: <IconMonitor /> },
+                      { value: "dark", label: dict.settings.general.themeDark, icon: <IconMoon /> },
+                    ]}
+                  />
+                </div>
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <span className="setting-title">{dict.settings.general.languageTitle}</span>
+                  <span className="setting-desc">{dict.settings.general.languageDesc}</span>
+                </div>
+                <div className="setting-control">
+                  <SegmentedControl<LanguageCode>
+                    ariaLabel={dict.settings.general.languageTitle}
+                    value={settings.language}
+                    onChange={(v) => patch({ language: v })}
+                    options={[
+                      { value: "tr", label: "Türkçe" },
+                      { value: "en", label: "English" },
+                    ]}
+                  />
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section className="section-block">
+            <h2 className="section-heading">{dict.settings.general.trayGroup}</h2>
+            <div className="setting-group">
+              <SwitchRow
+                id="sw-tray-flyout"
+                title={dict.settings.general.trayFlyoutTitle}
+                description={dict.settings.general.trayFlyoutDesc}
+                checked={settings.systemTrayFlyout}
+                onLabel={dict.common.on}
+                offLabel={dict.common.off}
+                onChange={(v) => patch({ systemTrayFlyout: v })}
+              />
+            </div>
+          </section>
+
+          <section className="section-block">
+            <h2 className="section-heading">{dict.settings.general.startupGroup}</h2>
+            <div className="setting-group">
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <label htmlFor="sel-at-login" className="setting-title">
+                    {dict.settings.general.atLoginTitle}
+                  </label>
+                  <span className="setting-desc">{dict.settings.general.atLoginDesc}</span>
+                </div>
+                <div className="setting-control">
+                  <AppSelect<AppSettings["atLogin"]>
+                    id="sel-at-login"
+                    value={settings.atLogin}
+                    onChange={(v) => patch({ atLogin: v })}
+                    options={[
+                      { value: "dont_start", label: dict.settings.general.atLoginDontStart },
+                      { value: "start_minimized", label: dict.settings.general.atLoginMinimized },
+                      { value: "start_and_show", label: dict.settings.general.atLoginShow },
+                    ]}
+                  />
+                </div>
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <label htmlFor="sel-manual-launch" className="setting-title">
+                    {dict.settings.general.manualLaunchTitle}
+                  </label>
+                  <span className="setting-desc">{dict.settings.general.manualLaunchDesc}</span>
+                </div>
+                <div className="setting-control">
+                  <AppSelect<AppSettings["onManualLaunch"]>
+                    id="sel-manual-launch"
+                    value={settings.onManualLaunch}
+                    onChange={(v) => patch({ onManualLaunch: v })}
+                    options={[
+                      { value: "show_main", label: dict.settings.general.manualShowMain },
+                      { value: "minimized", label: dict.settings.general.manualMinimized },
+                    ]}
+                  />
+                </div>
+              </div>
+            </div>
+          </section>
+        </>
+      )}
+
+      {/* 2. CONNECTION */}
+      {section === "settings/connection" && (
+        <>
+          <section className="section-block">
+            <h1 className="section-heading">{dict.settings.connection.modeGroup}</h1>
+            <div className="setting-group">
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <span className="setting-title">{dict.settings.connection.trafficRoutingTitle}</span>
+                  <span className="setting-desc">{dict.settings.connection.trafficRoutingDesc}</span>
+                </div>
+                <div className="setting-control">
+                  <SegmentedControl<"system_vpn" | "local_proxy">
+                    ariaLabel={dict.settings.connection.trafficRoutingTitle}
+                    value={settings.trafficRouting}
+                    onChange={(v) => patch({ trafficRouting: v })}
+                    options={[
+                      { value: "system_vpn", label: dict.settings.connection.systemVpn },
+                      { value: "local_proxy", label: dict.settings.connection.localProxy },
+                    ]}
+                  />
+                </div>
+              </div>
+
+              {settings.trafficRouting === "local_proxy" && (
+                <div className="setting-row">
+                  <div className="setting-copy">
+                    <label htmlFor="inp-proxy-port" className="setting-title">
+                      {dict.settings.connection.proxyPortTitle}
+                    </label>
+                    <span className="setting-desc">{dict.settings.connection.proxyPortDesc}</span>
+                  </div>
+                  <div className="setting-control">
+                    <input
+                      id="inp-proxy-port"
+                      type="number"
+                      min={1024}
+                      max={65535}
+                      className="text-input mono"
+                      style={{ width: 110 }}
+                      value={settings.localProxyPort}
+                      onChange={(e) =>
+                        patch({ localProxyPort: Math.max(1024, Number(e.target.value) || 1080) })
+                      }
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+          </section>
+
+          <section className="section-block">
+            <h2 className="section-heading">{dict.settings.connection.identityGroup}</h2>
+            <div className="setting-group">
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <span className="setting-title">{dict.settings.connection.reportedOsTitle}</span>
+                  <span className="setting-desc">{dict.settings.connection.reportedOsDesc}</span>
+                </div>
+                <div className="setting-control">
+                  <SegmentedControl<"linux" | "win" | "mac">
+                    ariaLabel={dict.settings.connection.reportedOsTitle}
+                    value={settings.reportedOs}
+                    onChange={(v) => patch({ reportedOs: v })}
+                    options={[
+                      { value: "linux", label: "Linux" },
+                      { value: "win", label: "Windows" },
+                      { value: "mac", label: "macOS" },
+                    ]}
+                  />
+                </div>
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <span className="setting-title">{dict.settings.connection.clientVersionTitle}</span>
+                  <span className="setting-desc">{dict.settings.connection.clientVersionDesc}</span>
+                </div>
+                <div className="setting-control">
+                  <span className="setting-desc">
+                    {settings.clientVersion || dict.common.defaultLabel}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn"
+                    aria-label={`${dict.settings.connection.clientVersionTitle}: ${dict.common.details}`}
+                    onClick={() => setClientVersionOpen(true)}
+                  >
+                    {dict.common.details}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section className="section-block">
+            <h2 className="section-heading">{dict.settings.connection.gatewayGroup}</h2>
+            <div className="setting-group">
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <span className="setting-title">{dict.settings.connection.gatewaySelectionTitle}</span>
+                  <span className="setting-desc">{dict.settings.connection.gatewaySelectionDesc}</span>
+                </div>
+                <div className="setting-control">
+                  <SegmentedControl<"auto" | "manual">
+                    ariaLabel={dict.settings.connection.gatewaySelectionTitle}
+                    value={settings.gatewaySelection}
+                    onChange={(v) => patch({ gatewaySelection: v })}
+                    options={[
+                      { value: "auto", label: dict.common.automatic },
+                      { value: "manual", label: dict.common.manual },
+                    ]}
+                  />
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section className="section-block">
+            <h2 className="section-heading">{dict.settings.connection.transportGroup}</h2>
+            <div className="setting-group">
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <label htmlFor="sel-gw-ip" className="setting-title">
+                    {dict.settings.connection.gatewayIpPrefTitle}
+                  </label>
+                  <span className="setting-desc">{dict.settings.connection.gatewayIpPrefDesc}</span>
+                </div>
+                <div className="setting-control">
+                  <AppSelect<AppSettings["gatewayIpPreference"]>
+                    id="sel-gw-ip"
+                    value={settings.gatewayIpPreference}
+                    onChange={(v) => patch({ gatewayIpPreference: v })}
+                    options={[
+                      { value: "auto", label: dict.common.automatic },
+                      { value: "ipv4", label: "IPv4" },
+                      { value: "ipv6", label: "IPv6" },
+                    ]}
+                  />
+                </div>
+              </div>
+
+              <SwitchRow
+                id="sw-ipv4-only"
+                title={dict.settings.connection.ipv4OnlyTitle}
+                description={dict.settings.connection.ipv4OnlyDesc}
+                checked={settings.ipv4OnlyTunnel}
+                onLabel={dict.common.on}
+                offLabel={dict.common.off}
+                onChange={(v) => patch({ ipv4OnlyTunnel: v })}
+              />
+
+              <SwitchRow
+                id="sw-force-tcp"
+                title={dict.settings.connection.forceTcpTitle}
+                description={dict.settings.connection.forceTcpDesc}
+                checked={settings.forceTcpTransport}
+                onLabel={dict.common.on}
+                offLabel={dict.common.off}
+                onChange={(v) => patch({ forceTcpTransport: v })}
+              />
+
+              <SwitchRow
+                id="sw-disable-xmlpost"
+                title={dict.settings.connection.disableXmlPostTitle}
+                description={dict.settings.connection.disableXmlPostDesc}
+                checked={settings.disableXmlPost}
+                onLabel={dict.common.on}
+                offLabel={dict.common.off}
+                onChange={(v) => patch({ disableXmlPost: v })}
+              />
+            </div>
+          </section>
+
+          <section className="section-block">
+            <h2 className="section-heading">{dict.settings.connection.openconnectGroup}</h2>
+            <div className="setting-group">
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <span className="setting-title">{dict.settings.connection.tunablesTitle}</span>
+                  <span className="setting-desc">{dict.settings.connection.tunablesDesc}</span>
+                </div>
+                <div className="setting-control">
+                  <span className="setting-desc">
+                    {hasCustomTunables ? "Custom" : dict.common.standardLabel}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn"
+                    aria-label={`${dict.settings.connection.tunablesTitle}: ${dict.common.details}`}
+                    onClick={() => setTunablesOpen(true)}
+                  >
+                    {dict.common.details}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+        </>
+      )}
+
+      {/* 3. HOST PROFILE (HIP) */}
+      {section === "settings/hip" && (
+        <>
+          <div className="notice-banner">
+            <IconInfo size={16} />
+            <span>{dict.settings.hip.notice}</span>
+          </div>
+
+          <section className="section-block">
+            <h1 className="section-heading">{dict.settings.hip.mainGroup}</h1>
+            <div className="setting-group">
+              <SwitchRow
+                id="sw-hip-submit"
+                title={dict.settings.hip.submitTitle}
+                description={dict.settings.hip.submitDesc}
+                checked={settings.hipEnabled}
+                onLabel={dict.common.on}
+                offLabel={dict.common.off}
+                onChange={(v) => patch({ hipEnabled: v })}
+              />
+
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <label htmlFor="sel-hip-mode" className="setting-title">
+                    {dict.settings.hip.modeTitle}
+                  </label>
+                  <span className="setting-desc">{dict.settings.hip.modeDesc}</span>
+                </div>
+                <div className="setting-control">
+                  <AppSelect<AppSettings["hipGenerationMode"]>
+                    id="sel-hip-mode"
+                    value={settings.hipGenerationMode}
+                    onChange={(v) => patch({ hipGenerationMode: v })}
+                    options={[
+                      { value: "auto", label: dict.settings.hip.modeAuto },
+                      { value: "custom_script", label: dict.settings.hip.modeScript },
+                    ]}
+                  />
+                </div>
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <label htmlFor="inp-hip-script" className="setting-title">
+                    {dict.settings.hip.detectorTitle}
+                  </label>
+                  <span className="setting-desc">{dict.settings.hip.detectorDesc}</span>
+                </div>
+                <div className="setting-control">
+                  {settings.hipGenerationMode === "auto" ? (
+                    <span className="setting-desc">{dict.common.automatic}</span>
+                  ) : (
+                    <>
+                      <input
+                        id="inp-hip-script"
+                        type="text"
+                        className="text-input mono"
+                        style={{ width: 220 }}
+                        value={settings.hipScriptPath}
+                        onChange={(e) => patch({ hipScriptPath: e.target.value })}
+                        placeholder={dict.settings.hip.scriptPlaceholder}
+                      />
+                      <button type="button" className="btn" onClick={handlePickHipScript}>
+                        ...
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section className="section-block">
+            <h2 className="section-heading">{dict.settings.hip.diagnosticsGroup}</h2>
+            <div className="setting-group">
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <span className="setting-title">{dict.settings.hip.previewTitle}</span>
+                  <span className="setting-desc">{dict.settings.hip.previewDesc}</span>
+                </div>
+                <div className="setting-control">
+                  <button type="button" className="btn" onClick={handlePreviewHip}>
+                    {dict.common.preview}
+                  </button>
+                </div>
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <span className="setting-title">{dict.settings.hip.lastSubmittedTitle}</span>
+                  <span className="setting-desc">
+                    {settings.lastHipReportAt || dict.settings.hip.lastSubmittedEmpty}
+                  </span>
+                </div>
+              </div>
+            </div>
+          </section>
+        </>
+      )}
+
+      {/* 4. AUTHENTICATION */}
+      {section === "settings/auth" && (
+        <>
+          <section className="section-block">
+            <h1 className="section-heading">{dict.settings.auth.signInGroup}</h1>
+            <div className="setting-group">
+              <SwitchRow
+                id="sw-remember-user"
+                title={dict.settings.auth.rememberUsernamesTitle}
+                description={dict.settings.auth.rememberUsernamesDesc}
+                checked={settings.rememberUsernames}
+                onLabel={dict.common.on}
+                offLabel={dict.common.off}
+                onChange={(v) => patch({ rememberUsernames: v })}
+              />
+
+              <SwitchRow
+                id="sw-remember-pass"
+                title={dict.settings.auth.rememberPasswordsTitle}
+                description={dict.settings.auth.rememberPasswordsDesc}
+                checked={settings.rememberPasswords}
+                onLabel={dict.common.on}
+                offLabel={dict.common.off}
+                onChange={(v) => patch({ rememberPasswords: v })}
+              />
+
+              <SwitchRow
+                id="sw-remember-cookies"
+                title={dict.settings.auth.rememberCookiesTitle}
+                description={dict.settings.auth.rememberCookiesDesc}
+                checked={settings.rememberSessionCookies}
+                onLabel={dict.common.on}
+                offLabel={dict.common.off}
+                onChange={(v) => patch({ rememberSessionCookies: v })}
+              />
+
+              <SwitchRow
+                id="sw-sys-browser"
+                title={dict.settings.auth.useSystemBrowserTitle}
+                description={dict.settings.auth.useSystemBrowserDesc}
+                checked={settings.useSystemBrowser}
+                onLabel={dict.common.on}
+                offLabel={dict.common.off}
+                onChange={(v) => patch({ useSystemBrowser: v })}
+              />
+
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <label htmlFor="sel-browser" className="setting-title">
+                    {dict.settings.auth.browserTitle}
+                  </label>
+                  <span className="setting-desc">{dict.settings.auth.browserDesc}</span>
+                </div>
+                <div className="setting-control">
+                  <AppSelect<AppSettings["browser"]>
+                    id="sel-browser"
+                    disabled={!settings.useSystemBrowser}
+                    value={settings.browser}
+                    onChange={(v) => patch({ browser: v })}
+                    options={[
+                      { value: "auto", label: dict.settings.auth.browserAuto },
+                      { value: "edge", label: "Microsoft Edge" },
+                      { value: "chrome", label: "Google Chrome" },
+                      { value: "firefox", label: "Mozilla Firefox" },
+                      { value: "safari", label: "Safari" },
+                    ]}
+                  />
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section className="section-block">
+            <h2 className="section-heading">{dict.settings.auth.clientCertGroup}</h2>
+            <div className="setting-group">
+              <SwitchRow
+                id="sw-client-cert"
+                title={dict.settings.auth.clientCertTitle}
+                description={dict.settings.auth.clientCertDesc}
+                checked={settings.clientCertEnabled}
+                onLabel={dict.common.on}
+                offLabel={dict.common.off}
+                onChange={(v) => patch({ clientCertEnabled: v })}
+              />
+
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <span className="setting-title">{dict.settings.auth.certIdentityTitle}</span>
+                  <span className={settings.clientCertPath ? "setting-mono" : "setting-desc"}>
+                    {settings.clientCertPath || dict.settings.auth.certIdentityEmpty}
+                  </span>
+                </div>
+                <div className="setting-control">
+                  {settings.clientCertPath && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => patch({ clientCertPath: "", clientCertEnabled: false })}
+                    >
+                      {dict.settings.auth.removeCertBtn}
+                    </button>
+                  )}
+                  <button type="button" className="btn" onClick={handlePickCertificate}>
+                    {dict.settings.auth.addCertBtn}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+        </>
+      )}
+
+      {/* 5. SSL/TLS */}
+      {section === "settings/tls" && (
+        <>
+          <section className="section-block">
+            <h1 className="section-heading">{dict.settings.tls.validationGroup}</h1>
+            <div className="setting-group">
+              <SwitchRow
+                id="sw-ignore-cert"
+                title={dict.settings.tls.ignoreCertTitle}
+                description={dict.settings.tls.ignoreCertDesc}
+                checked={settings.ignoreCertErrors}
+                onLabel={dict.common.on}
+                offLabel={dict.common.off}
+                onChange={(v) => patch({ ignoreCertErrors: v })}
+              />
+            </div>
+          </section>
+
+          <section className="section-block">
+            <h2 className="section-heading">{dict.settings.tls.pinnedGroup}</h2>
+            <div className="setting-group">
+              {profiles.filter((p) => p.serverCertPin.trim().length > 0).length === 0 ? (
+                <div className="setting-row">
+                  <span className="setting-desc">{dict.settings.tls.pinnedEmpty}</span>
+                </div>
+              ) : (
+                profiles
+                  .filter((p) => p.serverCertPin.trim().length > 0)
+                  .map((p) => (
+                    <div key={p.id} className="setting-row">
+                      <div className="setting-copy">
+                        <span className="setting-title">
+                          {p.name} ({p.server})
+                        </span>
+                        <span className="setting-mono">{p.serverCertPin}</span>
+                      </div>
+                      <div className="setting-control">
+                        <button type="button" className="btn" onClick={() => onRevokePin(p)}>
+                          {dict.settings.tls.revokePin}
+                        </button>
+                      </div>
+                    </div>
+                  ))
+              )}
+            </div>
+          </section>
+        </>
+      )}
+
+      {/* 6. DIAGNOSTICS */}
+      {section === "settings/diagnostics" && (
+        <>
+          {resetMessage && (
+            <div className="notice-banner" role="status">
+              <IconInfo size={16} />
+              <span>{resetMessage}</span>
+            </div>
+          )}
+
+          <section className="section-block">
+            <h1 className="section-heading">{dict.settings.diagnostics.loggingGroup}</h1>
+            <div className="setting-group">
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <label htmlFor="sel-log-level" className="setting-title">
+                    {dict.settings.diagnostics.logLevelTitle}
+                  </label>
+                  <span className="setting-desc">{dict.settings.diagnostics.logLevelDesc}</span>
+                </div>
+                <div className="setting-control">
+                  <AppSelect<AppSettings["logLevel"]>
+                    id="sel-log-level"
+                    value={settings.logLevel}
+                    onChange={(v) => patch({ logLevel: v })}
+                    options={[
+                      { value: "error", label: "Error" },
+                      { value: "warn", label: "Warn" },
+                      { value: "info", label: "Info" },
+                      { value: "debug", label: "Debug" },
+                      { value: "trace", label: "Trace" },
+                    ]}
+                  />
+                </div>
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <span className="setting-title">{dict.settings.diagnostics.appLogsTitle}</span>
+                  <span className="setting-desc">{dict.settings.diagnostics.appLogsDesc}</span>
+                </div>
+                <div className="setting-control">
+                  <button type="button" className="btn" onClick={onOpenLogs}>
+                    {dict.settings.diagnostics.viewLogsBtn}
+                  </button>
+                </div>
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <span className="setting-title">{dict.settings.diagnostics.logFileTitle}</span>
+                  <span className="setting-mono">{envInfo?.logFilePath || "gpclient.log"}</span>
+                </div>
+                <div className="setting-control">
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void vpnApi.revealLogFile()}
+                  >
+                    {dict.common.reveal}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section className="section-block">
+            <h2 className="section-heading">{dict.settings.diagnostics.engineGroup}</h2>
+            <div className="setting-group">
+              <div className="setting-row setting-row-stack">
+                <div className="field">
+                  <label htmlFor="inp-oc-path">
+                    {dict.settings.diagnostics.enginePathTitle} —{" "}
+                    {envInfo?.openconnectAvailable
+                      ? dict.settings.diagnostics.engineStatusReady
+                      : dict.settings.diagnostics.engineStatusMissing}
+                  </label>
+                  <input
+                    id="inp-oc-path"
+                    type="text"
+                    className="text-input mono"
+                    value={settings.openconnectPath}
+                    onChange={(e) => patch({ openconnectPath: e.target.value })}
+                    spellCheck={false}
+                  />
+                  {envInfo?.openconnectVersion && (
+                    <span className="field-help">{envInfo.openconnectVersion}</span>
+                  )}
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section className="section-block">
+            <h2 className="section-heading">{dict.settings.diagnostics.maintenanceGroup}</h2>
+            <div className="setting-group">
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <span className="setting-title">{dict.settings.diagnostics.resetTitle}</span>
+                  <span className="setting-desc">{dict.settings.diagnostics.resetDesc}</span>
+                </div>
+                <div className="setting-control">
+                  <button type="button" className="btn" onClick={handleReset}>
+                    {dict.settings.diagnostics.resetBtn}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+        </>
+      )}
+
+      {/* 7. ABOUT */}
+      {section === "settings/about" && (
+        <>
+          <div className="about-hero">
+            <BrandMark size={52} />
+            <div className="setting-copy" style={{ gap: 6 }}>
+              <div className="about-title-row">
+                <h1 className="about-title">{dict.appName}</h1>
+                <span className="about-version">
+                  v{envInfo?.appVersion || "1.0.0"}
+                </span>
+                <span className="tag saved">{dict.settings.about.openSourceBadge}</span>
+              </div>
+              <p className="setting-desc" style={{ margin: 0 }}>
+                {dict.settings.about.description}
+              </p>
+            </div>
+          </div>
+
+          <section className="section-block">
+            <h2 className="section-heading">{dict.settings.about.whatsNewHeading}</h2>
+            <div className="setting-group">
+              <div className="setting-row setting-row-stack">
+                <div className="setting-copy">
+                  <span className="setting-title">{dict.settings.about.releaseTitle}</span>
+                  <span className="setting-desc">{dict.settings.about.releaseDate}</span>
+                </div>
+                <ul className="about-bullets">
+                  <li>{dict.settings.about.releaseBullet1}</li>
+                  <li>{dict.settings.about.releaseBullet2}</li>
+                  <li>{dict.settings.about.releaseBullet3}</li>
+                  <li>{dict.settings.about.releaseBullet4}</li>
+                </ul>
+              </div>
+            </div>
+          </section>
+
+          <section className="section-block">
+            <h2 className="section-heading">{dict.settings.about.prefsHeading}</h2>
+            <div className="setting-group">
+              <SwitchRow
+                id="sw-auto-updates"
+                title={dict.settings.about.checkUpdatesTitle}
+                description={dict.settings.about.checkUpdatesDesc}
+                checked={settings.checkUpdatesAuto}
+                onLabel={dict.common.on}
+                offLabel={dict.common.off}
+                onChange={(v) => patch({ checkUpdatesAuto: v })}
+              />
+
+              <SwitchRow
+                id="sw-feature-hl"
+                title={dict.settings.about.featureHighlightsTitle}
+                description={dict.settings.about.featureHighlightsDesc}
+                checked={settings.featureHighlights}
+                onLabel={dict.common.on}
+                offLabel={dict.common.off}
+                onChange={(v) => patch({ featureHighlights: v })}
+              />
+            </div>
+          </section>
+
+          {envInfo && (
+            <section className="section-block">
+              <h2 className="section-heading">{dict.settings.about.platformHeading}</h2>
+              <div className="setting-group">
+                <div className="setting-row">
+                  <span className="setting-title">Backend / OS</span>
+                  <span className="setting-mono">
+                    {envInfo.backendKind} ({envInfo.os}/{envInfo.arch})
+                  </span>
+                </div>
+                <div className="setting-row">
+                  <span className="setting-title">OpenConnect</span>
+                  <span className="setting-mono">{envInfo.openconnectVersion}</span>
+                </div>
+              </div>
+            </section>
+          )}
+
+          <p className="about-disclaimer">{dict.settings.about.disclaimer}</p>
+        </>
+      )}
+
+      {/* Client Version Details Dialog */}
+      <dialog
+        ref={clientVerDialogRef}
+        className="app-dialog"
+        onCancel={(e) => {
+          e.preventDefault();
+          setClientVersionOpen(false);
+        }}
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            patch({ clientVersion: draftVersion.trim() });
+            setClientVersionOpen(false);
+          }}
+        >
+          <div className="dialog-header">
+            <h2 className="dialog-title">{dict.settings.connection.clientVersionModalTitle}</h2>
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon"
+              aria-label={dict.common.close}
+              onClick={() => setClientVersionOpen(false)}
+            >
+              <IconClose />
+            </button>
+          </div>
+          <div className="dialog-body">
+            <div className="field">
+              <label htmlFor="inp-client-ver">{dict.settings.connection.clientVersionInputLabel}</label>
+              <input
+                id="inp-client-ver"
+                type="text"
+                className="text-input mono"
+                value={draftVersion}
+                onChange={(e) => setDraftVersion(e.target.value)}
+                placeholder={dict.settings.connection.clientVersionInputPlaceholder}
+              />
+            </div>
+          </div>
+          <div className="dialog-footer">
+            <button type="button" className="btn" onClick={() => setClientVersionOpen(false)}>
+              {dict.common.cancel}
+            </button>
+            <button type="submit" className="btn btn-primary">
+              {dict.common.save}
+            </button>
+          </div>
+        </form>
+      </dialog>
+
+      {/* Advanced Tunables Dialog */}
+      <dialog
+        ref={tunablesDialogRef}
+        className="app-dialog"
+        onCancel={(e) => {
+          e.preventDefault();
+          setTunablesOpen(false);
+        }}
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            const mtuNum = draftMtu.trim() ? Number(draftMtu.trim()) : null;
+            const dpdNum = draftDpd.trim() ? Number(draftDpd.trim()) : null;
+            patch({
+              customHostname: draftHostname.trim(),
+              reconnectTimeout: Math.max(10, Number(draftReconnect) || 300),
+              mtu: mtuNum && !Number.isNaN(mtuNum) ? mtuNum : null,
+              dpdInterval: dpdNum && !Number.isNaN(dpdNum) ? dpdNum : null,
+            });
+            setTunablesOpen(false);
+          }}
+        >
+          <div className="dialog-header">
+            <h2 className="dialog-title">{dict.settings.connection.tunablesTitle}</h2>
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon"
+              aria-label={dict.common.close}
+              onClick={() => setTunablesOpen(false)}
+            >
+              <IconClose />
+            </button>
+          </div>
+          <div className="dialog-body">
+            <div className="field">
+              <label htmlFor="inp-tune-host">{dict.settings.connection.customHostnameLabel}</label>
+              <input
+                id="inp-tune-host"
+                type="text"
+                className="text-input mono"
+                value={draftHostname}
+                onChange={(e) => setDraftHostname(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="inp-tune-reconnect">{dict.settings.connection.reconnectTimeoutLabel}</label>
+              <input
+                id="inp-tune-reconnect"
+                type="number"
+                min={10}
+                max={3600}
+                className="text-input mono"
+                value={draftReconnect}
+                onChange={(e) => setDraftReconnect(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="inp-tune-mtu">{dict.settings.connection.mtuLabel}</label>
+              <input
+                id="inp-tune-mtu"
+                type="number"
+                min={576}
+                max={1500}
+                className="text-input mono"
+                value={draftMtu}
+                onChange={(e) => setDraftMtu(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="inp-tune-dpd">{dict.settings.connection.dpdLabel}</label>
+              <input
+                id="inp-tune-dpd"
+                type="number"
+                min={10}
+                max={600}
+                className="text-input mono"
+                value={draftDpd}
+                onChange={(e) => setDraftDpd(e.target.value)}
+              />
+            </div>
+          </div>
+          <div className="dialog-footer">
+            <button type="button" className="btn" onClick={() => setTunablesOpen(false)}>
+              {dict.common.cancel}
+            </button>
+            <button type="submit" className="btn btn-primary">
+              {dict.common.save}
+            </button>
+          </div>
+        </form>
+      </dialog>
+
+      {/* HIP XML Preview Dialog */}
+      <dialog
+        ref={hipDialogRef}
+        className="app-dialog"
+        style={{ width: "min(620px, calc(100vw - 24px))" }}
+        onCancel={(e) => {
+          e.preventDefault();
+          setHipPreview(null);
+        }}
+      >
+        <div className="dialog-header">
+          <h2 className="dialog-title">{dict.settings.hip.previewModalTitle}</h2>
+          <button
+            type="button"
+            className="btn btn-ghost btn-icon"
+            aria-label={dict.common.close}
+            onClick={() => setHipPreview(null)}
+          >
+            <IconClose />
+          </button>
+        </div>
+        <div className="dialog-body">
+          <pre className="log-viewer">{hipPreview?.xmlPreview ?? ""}</pre>
+        </div>
+        <div className="dialog-footer">
+          <button type="button" className="btn btn-primary" onClick={() => setHipPreview(null)}>
+            {dict.common.close}
+          </button>
+        </div>
+      </dialog>
+    </div>
+  );
+}

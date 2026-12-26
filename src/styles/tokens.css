@@ -1,0 +1,185 @@
+/* Design tokens for GPClient Open — crisp desktop & mobile native palette */
+:root {
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", "SF Mono", "JetBrains Mono", Consolas, monospace;
+
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+  --radius-pill: 9999px;
+
+  --sidebar-width: 224px;
+  --content-max: 720px;
+
+  /* Default light tokens */
+  color-scheme: light;
+  --bg-sidebar: #f1f2f5;
+  --bg-canvas: #f8f9fb;
+  --bg-surface: #ffffff;
+  --bg-surface-hover: #f3f5f8;
+  --bg-surface-active: #eef4ff;
+  --bg-input: #ffffff;
+  --bg-control: #e8ecf2;
+  --bg-control-active: #ffffff;
+  --bg-notice: #eff4ff;
+  --bg-sms: #fffbeb;
+
+  --border-subtle: #dfe3ea;
+  --border-strong: #c5ccd8;
+  --border-notice: #bfd4ff;
+  --border-sms: #d97706;
+
+  --text-primary: #14171c;
+  --text-secondary: #4b5563;
+  --text-muted: #5b6472;
+
+  --accent: #1d4ed8;
+  --accent-hover: #1e40af;
+  --accent-fg: #ffffff;
+  --focus-ring: #2563eb;
+
+  --status-connected: #059669;
+  --status-connected-bg: #ecfdf5;
+  --status-connected-border: #a7f3d0;
+  --status-connected-text: #065f46;
+
+  --status-warning: #d97706;
+  --status-warning-text: #92400e;
+
+  --status-danger: #dc2626;
+  --status-danger-hover: #b91c1c;
+  --status-danger-bg: #fef2f2;
+  --status-danger-border: #fecaca;
+  --status-danger-text: #991b1b;
+
+  --status-idle: #64748b;
+  --shadow-control: 0 1px 2px rgba(15, 23, 42, 0.08);
+  --shadow-menu: 0 10px 28px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.08);
+  --bg-menu: #ffffff;
+  --scrollbar-thumb: rgba(15, 23, 42, 0.22);
+  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.36);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-sidebar: #181818;
+  --bg-canvas: #1d1d1d;
+  --bg-surface: #252525;
+  --bg-surface-hover: #2d2d2d;
+  --bg-surface-active: #2c313b;
+  --bg-input: #1a1a1a;
+  --bg-control: #181818;
+  --bg-control-active: #3c4049;
+  --bg-notice: #1f2530;
+  --bg-sms: #261f12;
+
+  --border-subtle: #333333;
+  --border-strong: #464646;
+  --border-notice: #2e3b52;
+  --border-sms: #d97706;
+
+  --text-primary: #f2f2f2;
+  --text-secondary: #a8a8a8;
+  --text-muted: #9a9a9a;
+
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-fg: #ffffff;
+  --focus-ring: #60a5fa;
+
+  --status-connected: #10b981;
+  --status-connected-bg: #122720;
+  --status-connected-border: #1e4d3e;
+  --status-connected-text: #34d399;
+
+  --status-warning: #f59e0b;
+  --status-warning-text: #fbbf24;
+
+  --status-danger: #dc2626;
+  --status-danger-hover: #b91c1c;
+  --status-danger-bg: #2c1718;
+  --status-danger-border: #5c2528;
+  --status-danger-text: #f87171;
+
+  --status-idle: #737373;
+  --shadow-control: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-menu: 0 14px 36px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.32);
+  --bg-menu: #2b2c30;
+  --scrollbar-thumb: rgba(255, 255, 255, 0.18);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.32);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar-thumb);
+  border-radius: 9999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scrollbar-thumb-hover);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+
+::selection {
+  background-color: var(--accent);
+  color: var(--accent-fg);
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

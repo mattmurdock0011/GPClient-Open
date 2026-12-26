@@ -1,0 +1,186 @@
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use chrono::Local;
+use keyring::Entry;
+use uuid::Uuid;
+
+use crate::models::{
+    resolve_openconnect_binary, AppSettings, PersistedStore, SaveProfileInput, VpnProfile,
+};
+
+const KEYRING_SERVICE: &str = "org.gpclientopen.vault";
+
+pub struct StorageManager {
+    config_dir: PathBuf,
+}
+
+impl StorageManager {
+    pub fn new() -> Self {
+        let base = dirs::data_local_dir()
+            .or_else(dirs::config_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let config_dir = base.join("GPClientOpen");
+        let _ = fs::create_dir_all(config_dir.join("logs"));
+        Self { config_dir }
+    }
+
+    pub fn config_file_path(&self) -> PathBuf {
+        self.config_dir.join("config.json")
+    }
+
+    pub fn log_file_path(&self) -> PathBuf {
+        self.config_dir.join("logs").join("gpclient.log")
+    }
+
+    pub fn load_store(&self) -> PersistedStore {
+        let path = self.config_file_path();
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(mut parsed) = serde_json::from_str::<PersistedStore>(&raw) {
+                if parsed.settings.openconnect_path.trim().is_empty()
+                    || !std::path::Path::new(&parsed.settings.openconnect_path).exists()
+                {
+                    parsed.settings.openconnect_path = resolve_openconnect_binary();
+                }
+                for p in &mut parsed.profiles {
+                    p.has_saved_password = self.has_password(&p.id);
+                }
+                return parsed;
+            }
+        }
+
+        // Clean first-run empty profile list; users add their own VPN servers via the UI.
+        let store = PersistedStore {
+            active_profile_id: None,
+            profiles: Vec::new(),
+            settings: AppSettings::default(),
+        };
+        let _ = self.save_store(&store);
+        store
+    }
+
+    pub fn save_store(&self, store: &PersistedStore) -> Result<(), String> {
+        fs::create_dir_all(&self.config_dir).map_err(|e| e.to_string())?;
+        let json = serde_json::to_string_pretty(store).map_err(|e| e.to_string())?;
+        fs::write(self.config_file_path(), json).map_err(|e| e.to_string())
+    }
+
+    pub fn save_profile(&self, store: &mut PersistedStore, input: SaveProfileInput) -> Result<VpnProfile, String> {
+        let name = input.name.trim().to_string();
+        let server = input.server.trim().to_string();
+        if name.is_empty() {
+            return Err("Profil adı boş olamaz.".to_string());
+        }
+        if server.is_empty() {
+            return Err("Sunucu adresi boş olamaz.".to_string());
+        }
+
+        let id = input
+            .id
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        if let Some(pwd) = input.password {
+            if store.settings.remember_passwords && !pwd.is_empty() {
+                self.set_password(&id, &pwd)?;
+            } else if pwd.is_empty() {
+                let _ = self.delete_password(&id);
+            }
+        }
+
+        let has_saved = self.has_password(&id);
+        let existing_last = store
+            .profiles
+            .iter()
+            .find(|p| p.id == id)
+            .and_then(|p| p.last_connected_at.clone());
+
+        let profile = VpnProfile {
+            id: id.clone(),
+            name,
+            server,
+            protocol: input.protocol,
+            use_direct_gateway: input.use_direct_gateway,
+            auth_group: input.auth_group.trim().to_string(),
+            username: if store.settings.remember_usernames {
+                input.username.trim().to_string()
+            } else {
+                String::new()
+            },
+            has_saved_password: has_saved,
+            server_cert_pin: input.server_cert_pin.trim().to_string(),
+            notes: input.notes.trim().to_string(),
+            last_connected_at: existing_last,
+        };
+
+        if let Some(pos) = store.profiles.iter().position(|p| p.id == id) {
+            store.profiles[pos] = profile.clone();
+        } else {
+            store.profiles.push(profile.clone());
+        }
+
+        if store.active_profile_id.is_none() {
+            store.active_profile_id = Some(id);
+        }
+
+        self.save_store(store)?;
+        Ok(profile)
+    }
+
+    pub fn delete_profile(&self, store: &mut PersistedStore, profile_id: &str) -> Result<(), String> {
+        let _ = self.delete_password(profile_id);
+        store.profiles.retain(|p| p.id != profile_id);
+        if store.active_profile_id.as_deref() == Some(profile_id) {
+            store.active_profile_id = store.profiles.first().map(|p| p.id.clone());
+        }
+        self.save_store(store)
+    }
+
+    pub fn reset_settings_preserving_data(&self, store: &mut PersistedStore) -> Result<AppSettings, String> {
+        let preserved_cert_enabled = store.settings.client_cert_enabled;
+        let preserved_cert_path = store.settings.client_cert_path.clone();
+        let preserved_lang = store.settings.language.clone();
+
+        let mut fresh = AppSettings::default();
+        fresh.client_cert_enabled = preserved_cert_enabled;
+        fresh.client_cert_path = preserved_cert_path;
+        fresh.language = preserved_lang;
+
+        store.settings = fresh.clone();
+        self.save_store(store)?;
+        Ok(fresh)
+    }
+
+    pub fn set_password(&self, profile_id: &str, password: &str) -> Result<(), String> {
+        let entry = Entry::new(KEYRING_SERVICE, profile_id).map_err(|e| e.to_string())?;
+        entry.set_password(password).map_err(|e| e.to_string())
+    }
+
+    pub fn get_password(&self, profile_id: &str) -> Option<String> {
+        let entry = Entry::new(KEYRING_SERVICE, profile_id).ok()?;
+        entry.get_password().ok().filter(|s| !s.is_empty())
+    }
+
+    pub fn has_password(&self, profile_id: &str) -> bool {
+        self.get_password(profile_id).is_some()
+    }
+
+    pub fn delete_password(&self, profile_id: &str) -> Result<(), String> {
+        let entry = Entry::new(KEYRING_SERVICE, profile_id).map_err(|e| e.to_string())?;
+        match entry.delete_credential() {
+            Ok(_) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub fn append_log_line(&self, level: &str, message: &str) {
+        let log_path = self.log_file_path();
+        if let Some(parent) = log_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(log_path) {
+            let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
+            let _ = writeln!(file, "[{ts}] [{level}] {message}");
+        }
+    }
+}

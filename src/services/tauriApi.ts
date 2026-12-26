@@ -1,0 +1,376 @@
+import type {
+  AppSettings,
+  EnvironmentInfo,
+  HipPreviewReport,
+  LogEntry,
+  PersistedStore,
+  SaveProfileInput,
+  VpnStatusSnapshot,
+} from "../types/vpn";
+
+declare global {
+  interface Window {
+    __TAURI_INTERNALS__?: unknown;
+  }
+}
+
+export const isTauriRuntime = (): boolean =>
+  typeof window !== "undefined" && Boolean(window.__TAURI_INTERNALS__);
+
+async function invokeTauri<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<T>(cmd, args);
+}
+
+// Browser-only in-memory fallback (used strictly when running Vite standalone for UI/Unslop preview)
+const previewSettings: AppSettings = {
+  theme: "dark",
+  language: "tr",
+  systemTrayFlyout: false,
+  atLogin: "dont_start",
+  onManualLaunch: "show_main",
+  trafficRouting: "system_vpn",
+  localProxyPort: 1080,
+  reportedOs: "win",
+  clientVersion: "",
+  gatewaySelection: "auto",
+  gatewayIpPreference: "auto",
+  ipv4OnlyTunnel: false,
+  forceTcpTransport: false,
+  disableXmlPost: false,
+  customHostname: "",
+  reconnectTimeout: 300,
+  mtu: null,
+  dpdInterval: null,
+  hipEnabled: false,
+  hipGenerationMode: "auto",
+  hipScriptPath: "",
+  hipDetector: "auto",
+  lastHipReportAt: null,
+  rememberUsernames: true,
+  rememberPasswords: true,
+  rememberSessionCookies: true,
+  useSystemBrowser: false,
+  browser: "auto",
+  clientCertEnabled: false,
+  clientCertPath: "",
+  ignoreCertErrors: false,
+  logLevel: "info",
+  openconnectPath: "C:\\Program Files\\OpenConnect\\openconnect.exe",
+  checkUpdatesAuto: true,
+  featureHighlights: true,
+};
+
+let previewStore: PersistedStore = {
+  activeProfileId: "demo-gp",
+  profiles: [
+    {
+      id: "demo-gp",
+      name: "Corporate GlobalProtect",
+      server: "vpn.example.com",
+      protocol: "gp",
+      useDirectGateway: true,
+      authGroup: "",
+      username: "user@example.com",
+      hasSavedPassword: true,
+      serverCertPin: "",
+      notes: "GlobalProtect Gateway • SMS 2FA",
+      lastConnectedAt: null,
+    },
+    {
+      id: "demo-office",
+      name: "Branch Office (AnyConnect)",
+      server: "anyconnect.example.com",
+      protocol: "anyconnect",
+      useDirectGateway: false,
+      authGroup: "Employees",
+      username: "jdoe",
+      hasSavedPassword: false,
+      serverCertPin: "",
+      notes: "Sample secondary profile",
+      lastConnectedAt: null,
+    },
+  ],
+  settings: { ...previewSettings },
+};
+
+let previewStatus: VpnStatusSnapshot = {
+  state: "disconnected",
+  message: "",
+  activeProfileId: "demo-gp",
+  activeServer: "vpn.example.com",
+  assignedIp: "",
+  tunnelProtocol: "",
+  connectedAtEpochMs: null,
+  pendingSmsPrompt: null,
+  pendingCertServer: null,
+  pendingCertPin: null,
+};
+
+let previewLogs: LogEntry[] = [
+  {
+    timestamp: "00:55:10",
+    level: "INFO",
+    message: "[Preview] Standalone browser preview mode (Tauri native engine active in desktop app).",
+  },
+];
+
+const previewStateListeners = new Set<(s: VpnStatusSnapshot) => void>();
+const previewLogListeners = new Set<(l: LogEntry) => void>();
+
+function emitPreviewState(next: VpnStatusSnapshot) {
+  previewStatus = next;
+  previewStateListeners.forEach((fn) => fn(next));
+}
+
+function emitPreviewLog(level: string, message: string) {
+  const entry: LogEntry = {
+    timestamp: new Date().toTimeString().slice(0, 8),
+    level,
+    message,
+  };
+  previewLogs = [...previewLogs, entry];
+  previewLogListeners.forEach((fn) => fn(entry));
+}
+
+export const vpnApi = {
+  async getInitialState(): Promise<[PersistedStore, VpnStatusSnapshot, EnvironmentInfo]> {
+    if (isTauriRuntime()) {
+      return invokeTauri("get_initial_state");
+    }
+    return [
+      structuredClone(previewStore),
+      structuredClone(previewStatus),
+      {
+        os: "windows",
+        arch: "x86_64",
+        appVersion: "1.0.0",
+        openconnectPath: "C:\\Program Files\\OpenConnect\\openconnect.exe",
+        openconnectAvailable: true,
+        openconnectVersion: "OpenConnect version v9.12 (Browser Preview)",
+        logFilePath: "%LOCALAPPDATA%\\GPClientOpen\\logs\\gpclient.log",
+        configFilePath: "%LOCALAPPDATA%\\GPClientOpen\\config.json",
+        backendKind: "windows-openconnect-conpty",
+      },
+    ];
+  },
+
+  async saveProfile(input: SaveProfileInput): Promise<PersistedStore> {
+    if (isTauriRuntime()) {
+      return invokeTauri("save_profile", { input });
+    }
+    const id = input.id || `prof-${Date.now()}`;
+    const existing = previewStore.profiles.find((p) => p.id === id);
+    const hasSavedPassword =
+      input.password === null
+        ? Boolean(existing?.hasSavedPassword)
+        : input.password.length > 0 && previewStore.settings.rememberPasswords;
+    const next = {
+      id,
+      name: input.name.trim(),
+      server: input.server.trim(),
+      protocol: input.protocol,
+      useDirectGateway: input.useDirectGateway,
+      authGroup: input.authGroup.trim(),
+      username: input.username.trim(),
+      hasSavedPassword,
+      serverCertPin: input.serverCertPin.trim(),
+      notes: input.notes.trim(),
+      lastConnectedAt: existing?.lastConnectedAt ?? null,
+    };
+    const idx = previewStore.profiles.findIndex((p) => p.id === id);
+    if (idx >= 0) previewStore.profiles[idx] = next;
+    else previewStore.profiles.push(next);
+    previewStore.activeProfileId = id;
+    return structuredClone(previewStore);
+  },
+
+  async deleteProfile(profileId: string): Promise<PersistedStore> {
+    if (isTauriRuntime()) {
+      return invokeTauri("delete_profile", { profileId });
+    }
+    previewStore.profiles = previewStore.profiles.filter((p) => p.id !== profileId);
+    if (previewStore.activeProfileId === profileId) {
+      previewStore.activeProfileId = previewStore.profiles[0]?.id ?? null;
+    }
+    return structuredClone(previewStore);
+  },
+
+  async setActiveProfile(profileId: string): Promise<PersistedStore> {
+    if (isTauriRuntime()) {
+      return invokeTauri("set_active_profile", { profileId });
+    }
+    previewStore.activeProfileId = profileId;
+    return structuredClone(previewStore);
+  },
+
+  async clearProfilePassword(profileId: string): Promise<PersistedStore> {
+    if (isTauriRuntime()) {
+      return invokeTauri("clear_profile_password", { profileId });
+    }
+    const p = previewStore.profiles.find((x) => x.id === profileId);
+    if (p) p.hasSavedPassword = false;
+    return structuredClone(previewStore);
+  },
+
+  async updateSettings(settings: AppSettings): Promise<AppSettings> {
+    if (isTauriRuntime()) {
+      return invokeTauri("update_settings", { settings });
+    }
+    previewStore.settings = structuredClone(settings);
+    return structuredClone(settings);
+  },
+
+  async resetSettings(): Promise<AppSettings> {
+    if (isTauriRuntime()) {
+      return invokeTauri("reset_settings");
+    }
+    const lang = previewStore.settings.language;
+    previewStore.settings = { ...previewSettings, language: lang };
+    return structuredClone(previewStore.settings);
+  },
+
+  async connectVpn(profileId: string, oneTimePassword?: string): Promise<void> {
+    if (isTauriRuntime()) {
+      return invokeTauri("connect_vpn", {
+        profileId,
+        oneTimePassword: oneTimePassword || null,
+      });
+    }
+    const p = previewStore.profiles.find((x) => x.id === profileId);
+    if (!p) throw new Error("Profil bulunamadı.");
+    emitPreviewLog("INFO", `[Preview] Connecting to ${p.server} (${p.protocol})...`);
+    emitPreviewState({
+      ...previewStatus,
+      state: "connecting",
+      activeProfileId: p.id,
+      activeServer: p.server,
+      message: `${p.server}...`,
+    });
+    window.setTimeout(() => {
+      emitPreviewLog("INFO", "Please enter your token code");
+      emitPreviewState({
+        ...previewStatus,
+        state: "waiting_for_sms",
+        activeProfileId: p.id,
+        activeServer: p.server,
+        pendingSmsPrompt: "Please enter your token code",
+        message: `${p.server} — SMS / OTP`,
+      });
+    }, 350);
+  },
+
+  async disconnectVpn(): Promise<void> {
+    if (isTauriRuntime()) {
+      return invokeTauri("disconnect_vpn");
+    }
+    emitPreviewLog("INFO", "[Preview] Disconnected cleanly.");
+    emitPreviewState({
+      state: "disconnected",
+      message: "",
+      activeProfileId: previewStatus.activeProfileId,
+      activeServer: previewStatus.activeServer,
+      assignedIp: "",
+      tunnelProtocol: "",
+      connectedAtEpochMs: null,
+      pendingSmsPrompt: null,
+      pendingCertServer: null,
+      pendingCertPin: null,
+    });
+  },
+
+  async submitSmsCode(code: string): Promise<void> {
+    if (isTauriRuntime()) {
+      return invokeTauri("submit_sms_code", { code });
+    }
+    emitPreviewLog("INFO", "[Preview] SMS code submitted.");
+    emitPreviewState({
+      ...previewStatus,
+      state: "connected",
+      assignedIp: "10.222.160.24",
+      tunnelProtocol: "ESP (UDP)",
+      connectedAtEpochMs: Date.now(),
+      pendingSmsPrompt: null,
+      message: "10.222.160.24",
+    });
+  },
+
+  async respondCertApproval(accept: boolean, savePin: boolean, pin?: string | null): Promise<void> {
+    if (isTauriRuntime()) {
+      return invokeTauri("respond_cert_approval", {
+        accept,
+        savePin,
+        pin: pin ?? null,
+      });
+    }
+    emitPreviewState({
+      ...previewStatus,
+      state: accept ? "connecting" : "disconnected",
+      pendingCertServer: null,
+      pendingCertPin: null,
+    });
+  },
+
+  async getLogs(): Promise<LogEntry[]> {
+    if (isTauriRuntime()) {
+      return invokeTauri("get_logs");
+    }
+    return [...previewLogs];
+  },
+
+  async clearLogs(): Promise<void> {
+    if (isTauriRuntime()) {
+      return invokeTauri("clear_logs");
+    }
+    previewLogs = [];
+  },
+
+  async previewHipReport(): Promise<HipPreviewReport> {
+    if (isTauriRuntime()) {
+      return invokeTauri("preview_hip_report");
+    }
+    return {
+      generatedAt: new Date().toISOString().slice(0, 19).replace("T", " "),
+      osName: "windows",
+      hostName: "DESKTOP-LOCAL",
+      architecture: "x86_64",
+      xmlPreview: `<?xml version="1.0" encoding="UTF-8"?>\n<hip-report name="hip-report">\n  <host-info>\n    <os>windows</os>\n    <arch>x86_64</arch>\n    <client-version>GPClient Open 1.0.0</client-version>\n  </host-info>\n</hip-report>`,
+    };
+  },
+
+  async revealLogFile(): Promise<void> {
+    if (isTauriRuntime()) {
+      return invokeTauri("reveal_log_file");
+    }
+  },
+
+  async pickFile(filters: { name: string; extensions: string[] }[]): Promise<string | null> {
+    if (isTauriRuntime()) {
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      const res = await open({ multiple: false, filters });
+      return typeof res === "string" ? res : null;
+    }
+    return null;
+  },
+
+  async subscribeEvents(
+    onState: (s: VpnStatusSnapshot) => void,
+    onLog: (l: LogEntry) => void
+  ): Promise<() => void> {
+    if (isTauriRuntime()) {
+      const { listen } = await import("@tauri-apps/api/event");
+      const unState = await listen<VpnStatusSnapshot>("vpn://state", (e) => onState(e.payload));
+      const unLog = await listen<LogEntry>("vpn://log", (e) => onLog(e.payload));
+      return () => {
+        unState();
+        unLog();
+      };
+    }
+    previewStateListeners.add(onState);
+    previewLogListeners.add(onLog);
+    return () => {
+      previewStateListeners.delete(onState);
+      previewLogListeners.delete(onLog);
+    };
+  },
+};

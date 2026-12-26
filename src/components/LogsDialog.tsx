@@ -1,0 +1,79 @@
+import { useEffect, useRef, useState } from "react";
+import type { Dictionary } from "../i18n";
+import type { LogEntry } from "../types/vpn";
+import { IconClose } from "./Icons";
+
+interface LogsDialogProps {
+  open: boolean;
+  logs: LogEntry[];
+  dict: Dictionary;
+  onClose: () => void;
+  onClear: () => void;
+}
+
+export function LogsDialog({ open, logs, dict, onClose, onClear }: LogsDialogProps) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    const dlg = dialogRef.current;
+    if (!dlg) return;
+    if (open && !dlg.open) dlg.showModal();
+    if (!open && dlg.open) dlg.close();
+  }, [open]);
+
+  const formatted =
+    logs.length === 0
+      ? dict.settings.diagnostics.logsEmpty
+      : logs.map((l) => `[${l.timestamp}] [${l.level}] ${l.message}`).join("\n");
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(formatted);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    } catch {
+      // Clipboard may be unavailable in restricted contexts
+    }
+  };
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="app-dialog"
+      style={{ width: "min(680px, calc(100vw - 24px))" }}
+      onCancel={(e) => {
+        e.preventDefault();
+        onClose();
+      }}
+    >
+      <div className="dialog-header">
+        <h2 className="dialog-title">{dict.settings.diagnostics.logsModalTitle}</h2>
+        <button
+          type="button"
+          className="btn btn-ghost btn-icon"
+          onClick={onClose}
+          aria-label={dict.common.close}
+        >
+          <IconClose />
+        </button>
+      </div>
+
+      <div className="dialog-body">
+        <pre className="log-viewer">{formatted}</pre>
+      </div>
+
+      <div className="dialog-footer">
+        <button type="button" className="btn" onClick={handleCopy}>
+          {copied ? dict.common.copied : dict.common.copy}
+        </button>
+        <button type="button" className="btn" onClick={onClear}>
+          {dict.common.clear}
+        </button>
+        <button type="button" className="btn btn-primary" onClick={onClose}>
+          {dict.common.close}
+        </button>
+      </div>
+    </dialog>
+  );
+}

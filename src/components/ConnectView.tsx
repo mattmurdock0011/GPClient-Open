@@ -1,0 +1,444 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { Dictionary } from "../i18n";
+import {
+  PROTOCOL_OPTIONS,
+  type EnvironmentInfo,
+  type LogEntry,
+  type VpnProfile,
+  type VpnStatusSnapshot,
+} from "../types/vpn";
+import { IconEdit, IconInfo, IconLock, IconPlus, IconStatusGlyph, IconTrash } from "./Icons";
+
+interface ConnectViewProps {
+  profiles: VpnProfile[];
+  activeProfileId: string | null;
+  status: VpnStatusSnapshot;
+  envInfo: EnvironmentInfo | null;
+  logs: LogEntry[];
+  dict: Dictionary;
+  onSelectProfile: (id: string) => void;
+  onAddProfile: () => void;
+  onEditProfile: (profile: VpnProfile) => void;
+  onDeleteProfile: (profile: VpnProfile) => void;
+  onConnect: (profileId: string, oneTimePassword?: string) => Promise<void>;
+  onDisconnect: () => Promise<void>;
+  onSubmitSms: (code: string) => Promise<void>;
+  onRespondCert: (accept: boolean, savePin: boolean, pin?: string | null) => Promise<void>;
+  onOpenLogs: () => void;
+}
+
+function formatDuration(epochMs: number | null, nowMs: number): string {
+  if (!epochMs) return "00:00:00";
+  const totalSec = Math.max(0, Math.floor((nowMs - epochMs) / 1000));
+  const h = String(Math.floor(totalSec / 3600)).padStart(2, "0");
+  const m = String(Math.floor((totalSec % 3600) / 60)).padStart(2, "0");
+  const s = String(totalSec % 60).padStart(2, "0");
+  return `${h}:${m}:${s}`;
+}
+
+export function ConnectView({
+  profiles,
+  activeProfileId,
+  status,
+  envInfo,
+  logs,
+  dict,
+  onSelectProfile,
+  onAddProfile,
+  onEditProfile,
+  onDeleteProfile,
+  onConnect,
+  onDisconnect,
+  onSubmitSms,
+  onRespondCert,
+  onOpenLogs,
+}: ConnectViewProps) {
+  const [search, setSearch] = useState("");
+  const [oneTimePassword, setOneTimePassword] = useState("");
+  const [smsCode, setSmsCode] = useState("");
+  const [saveCertPin, setSaveCertPin] = useState(true);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(Date.now());
+  const smsInputRef = useRef<HTMLInputElement>(null);
+
+  const selectedProfile = useMemo(
+    () => profiles.find((p) => p.id === activeProfileId) ?? profiles[0] ?? null,
+    [profiles, activeProfileId]
+  );
+
+  const filteredProfiles = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return profiles;
+    return profiles.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        p.server.toLowerCase().includes(q) ||
+        p.username.toLowerCase().includes(q)
+    );
+  }, [profiles, search]);
+
+  useEffect(() => {
+    if (status.state !== "connected") return;
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [status.state]);
+
+  useEffect(() => {
+    if (status.state === "waiting_for_sms") {
+      setSmsCode("");
+      window.setTimeout(() => smsInputRef.current?.focus(), 60);
+    }
+  }, [status.state]);
+
+  const isBusyOrConnected =
+    status.state === "connected" ||
+    status.state === "connecting" ||
+    status.state === "waiting_for_sms" ||
+    status.state === "verifying_sms" ||
+    status.state === "waiting_for_cert_approval";
+
+  const statusGlyphKind: "connected" | "warning" | "error" | "idle" =
+    status.state === "connected"
+      ? "connected"
+      : status.state === "error"
+      ? "error"
+      : status.state === "disconnected"
+      ? "idle"
+      : "warning";
+
+  const statusBarClass =
+    status.state === "connected"
+      ? "status-bar connected"
+      : status.state === "error"
+      ? "status-bar error"
+      : "status-bar";
+
+  const handlePrimaryAction = async () => {
+    setActionError(null);
+    if (isBusyOrConnected) {
+      await onDisconnect();
+      return;
+    }
+    if (!selectedProfile) {
+      onAddProfile();
+      return;
+    }
+    try {
+      await onConnect(selectedProfile.id, oneTimePassword || undefined);
+      setOneTimePassword("");
+    } catch (err) {
+      setActionError(String(err));
+    }
+  };
+
+  const handleSmsSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!smsCode.trim()) return;
+    setActionError(null);
+    try {
+      await onSubmitSms(smsCode.trim());
+      setSmsCode("");
+    } catch (err) {
+      setActionError(String(err));
+    }
+  };
+
+  const primaryButtonLabel =
+    status.state === "connected"
+      ? dict.connect.disconnectBtn
+      : isBusyOrConnected
+      ? dict.connect.cancelBtn
+      : status.state === "error"
+      ? dict.connect.retryBtn
+      : dict.connect.connectBtn;
+
+  const primaryButtonClass =
+    status.state === "connected"
+      ? "btn btn-danger btn-lg"
+      : isBusyOrConnected
+      ? "btn btn-lg"
+      : "btn btn-primary btn-lg";
+
+  const protocolShort = (code: VpnProfile["protocol"]) =>
+    PROTOCOL_OPTIONS.find((p) => p.value === code)?.short ?? code.toUpperCase();
+
+  return (
+    <div className="content-container">
+      {envInfo && !envInfo.openconnectAvailable && (
+        <div className="notice-banner error" role="alert">
+          <IconInfo size={16} />
+          <span>{dict.connect.openconnectMissing}</span>
+        </div>
+      )}
+
+      {/* Unified Live Status & Telemetry Card */}
+      <section className={statusBarClass} aria-live="polite">
+        <div className="status-top-row">
+          <div className="status-lead">
+            <span className={`status-glyph ${statusGlyphKind}`} aria-hidden="true">
+              <IconStatusGlyph state={statusGlyphKind} size={20} />
+            </span>
+            <div>
+              <h1 className="status-title">{dict.status[status.state]}</h1>
+              <p className="status-subtitle">
+                {status.message ||
+                  (selectedProfile
+                    ? `${selectedProfile.name} (${selectedProfile.server})`
+                    : dict.connect.emptyTitle)}
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            className={`${primaryButtonClass} status-primary-cta`}
+            disabled={status.state === "disconnecting" || (!selectedProfile && !isBusyOrConnected)}
+            onClick={handlePrimaryAction}
+          >
+            {primaryButtonLabel}
+          </button>
+        </div>
+
+        {status.state === "connected" && (
+          <div className="telemetry-inline" aria-label="Tunnel telemetry">
+            <div className="telemetry-item">
+              <span className="telemetry-label">{dict.connect.assignedIp}</span>
+              <span className="telemetry-value">{status.assignedIp || "—"}</span>
+            </div>
+            <div className="telemetry-item">
+              <span className="telemetry-label">{dict.connect.tunnelMode}</span>
+              <span className="telemetry-value">{status.tunnelProtocol || "TLS / ESP"}</span>
+            </div>
+            <div className="telemetry-item">
+              <span className="telemetry-label">{dict.connect.duration}</span>
+              <span className="telemetry-value">
+                {formatDuration(status.connectedAtEpochMs, nowMs)}
+              </span>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {actionError && (
+        <div className="notice-banner error" role="alert">
+          <IconInfo size={16} />
+          <span>{actionError}</span>
+        </div>
+      )}
+
+      {/* Inline SMS / OTP Challenge Card */}
+      {status.state === "waiting_for_sms" && (
+        <section className="sms-panel" aria-label={dict.connect.smsTitle}>
+          <h2 className="sms-title">{dict.connect.smsTitle}</h2>
+          <p className="setting-desc">
+            {status.pendingSmsPrompt || dict.connect.smsCodePlaceholder}
+          </p>
+          <form className="sms-form" onSubmit={handleSmsSubmit}>
+            <label htmlFor="sms-otp-input" className="setting-title" style={{ position: "absolute", width: 1, height: 1, overflow: "hidden" }}>
+              {dict.connect.smsCodeLabel}
+            </label>
+            <input
+              ref={smsInputRef}
+              id="sms-otp-input"
+              type="text"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              className="text-input sms-input"
+              value={smsCode}
+              onChange={(e) => setSmsCode(e.target.value)}
+              placeholder={dict.connect.smsCodePlaceholder}
+            />
+            <button type="submit" className="btn btn-primary btn-lg">
+              {dict.connect.smsSubmit}
+            </button>
+          </form>
+        </section>
+      )}
+
+      {/* Inline Certificate Approval Card */}
+      {status.state === "waiting_for_cert_approval" && (
+        <section className="sms-panel" aria-label={dict.connect.certTitle}>
+          <h2 className="sms-title">{dict.connect.certTitle}</h2>
+          <p className="setting-desc">
+            <strong>{status.pendingCertServer}</strong> — {dict.connect.certDesc}
+          </p>
+          {status.pendingCertPin && (
+            <div className="setting-mono">
+              {dict.connect.certFingerprint}: {status.pendingCertPin}
+            </div>
+          )}
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={saveCertPin}
+              onChange={(e) => setSaveCertPin(e.target.checked)}
+            />
+            <span className="setting-desc">{dict.connect.certSavePin}</span>
+          </label>
+          <div className="setting-control">
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => onRespondCert(true, saveCertPin, status.pendingCertPin)}
+            >
+              {dict.common.confirm}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => onRespondCert(false, false, null)}
+            >
+              {dict.common.reject}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Quick Password Input when selected profile doesn't have a saved password yet */}
+      {selectedProfile && !selectedProfile.hasSavedPassword && !isBusyOrConnected && (
+        <section className="section-block">
+          <div className="setting-group">
+            <div className="setting-row setting-row-stack">
+              <div className="field">
+                <label htmlFor="quick-connect-password">
+                  {dict.connect.oneTimePasswordLabel} — {selectedProfile.name}
+                </label>
+                <input
+                  id="quick-connect-password"
+                  type="password"
+                  className="text-input"
+                  value={oneTimePassword}
+                  onChange={(e) => setOneTimePassword(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && oneTimePassword.length > 0) {
+                      void handlePrimaryAction();
+                    }
+                  }}
+                  autoComplete="current-password"
+                />
+                <span className="field-help">{dict.connect.oneTimePasswordHelp}</span>
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* Multi-Server Profile List */}
+      <section className="section-block">
+        <div className="profiles-header">
+          <h2 className="section-heading">
+            {dict.connect.title} ({profiles.length})
+          </h2>
+          <div className="setting-control">
+            <button type="button" className="btn" onClick={onOpenLogs}>
+              {dict.connect.quickLogs} ({logs.length})
+            </button>
+            <button type="button" className="btn" onClick={onAddProfile}>
+              <IconPlus size={14} />
+              <span>{dict.connect.addProfile}</span>
+            </button>
+          </div>
+        </div>
+
+        {profiles.length > 3 && (
+          <div className="field">
+            <label htmlFor="profile-search" style={{ position: "absolute", width: 1, height: 1, overflow: "hidden" }}>
+              {dict.common.searchPlaceholder}
+            </label>
+            <input
+              id="profile-search"
+              type="search"
+              className="text-input"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder={dict.common.searchPlaceholder}
+            />
+          </div>
+        )}
+
+        {profiles.length === 0 ? (
+          <div className="setting-group">
+            <div className="setting-row setting-row-stack">
+              <span className="setting-title">{dict.connect.emptyTitle}</span>
+              <span className="setting-desc">{dict.connect.emptyDesc}</span>
+              <div>
+                <button type="button" className="btn btn-primary" onClick={onAddProfile}>
+                  <IconPlus size={14} />
+                  <span>{dict.connect.addProfile}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="profile-list" role="list">
+            {filteredProfiles.map((prof) => {
+              const isSelected = selectedProfile?.id === prof.id;
+              return (
+                <div
+                  key={prof.id}
+                  role="listitem"
+                  className={`profile-row ${isSelected ? "selected" : ""}`}
+                >
+                  <button
+                    type="button"
+                    className="profile-select-btn"
+                    aria-pressed={isSelected}
+                    disabled={isBusyOrConnected}
+                    onClick={() => onSelectProfile(prof.id)}
+                  >
+                    <span className="profile-name-line">
+                      <span className="profile-name">{prof.name}</span>
+                      <span className="tag">{protocolShort(prof.protocol)}</span>
+                      {prof.protocol === "gp" && (
+                        <span className="tag">
+                          {prof.useDirectGateway
+                            ? dict.connect.directGatewayTag
+                            : dict.connect.portalTag}
+                        </span>
+                      )}
+                      {prof.hasSavedPassword ? (
+                        <span className="tag saved">
+                          <IconLock size={11} />
+                          <span>{dict.connect.savedKeychainBadge}</span>
+                        </span>
+                      ) : (
+                        <span className="tag">{dict.connect.noPasswordBadge}</span>
+                      )}
+                    </span>
+                    <span className="profile-meta-row">
+                      <span className="profile-meta">{prof.server}</span>
+                      {prof.username && <span className="profile-user">{prof.username}</span>}
+                    </span>
+                  </button>
+
+                  <div className="profile-actions">
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-icon"
+                      aria-label={`${dict.common.edit} ${prof.name}`}
+                      title={dict.common.edit}
+                      disabled={isBusyOrConnected}
+                      onClick={() => onEditProfile(prof)}
+                    >
+                      <IconEdit />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-icon"
+                      aria-label={`${dict.common.delete} ${prof.name}`}
+                      title={dict.common.delete}
+                      disabled={isBusyOrConnected}
+                      onClick={() => onDeleteProfile(prof)}
+                    >
+                      <IconTrash />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
