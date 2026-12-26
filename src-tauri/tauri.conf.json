@@ -29,12 +29,22 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["nsis", "msi"],
+    "publisher": "GPClient Open Contributors",
+    "shortDescription": "Cross-platform OpenConnect & GlobalProtect VPN client",
+    "copyright": "Copyright (c) 2026 GPClient Open Contributors (GPL-3.0)",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.ico"
-    ]
+    ],
+    "windows": {
+      "nsis": {
+        "displayLanguageSelector": true,
+        "languages": ["Turkish", "English"],
+        "installMode": "perMachine"
+      }
+    }
   }
 }
