@@ -64,6 +64,7 @@ export function App() {
     pendingSmsPrompt: null,
     pendingCertServer: null,
     pendingCertPin: null,
+    pendingGateways: [],
   });
   const [envInfo, setEnvInfo] = useState<EnvironmentInfo | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>([]);
@@ -101,7 +102,8 @@ export function App() {
             // Bring user to Connect view automatically if SMS or Cert prompt arrives while in Settings
             if (
               nextStatus.state === "waiting_for_sms" ||
-              nextStatus.state === "waiting_for_cert_approval"
+              nextStatus.state === "waiting_for_cert_approval" ||
+              nextStatus.state === "waiting_for_gateway_selection"
             ) {
               window.location.hash = "#/connect";
             }
@@ -292,6 +294,7 @@ export function App() {
             onConnect={handleConnect}
             onDisconnect={() => vpnApi.disconnectVpn()}
             onSubmitSms={(code) => vpnApi.submitSmsCode(code)}
+            onSelectGateway={(gw) => vpnApi.selectGateway(gw)}
             onRespondCert={(accept, savePin, pin) =>
               vpnApi.respondCertApproval(accept, savePin, pin)
             }

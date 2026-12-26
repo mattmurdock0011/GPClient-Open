@@ -13,9 +13,16 @@ export type VpnState =
   | "waiting_for_cert_approval"
   | "waiting_for_sms"
   | "verifying_sms"
+  | "waiting_for_gateway_selection"
   | "connected"
   | "disconnecting"
   | "error";
+
+export interface GatewayOption {
+  name: string;
+  host: string;
+  priority: number | null;
+}
 
 export type LanguageCode = "tr" | "en";
 export type ThemeMode = "light" | "system" | "dark";
@@ -108,6 +115,7 @@ export interface VpnStatusSnapshot {
   pendingSmsPrompt: string | null;
   pendingCertServer: string | null;
   pendingCertPin: string | null;
+  pendingGateways: GatewayOption[];
 }
 
 export interface LogEntry {

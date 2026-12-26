@@ -23,6 +23,7 @@ pub trait VpnBackend: Send + Sync {
         settings: &AppSettings,
     ) -> Result<(), String>;
     fn submit_sms(&self, code: &str) -> Result<(), String>;
+    fn select_gateway(&self, gateway_name: &str) -> Result<(), String>;
     fn respond_cert(&self, accept: bool) -> Result<(), String>;
     fn disconnect(&self) -> Result<(), String>;
 }

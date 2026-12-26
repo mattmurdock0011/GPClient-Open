@@ -39,7 +39,9 @@ pub fn run() {
                     // Bring window up automatically when SMS or Certificate approval is requested
                     if matches!(
                         snapshot.state,
-                        VpnState::WaitingForSms | VpnState::WaitingForCertApproval
+                        VpnState::WaitingForSms
+                            | VpnState::WaitingForCertApproval
+                            | VpnState::WaitingForGatewaySelection
                     ) {
                         if let Some(win) = handle_state.get_webview_window("main") {
                             let _ = win.unminimize();
@@ -119,6 +121,7 @@ pub fn run() {
                         | VpnState::Connecting
                         | VpnState::WaitingForSms
                         | VpnState::VerifyingSms
+                        | VpnState::WaitingForGatewaySelection
                 );
                 let flyout = st.store.lock().unwrap().settings.system_tray_flyout;
                 if is_connected || flyout {
@@ -140,6 +143,7 @@ pub fn run() {
             commands::connect_vpn,
             commands::disconnect_vpn,
             commands::submit_sms_code,
+            commands::select_gateway,
             commands::respond_cert_approval,
             commands::get_logs,
             commands::clear_logs,

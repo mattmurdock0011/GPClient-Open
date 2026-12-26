@@ -133,6 +133,11 @@ pub fn submit_sms_code(state: State<'_, AppState>, code: String) -> Result<(), S
 }
 
 #[tauri::command]
+pub fn select_gateway(state: State<'_, AppState>, gateway_name: String) -> Result<(), String> {
+    state.backend.select_gateway(&gateway_name)
+}
+
+#[tauri::command]
 pub fn respond_cert_approval(
     state: State<'_, AppState>,
     accept: bool,

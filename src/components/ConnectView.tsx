@@ -7,6 +7,7 @@ import {
   type VpnProfile,
   type VpnStatusSnapshot,
 } from "../types/vpn";
+import { AppSelect } from "./AppSelect";
 import { IconEdit, IconInfo, IconLock, IconPlus, IconStatusGlyph, IconTrash } from "./Icons";
 
 interface ConnectViewProps {
@@ -23,6 +24,7 @@ interface ConnectViewProps {
   onConnect: (profileId: string, oneTimePassword?: string) => Promise<void>;
   onDisconnect: () => Promise<void>;
   onSubmitSms: (code: string) => Promise<void>;
+  onSelectGateway: (gatewayName: string) => Promise<void>;
   onRespondCert: (accept: boolean, savePin: boolean, pin?: string | null) => Promise<void>;
   onOpenLogs: () => void;
 }
@@ -50,12 +52,14 @@ export function ConnectView({
   onConnect,
   onDisconnect,
   onSubmitSms,
+  onSelectGateway,
   onRespondCert,
   onOpenLogs,
 }: ConnectViewProps) {
   const [search, setSearch] = useState("");
   const [oneTimePassword, setOneTimePassword] = useState("");
   const [smsCode, setSmsCode] = useState("");
+  const [selectedGateway, setSelectedGateway] = useState("");
   const [saveCertPin, setSaveCertPin] = useState(true);
   const [actionError, setActionError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(Date.now());
@@ -88,13 +92,17 @@ export function ConnectView({
       setSmsCode("");
       window.setTimeout(() => smsInputRef.current?.focus(), 60);
     }
-  }, [status.state]);
+    if (status.state === "waiting_for_gateway_selection" && status.pendingGateways.length > 0) {
+      setSelectedGateway(status.pendingGateways[0].name);
+    }
+  }, [status.state, status.pendingGateways]);
 
   const isBusyOrConnected =
     status.state === "connected" ||
     status.state === "connecting" ||
     status.state === "waiting_for_sms" ||
     status.state === "verifying_sms" ||
+    status.state === "waiting_for_gateway_selection" ||
     status.state === "waiting_for_cert_approval";
 
   const statusGlyphKind: "connected" | "warning" | "error" | "idle" =
@@ -250,6 +258,46 @@ export function ConnectView({
             />
             <button type="submit" className="btn btn-primary btn-lg">
               {dict.connect.smsSubmit}
+            </button>
+          </form>
+        </section>
+      )}
+
+      {/* Inline Gateway Selection Card (Manual mode) */}
+      {status.state === "waiting_for_gateway_selection" && status.pendingGateways.length > 0 && (
+        <section className="sms-panel" aria-label={dict.connect.gatewayTitle}>
+          <h2 className="sms-title">{dict.connect.gatewayTitle}</h2>
+          <p className="setting-desc">{dict.connect.gatewayDesc}</p>
+          <form
+            className="sms-form"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const chosen = selectedGateway || status.pendingGateways[0]?.name;
+              if (!chosen) return;
+              setActionError(null);
+              try {
+                await onSelectGateway(chosen);
+              } catch (err) {
+                setActionError(String(err));
+              }
+            }}
+          >
+            <div style={{ flex: "1 1 240px", minWidth: 0 }}>
+              <AppSelect<string>
+                id="gateway-picker-select"
+                fullWidth
+                ariaLabel={dict.connect.gatewaySelectLabel}
+                value={selectedGateway || status.pendingGateways[0].name}
+                onChange={(v) => setSelectedGateway(v)}
+                options={status.pendingGateways.map((gw) => ({
+                  value: gw.name,
+                  label: gw.name,
+                  meta: gw.host || (gw.priority !== null ? `p${gw.priority}` : undefined),
+                }))}
+              />
+            </div>
+            <button type="submit" className="btn btn-primary btn-lg">
+              {dict.connect.gatewaySubmit}
             </button>
           </form>
         </section>

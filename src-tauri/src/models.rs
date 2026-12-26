@@ -197,9 +197,18 @@ pub enum VpnState {
     WaitingForCertApproval,
     WaitingForSms,
     VerifyingSms,
+    WaitingForGatewaySelection,
     Connected,
     Disconnecting,
     Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayOption {
+    pub name: String,
+    pub host: String,
+    pub priority: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,6 +224,7 @@ pub struct VpnStatusSnapshot {
     pub pending_sms_prompt: Option<String>,
     pub pending_cert_server: Option<String>,
     pub pending_cert_pin: Option<String>,
+    pub pending_gateways: Vec<GatewayOption>,
 }
 
 impl Default for VpnStatusSnapshot {
@@ -230,6 +240,7 @@ impl Default for VpnStatusSnapshot {
             pending_sms_prompt: None,
             pending_cert_server: None,
             pending_cert_pin: None,
+            pending_gateways: Vec::new(),
         }
     }
 }

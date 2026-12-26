@@ -26,7 +26,7 @@ export function ProfileDialog({
   const [name, setName] = useState("");
   const [protocol, setProtocol] = useState<VpnProtocol>("gp");
   const [server, setServer] = useState("");
-  const [useDirectGateway, setUseDirectGateway] = useState(true);
+  const [useDirectGateway, setUseDirectGateway] = useState(false);
   const [authGroup, setAuthGroup] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -67,7 +67,7 @@ export function ProfileDialog({
         setName("");
         setProtocol("gp");
         setServer("");
-        setUseDirectGateway(true);
+        setUseDirectGateway(false);
         setAuthGroup("");
         setUsername("");
         setServerCertPin("");

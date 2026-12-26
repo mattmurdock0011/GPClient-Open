@@ -105,6 +105,7 @@ let previewStatus: VpnStatusSnapshot = {
   pendingSmsPrompt: null,
   pendingCertServer: null,
   pendingCertPin: null,
+  pendingGateways: [],
 };
 
 let previewLogs: LogEntry[] = [
@@ -276,6 +277,7 @@ export const vpnApi = {
       pendingSmsPrompt: null,
       pendingCertServer: null,
       pendingCertPin: null,
+      pendingGateways: [],
     });
   },
 
@@ -291,7 +293,24 @@ export const vpnApi = {
       tunnelProtocol: "ESP (UDP)",
       connectedAtEpochMs: Date.now(),
       pendingSmsPrompt: null,
+      pendingGateways: [],
       message: "10.222.160.24",
+    });
+  },
+
+  async selectGateway(gatewayName: string): Promise<void> {
+    if (isTauriRuntime()) {
+      return invokeTauri("select_gateway", { gatewayName });
+    }
+    emitPreviewLog("INFO", `[Preview] Gateway selected: ${gatewayName}`);
+    emitPreviewState({
+      ...previewStatus,
+      state: "connected",
+      assignedIp: "10.222.160.24",
+      tunnelProtocol: "ESP (UDP)",
+      connectedAtEpochMs: Date.now(),
+      pendingGateways: [],
+      message: `${gatewayName} (10.222.160.24)`,
     });
   },
 
