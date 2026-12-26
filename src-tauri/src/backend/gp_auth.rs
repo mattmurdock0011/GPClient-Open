@@ -265,6 +265,9 @@ pub fn portal_getconfig(
             input_str: next_input_str,
         });
     }
+    if let Some(err_msg) = parse_gp_error(&body) {
+        return Err(err_msg);
+    }
 
     let policy = parse_portal_policy_xml(&body, region)?;
     Ok(GpHttpOutcome::Ready(policy))
@@ -388,35 +391,100 @@ pub fn gateway_login(
             input_str: next_input_str,
         });
     }
+    if let Some(err_msg) = parse_gp_error(&body) {
+        return Err(err_msg);
+    }
 
     let cookie = parse_jnlp_gateway_cookie(&body, &identity.computer)?;
     Ok(GpHttpOutcome::Ready(cookie))
 }
 
+/// Parses GlobalProtect MFA challenges in all three formats documented by OpenConnect (`gpst.c`):
+/// 1) XML: `<challenge><user>...</user><inputstr>...</inputstr><respmsg>...</respmsg></challenge>`
+/// 2) Raw JavaScript: `var respStatus = "Challenge"; var respMsg = "..."; thisForm.inputStr.value = "...";`
+/// 3) HTML-wrapped JavaScript: `<html><body>var respStatus = "Challenge"; ...</body></html>`
 pub fn parse_mfa_challenge(body: &str) -> Option<(String, String)> {
+    // 1. XML `<challenge>` format (case-insensitive tag matching)
+    if let Ok(doc) = Document::parse(body) {
+        let root = doc.root_element();
+        if root.tag_name().name().eq_ignore_ascii_case("challenge") {
+            let input_str = find_descendant_text_ci(&doc, "inputstr").unwrap_or_default();
+            let message = find_descendant_text_ci(&doc, "respmsg")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Enter the OTP Token".to_string());
+            if !input_str.is_empty() || !message.is_empty() {
+                return Some((message, input_str));
+            }
+        }
+    }
+
+    // 2 & 3. Raw JS or HTML-wrapped JS challenge
     if !body.contains("Challenge") {
         return None;
     }
-    let message = body
-        .lines()
-        .find(|l| l.contains("respMsg"))
-        .and_then(|l| extract_js_string_literal(l))
+
+    let message = extract_js_var(body, "respMsg")
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Enter the OTP Token".to_string());
 
-    let input_str = body
-        .lines()
-        .find(|l| l.contains("inputStr"))
-        .and_then(|l| extract_js_string_literal(l))?;
+    let input_str = extract_js_var(body, "inputStr")?;
 
     Some((message, input_str))
 }
 
-fn extract_js_string_literal(line: &str) -> Option<String> {
-    if let Some(val) = line.split('"').nth(1) {
-        return Some(val.to_string());
+/// Parses explicit GlobalProtect error responses:
+/// - `<response status="error"><error>...</error></response>`
+/// - `var respStatus = "Error"; var respMsg = "...";`
+pub fn parse_gp_error(body: &str) -> Option<String> {
+    if let Ok(doc) = Document::parse(body) {
+        let root = doc.root_element();
+        if root.tag_name().name().eq_ignore_ascii_case("response")
+            && root
+                .attribute("status")
+                .map(|s| s.eq_ignore_ascii_case("error"))
+                .unwrap_or(false)
+        {
+            if let Some(msg) = find_descendant_text_ci(&doc, "error")
+                .or_else(|| find_descendant_text_ci(&doc, "msg"))
+                .filter(|s| !s.is_empty())
+            {
+                return Some(msg);
+            }
+        }
     }
-    if let Some(val) = line.split('\'').nth(1) {
-        return Some(val.to_string());
+
+    if body.contains("respStatus") && body.contains("\"Error\"") {
+        if let Some(msg) = extract_js_var(body, "respMsg").filter(|s| !s.is_empty()) {
+            return Some(msg);
+        }
+    }
+
+    None
+}
+
+fn extract_js_var(body: &str, key: &str) -> Option<String> {
+    let idx = body.find(key)?;
+    let tail = &body[idx + key.len()..];
+    let eq_idx = tail.find('=')?;
+    let after_eq = tail[eq_idx + 1..].trim_start();
+    let quote = after_eq.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let rest = &after_eq[quote.len_utf8()..];
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in rest.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == quote {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
     }
     None
 }
@@ -487,7 +555,10 @@ pub fn parse_portal_policy_xml(xml: &str, region: &str) -> Result<PortalPolicyRe
     }
 
     if gateways.is_empty() {
-        return Err("GlobalProtect portal yapılandırmasında dış gateway bulunamadı.".to_string());
+        let root_tag = doc.root_element().tag_name().name();
+        return Err(format!(
+            "GlobalProtect portal yapılandırmasında dış gateway bulunamadı (kök etiket: <{root_tag}>)."
+        ));
     }
 
     Ok(PortalPolicyResult {
@@ -572,6 +643,13 @@ fn find_descendant_text(doc: &Document<'_>, tag: &str) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
+fn find_descendant_text_ci(doc: &Document<'_>, tag: &str) -> Option<String> {
+    doc.descendants()
+        .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case(tag))
+        .and_then(|n| n.text())
+        .map(|s| s.trim().to_string())
+}
+
 fn resolve_ipv4(host: &str) -> Option<String> {
     let bare = host.split(':').next().unwrap_or(host);
     (bare, 443)
@@ -595,6 +673,25 @@ thisForm.inputStr.value = "5ef64e83000119ed";"#;
         let (msg, input_str) = parse_mfa_challenge(js).unwrap();
         assert_eq!(msg, "Enter the OTP Token");
         assert_eq!(input_str, "5ef64e83000119ed");
+    }
+
+    #[test]
+    fn parses_mfa_challenge_xml_and_html_wrapped_js() {
+        let xml = r#"<challenge><user>alice</user><inputstr>abc123token</inputstr><respmsg>Enter the OTP Token</respmsg></challenge>"#;
+        let (msg, input_str) = parse_mfa_challenge(xml).unwrap();
+        assert_eq!(msg, "Enter the OTP Token");
+        assert_eq!(input_str, "abc123token");
+
+        let html = r#"<html><head></head><body>var respStatus = "Challenge"; var respMsg = "SMS Code"; thisForm.inputStr.value = "tok999";</body></html>"#;
+        let (msg2, input_str2) = parse_mfa_challenge(html).unwrap();
+        assert_eq!(msg2, "SMS Code");
+        assert_eq!(input_str2, "tok999");
+
+        let err_xml = r#"<response status="error"><error>Invalid username or password</error></response>"#;
+        assert_eq!(
+            parse_gp_error(err_xml).as_deref(),
+            Some("Invalid username or password")
+        );
     }
 
     #[test]
