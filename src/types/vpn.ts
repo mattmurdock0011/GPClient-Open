@@ -67,6 +67,7 @@ export interface AppSettings {
   localProxyPort: number;
   reportedOs: "linux" | "win" | "mac";
   clientVersion: string;
+  hostId?: string;
   gatewaySelection: "auto" | "manual";
   gatewayIpPreference: "auto" | "ipv4" | "ipv6";
   ipv4OnlyTunnel: boolean;

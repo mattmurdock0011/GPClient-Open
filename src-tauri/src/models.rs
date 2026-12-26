@@ -91,6 +91,8 @@ pub struct AppSettings {
     pub local_proxy_port: u16,
     pub reported_os: String,        // "linux" | "win" | "mac"
     pub client_version: String,     // "" => default
+    #[serde(default = "default_host_id")]
+    pub host_id: String,            // Persistent machine UUID for GlobalProtect host-id / override cookies
     pub gateway_selection: String,  // "auto" | "manual"
     pub gateway_ip_preference: String, // "auto" | "ipv4" | "ipv6"
     pub ipv4_only_tunnel: bool,
@@ -150,6 +152,7 @@ impl Default for AppSettings {
             local_proxy_port: 1080,
             reported_os: default_os.to_string(),
             client_version: String::new(),
+            host_id: default_host_id(),
             gateway_selection: "auto".to_string(),
             gateway_ip_preference: "auto".to_string(),
             ipv4_only_tunnel: false,
@@ -283,6 +286,10 @@ pub struct HipPreviewReport {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_host_id() -> String {
+    uuid::Uuid::new_v4().to_string()
 }
 
 pub fn resolve_openconnect_binary() -> String {

@@ -43,6 +43,10 @@ impl StorageManager {
                 {
                     parsed.settings.openconnect_path = resolve_openconnect_binary();
                 }
+                if parsed.settings.host_id.trim().is_empty() {
+                    parsed.settings.host_id = Uuid::new_v4().to_string();
+                    let _ = self.save_store(&parsed);
+                }
                 for p in &mut parsed.profiles {
                     p.has_saved_password = self.has_password(&p.id);
                 }
@@ -103,6 +107,7 @@ impl StorageManager {
                 existing_profile.and_then(|p| p.preferred_gateway.clone()),
             )
         } else {
+            let _ = self.delete_portal_cookie(&id);
             (Vec::new(), None)
         };
 
@@ -142,6 +147,7 @@ impl StorageManager {
 
     pub fn delete_profile(&self, store: &mut PersistedStore, profile_id: &str) -> Result<(), String> {
         let _ = self.delete_password(profile_id);
+        let _ = self.delete_portal_cookie(profile_id);
         store.profiles.retain(|p| p.id != profile_id);
         if store.active_profile_id.as_deref() == Some(profile_id) {
             store.active_profile_id = store.profiles.first().map(|p| p.id.clone());
@@ -156,6 +162,9 @@ impl StorageManager {
         gateways: Vec<GatewayOption>,
         preferred_gateway: Option<String>,
     ) -> Result<bool, String> {
+        if gateways.is_empty() {
+            let _ = self.delete_portal_cookie(profile_id);
+        }
         if let Some(p) = store.profiles.iter_mut().find(|p| p.id == profile_id) {
             p.cached_gateways = gateways;
             p.preferred_gateway = preferred_gateway;
@@ -169,11 +178,15 @@ impl StorageManager {
         let preserved_cert_enabled = store.settings.client_cert_enabled;
         let preserved_cert_path = store.settings.client_cert_path.clone();
         let preserved_lang = store.settings.language.clone();
+        let preserved_host_id = store.settings.host_id.clone();
 
         let mut fresh = AppSettings::default();
         fresh.client_cert_enabled = preserved_cert_enabled;
         fresh.client_cert_path = preserved_cert_path;
         fresh.language = preserved_lang;
+        if !preserved_host_id.trim().is_empty() {
+            fresh.host_id = preserved_host_id;
+        }
 
         store.settings = fresh.clone();
         self.save_store(store)?;
@@ -196,6 +209,27 @@ impl StorageManager {
 
     pub fn delete_password(&self, profile_id: &str) -> Result<(), String> {
         let entry = Entry::new(KEYRING_SERVICE, profile_id).map_err(|e| e.to_string())?;
+        match entry.delete_credential() {
+            Ok(_) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub fn set_portal_cookie(&self, profile_id: &str, cookie: &str) -> Result<(), String> {
+        let key = format!("{profile_id}:gp_portal_cookie");
+        let entry = Entry::new(KEYRING_SERVICE, &key).map_err(|e| e.to_string())?;
+        entry.set_password(cookie).map_err(|e| e.to_string())
+    }
+
+    pub fn get_portal_cookie(&self, profile_id: &str) -> Option<String> {
+        let key = format!("{profile_id}:gp_portal_cookie");
+        let entry = Entry::new(KEYRING_SERVICE, &key).ok()?;
+        entry.get_password().ok().filter(|s| !s.is_empty())
+    }
+
+    pub fn delete_portal_cookie(&self, profile_id: &str) -> Result<(), String> {
+        let key = format!("{profile_id}:gp_portal_cookie");
+        let entry = Entry::new(KEYRING_SERVICE, &key).map_err(|e| e.to_string())?;
         match entry.delete_credential() {
             Ok(_) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(e.to_string()),

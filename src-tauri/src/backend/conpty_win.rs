@@ -75,7 +75,7 @@ impl ConPtyProcess {
                 return Err("ConPTY çıkış pipe oluşturulamadı.".to_string());
             }
 
-            let size = COORD { X: 160, Y: 40 };
+            let size = COORD { X: 512, Y: 40 };
             let mut hpc: HPCON = 0;
             let hr = CreatePseudoConsole(size, in_read, out_write, 0, &mut hpc);
             if hr != 0 {

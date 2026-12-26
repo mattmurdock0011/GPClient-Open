@@ -1,3 +1,4 @@
+pub mod gp_auth;
 pub mod openconnect;
 
 #[cfg(windows)]

@@ -42,8 +42,8 @@ jobs:
           Cross-platform open-source OpenConnect & GlobalProtect VPN client built with **Rust (Edition 2024) + Tauri v2**.
 
           ### What's New / Neler Yeni
-          - **Smart GlobalProtect Gateway Caching (Single SMS / OTP):** Automatically caches gateways discovered on your first Portal login and connects directly to the fastest cached gateway (`--usergroup=gateway`) on subsequent logins — eliminating double SMS/OTP prompts (with pre-launch picker in `Manual` mode).
-          - **Automatic Portal Fallback:** If a cached gateway becomes unreachable or changes, GPClient Open automatically clears the stale cache and falls back to the Portal URL to refresh gateways.
+          - **First-Login Single-SMS Native GlobalProtect Auth:** Native Rust Portal/Gateway authentication sending official `PAN GlobalProtect` headers, persistent machine `host-id`, and clean `portal-userauthcookie` handoff to `--cookie-on-stdin` — eliminating double SMS/OTP prompts even on your very first Portal login.
+          - **Smart Gateway & Encrypted Override Cookie Caching:** Remembers discovered gateways and encrypted portal override cookies in your OS keychain (0-SMS while valid, 1-SMS direct gateway after expiry), with automatic Portal fallback if gateways change.
           - **Zero-shift Form Alignment & Password Toggle:** Pixel-aligned `Username` / `Password` inputs with accessible Show/Hide password toggles and one-click gateway cache reset.
           - **Multi-OS Automated Bundles:** Windows (`.exe` NSIS TR/EN setup & `.msi`), macOS (Apple Silicon `aarch64` & Intel `x64` `.dmg`), and Linux (`.deb`, `.rpm`, `.AppImage`).
 

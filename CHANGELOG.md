@@ -3,8 +3,9 @@
 ## v1.0.3 (2026-12-27)
 
 ### Added
-- **Smart GlobalProtect Gateway Caching (Single-SMS/OTP Mode):** Automatically caches gateways discovered during your first GlobalProtect Portal login inside the profile. On subsequent connections, GPClient Open connects directly to the fastest reachable cached gateway (`--usergroup=gateway` in `Auto` mode, or pre-launch gateway picker in `Manual` mode), eliminating double SMS/OTP prompts.
-- **Automatic Portal Recovery:** If a cached gateway becomes unreachable or changes, GPClient Open automatically invalidates the stale cache and falls back to the Portal URL to discover fresh gateways.
+- **First-Login Single-SMS Native GlobalProtect Auth:** Implemented native Rust GlobalProtect Portal/Gateway authentication (`prelogin.esp`, `getconfig.esp`, `login.esp`) matching official `PAN GlobalProtect` headers, persistent machine `host-id`, and clean `portal-userauthcookie` handoff to the gateway (passing the resulting JNLP session cookie via `openconnect --cookie-on-stdin`). Eliminates double SMS/OTP prompts even on the very first Portal connection when the firewall supports Authentication Override.
+- **Smart Gateway & Session Cookie Caching:** Caches discovered gateways inside the profile and stores portal override cookies encrypted in the OS keychain (when session cookies are enabled), enabling 0-SMS reconnects while the cookie is valid and 1-SMS direct gateway connects thereafter.
+- **Automatic Portal & OpenConnect Recovery:** Automatically falls back to the Portal if a cached gateway becomes unreachable or changes, and falls back seamlessly to interactive OpenConnect for self-signed certificate pinning or SAML/SSO portals.
 - **Cached Gateway Indicator & Reset:** Portal profiles with cached gateways display `Portal • N GW` in the server list and include a one-click `Reset cache` control inside Edit Profile.
 
 ## v1.0.2 (2026-12-27)
