@@ -63,6 +63,15 @@ pub fn clear_profile_password(state: State<'_, AppState>, profile_id: String) ->
 }
 
 #[tauri::command]
+pub fn clear_profile_gateway_cache(state: State<'_, AppState>, profile_id: String) -> Result<PersistedStore, String> {
+    let mut store = state.store.lock().unwrap();
+    state
+        .storage
+        .update_profile_cached_gateways(&mut store, &profile_id, Vec::new(), None)?;
+    Ok(store.clone())
+}
+
+#[tauri::command]
 pub fn update_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<AppSettings, String> {
     let mut store = state.store.lock().unwrap();
     store.settings = settings.clone();

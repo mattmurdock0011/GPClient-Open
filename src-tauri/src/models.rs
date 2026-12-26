@@ -54,6 +54,10 @@ pub struct VpnProfile {
     pub notes: String,
     #[serde(default)]
     pub last_connected_at: Option<String>,
+    #[serde(default)]
+    pub cached_gateways: Vec<GatewayOption>,
+    #[serde(default)]
+    pub preferred_gateway: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

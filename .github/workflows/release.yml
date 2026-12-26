@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.0.2)"
+        description: "Release tag (e.g. v1.0.3)"
         required: true
-        default: "v1.0.2"
+        default: "v1.0.3"
 
 permissions:
   contents: write
@@ -42,10 +42,9 @@ jobs:
           Cross-platform open-source OpenConnect & GlobalProtect VPN client built with **Rust (Edition 2024) + Tauri v2**.
 
           ### What's New / Neler Yeni
-          - **Zero-shift Form Alignment:** Aligned `Username` and `Password` input baselines in the Profile dialog so toggling saved password actions never shifts the layout.
-          - **Password Visibility Toggle:** Added accessible Show/Hide password eye toggles to both the Profile dialog and the quick one-time password card.
-          - **Multi-Gateway GlobalProtect Support:** Automatic fastest-gateway TCP probe (`Auto`) or inline manual gateway selector (`Manual`), plus automatic Portal fallback.
-          - **Unified Accessible Dropdowns & Themed Scrollbars:** Custom keyboard-accessible `AppSelect` menus and dark/light scrollbar styling across every screen.
+          - **Smart GlobalProtect Gateway Caching (Single SMS / OTP):** Automatically caches gateways discovered on your first Portal login and connects directly to the fastest cached gateway (`--usergroup=gateway`) on subsequent logins — eliminating double SMS/OTP prompts (with pre-launch picker in `Manual` mode).
+          - **Automatic Portal Fallback:** If a cached gateway becomes unreachable or changes, GPClient Open automatically clears the stale cache and falls back to the Portal URL to refresh gateways.
+          - **Zero-shift Form Alignment & Password Toggle:** Pixel-aligned `Username` / `Password` inputs with accessible Show/Hide password toggles and one-click gateway cache reset.
           - **Multi-OS Automated Bundles:** Windows (`.exe` NSIS TR/EN setup & `.msi`), macOS (Apple Silicon `aarch64` & Intel `x64` `.dmg`), and Linux (`.deb`, `.rpm`, `.AppImage`).
 
           See [`CHANGELOG.md`](https://github.com/mattmurdock0011/GPClient-Open/blob/main/CHANGELOG.md) for full details.
@@ -153,7 +152,8 @@ jobs:
           echo "Uploaded assets count: ${ASSETS}"
           if [ "${ASSETS}" -gt 0 ]; then
             gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
-              -F draft=false >/dev/null
+              -F draft=false \
+              -f make_latest=true >/dev/null
             echo "Release ${RELEASE_ID} published."
           else
             echo "No assets were uploaded; leaving release as draft."

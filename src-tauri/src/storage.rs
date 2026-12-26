@@ -6,7 +6,8 @@ use keyring::Entry;
 use uuid::Uuid;
 
 use crate::models::{
-    resolve_openconnect_binary, AppSettings, PersistedStore, SaveProfileInput, VpnProfile,
+    resolve_openconnect_binary, AppSettings, GatewayOption, PersistedStore, SaveProfileInput,
+    VpnProfile,
 };
 
 const KEYRING_SERVICE: &str = "org.gpclientopen.vault";
@@ -89,11 +90,21 @@ impl StorageManager {
         }
 
         let has_saved = self.has_password(&id);
-        let existing_last = store
-            .profiles
-            .iter()
-            .find(|p| p.id == id)
-            .and_then(|p| p.last_connected_at.clone());
+        let existing_profile = store.profiles.iter().find(|p| p.id == id);
+        let existing_last = existing_profile.and_then(|p| p.last_connected_at.clone());
+        let same_endpoint = existing_profile
+            .map(|p| p.server.eq_ignore_ascii_case(&server) && p.protocol == input.protocol)
+            .unwrap_or(false);
+        let (cached_gateways, preferred_gateway) = if same_endpoint {
+            (
+                existing_profile
+                    .map(|p| p.cached_gateways.clone())
+                    .unwrap_or_default(),
+                existing_profile.and_then(|p| p.preferred_gateway.clone()),
+            )
+        } else {
+            (Vec::new(), None)
+        };
 
         let profile = VpnProfile {
             id: id.clone(),
@@ -111,6 +122,8 @@ impl StorageManager {
             server_cert_pin: input.server_cert_pin.trim().to_string(),
             notes: input.notes.trim().to_string(),
             last_connected_at: existing_last,
+            cached_gateways,
+            preferred_gateway,
         };
 
         if let Some(pos) = store.profiles.iter().position(|p| p.id == id) {
@@ -134,6 +147,22 @@ impl StorageManager {
             store.active_profile_id = store.profiles.first().map(|p| p.id.clone());
         }
         self.save_store(store)
+    }
+
+    pub fn update_profile_cached_gateways(
+        &self,
+        store: &mut PersistedStore,
+        profile_id: &str,
+        gateways: Vec<GatewayOption>,
+        preferred_gateway: Option<String>,
+    ) -> Result<bool, String> {
+        if let Some(p) = store.profiles.iter_mut().find(|p| p.id == profile_id) {
+            p.cached_gateways = gateways;
+            p.preferred_gateway = preferred_gateway;
+            self.save_store(store)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub fn reset_settings_preserving_data(&self, store: &mut PersistedStore) -> Result<AppSettings, String> {

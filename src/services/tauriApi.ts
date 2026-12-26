@@ -76,6 +76,8 @@ let previewStore: PersistedStore = {
       serverCertPin: "",
       notes: "GlobalProtect Gateway • SMS 2FA",
       lastConnectedAt: null,
+      cachedGateways: [],
+      preferredGateway: null,
     },
     {
       id: "demo-office",
@@ -89,6 +91,8 @@ let previewStore: PersistedStore = {
       serverCertPin: "",
       notes: "Sample secondary profile",
       lastConnectedAt: null,
+      cachedGateways: [],
+      preferredGateway: null,
     },
   ],
   settings: { ...previewSettings },
@@ -145,7 +149,7 @@ export const vpnApi = {
       {
         os: "windows",
         arch: "x86_64",
-        appVersion: "1.0.0",
+        appVersion: "1.0.3",
         openconnectPath: "C:\\Program Files\\OpenConnect\\openconnect.exe",
         openconnectAvailable: true,
         openconnectVersion: "OpenConnect version v9.12 (Browser Preview)",
@@ -166,6 +170,10 @@ export const vpnApi = {
       input.password === null
         ? Boolean(existing?.hasSavedPassword)
         : input.password.length > 0 && previewStore.settings.rememberPasswords;
+    const sameEndpoint =
+      existing &&
+      existing.server.toLowerCase() === input.server.trim().toLowerCase() &&
+      existing.protocol === input.protocol;
     const next = {
       id,
       name: input.name.trim(),
@@ -178,6 +186,8 @@ export const vpnApi = {
       serverCertPin: input.serverCertPin.trim(),
       notes: input.notes.trim(),
       lastConnectedAt: existing?.lastConnectedAt ?? null,
+      cachedGateways: sameEndpoint ? existing.cachedGateways : [],
+      preferredGateway: sameEndpoint ? existing.preferredGateway : null,
     };
     const idx = previewStore.profiles.findIndex((p) => p.id === id);
     if (idx >= 0) previewStore.profiles[idx] = next;
@@ -211,6 +221,18 @@ export const vpnApi = {
     }
     const p = previewStore.profiles.find((x) => x.id === profileId);
     if (p) p.hasSavedPassword = false;
+    return structuredClone(previewStore);
+  },
+
+  async clearProfileGatewayCache(profileId: string): Promise<PersistedStore> {
+    if (isTauriRuntime()) {
+      return invokeTauri("clear_profile_gateway_cache", { profileId });
+    }
+    const p = previewStore.profiles.find((x) => x.id === profileId);
+    if (p) {
+      p.cachedGateways = [];
+      p.preferredGateway = null;
+    }
     return structuredClone(previewStore);
   },
 
@@ -353,7 +375,7 @@ export const vpnApi = {
       osName: "windows",
       hostName: "DESKTOP-LOCAL",
       architecture: "x86_64",
-      xmlPreview: `<?xml version="1.0" encoding="UTF-8"?>\n<hip-report name="hip-report">\n  <host-info>\n    <os>windows</os>\n    <arch>x86_64</arch>\n    <client-version>GPClient Open 1.0.0</client-version>\n  </host-info>\n</hip-report>`,
+      xmlPreview: `<?xml version="1.0" encoding="UTF-8"?>\n<hip-report name="hip-report">\n  <host-info>\n    <os>windows</os>\n    <arch>x86_64</arch>\n    <client-version>GPClient Open 1.0.3</client-version>\n  </host-info>\n</hip-report>`,
     };
   },
 
@@ -374,15 +396,20 @@ export const vpnApi = {
 
   async subscribeEvents(
     onState: (s: VpnStatusSnapshot) => void,
-    onLog: (l: LogEntry) => void
+    onLog: (l: LogEntry) => void,
+    onStore?: (store: PersistedStore) => void
   ): Promise<() => void> {
     if (isTauriRuntime()) {
       const { listen } = await import("@tauri-apps/api/event");
       const unState = await listen<VpnStatusSnapshot>("vpn://state", (e) => onState(e.payload));
       const unLog = await listen<LogEntry>("vpn://log", (e) => onLog(e.payload));
+      const unStore = onStore
+        ? await listen<PersistedStore>("vpn://store", (e) => onStore(e.payload))
+        : null;
       return () => {
         unState();
         unLog();
+        unStore?.();
       };
     }
     previewStateListeners.add(onState);

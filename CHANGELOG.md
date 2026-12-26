@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.0.3 (2026-12-27)
+
+### Added
+- **Smart GlobalProtect Gateway Caching (Single-SMS/OTP Mode):** Automatically caches gateways discovered during your first GlobalProtect Portal login inside the profile. On subsequent connections, GPClient Open connects directly to the fastest reachable cached gateway (`--usergroup=gateway` in `Auto` mode, or pre-launch gateway picker in `Manual` mode), eliminating double SMS/OTP prompts.
+- **Automatic Portal Recovery:** If a cached gateway becomes unreachable or changes, GPClient Open automatically invalidates the stale cache and falls back to the Portal URL to discover fresh gateways.
+- **Cached Gateway Indicator & Reset:** Portal profiles with cached gateways display `Portal • N GW` in the server list and include a one-click `Reset cache` control inside Edit Profile.
+
 ## v1.0.2 (2026-12-27)
 
 ### Fixed & Improved

@@ -454,6 +454,8 @@ export function ConnectView({
                         <span className="tag">
                           {prof.useDirectGateway
                             ? dict.connect.directGatewayTag
+                            : prof.cachedGateways.length > 0
+                            ? `${dict.connect.portalTag} • ${prof.cachedGateways.length} GW`
                             : dict.connect.portalTag}
                         </span>
                       )}

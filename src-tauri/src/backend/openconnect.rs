@@ -40,6 +40,8 @@ static GATEWAY_PROMPT_REGEX: LazyLock<Regex> =
 
 pub type StateCallback = Arc<dyn Fn(VpnStatusSnapshot) + Send + Sync>;
 pub type LogCallback = Arc<dyn Fn(LogEntry) + Send + Sync>;
+pub type GatewayCacheCallback =
+    Arc<dyn Fn(String, Vec<GatewayOption>, Option<String>) + Send + Sync>;
 
 struct SessionRuntime {
     #[cfg(windows)]
@@ -53,8 +55,10 @@ struct SessionRuntime {
     logs: Vec<LogEntry>,
 
     active_profile: Option<VpnProfile>,
+    original_portal_profile: Option<VpnProfile>,
     active_settings: Option<AppSettings>,
     auto_portal_fallback_attempted: bool,
+    using_cached_gateway: bool,
     saw_ssl_vpn_prelogin: bool,
     saw_gateway_missing: bool,
 
@@ -69,6 +73,9 @@ struct SessionRuntime {
     cert_prompt_active: bool,
 
     discovered_gateways: Vec<GatewayOption>,
+    pre_launch_cached_gateways: Vec<GatewayOption>,
+    selected_gateway_name: Option<String>,
+    gateways_cache_saved: bool,
     gateway_prompt_active: bool,
     gateway_selected: bool,
     gateway_selected_at: Option<Instant>,
@@ -86,8 +93,10 @@ impl Default for SessionRuntime {
             recent_lines: Vec::new(),
             logs: Vec::new(),
             active_profile: None,
+            original_portal_profile: None,
             active_settings: None,
             auto_portal_fallback_attempted: false,
+            using_cached_gateway: false,
             saw_ssl_vpn_prelogin: false,
             saw_gateway_missing: false,
             pending_password: String::new(),
@@ -99,6 +108,9 @@ impl Default for SessionRuntime {
             sms_submitted_at: None,
             cert_prompt_active: false,
             discovered_gateways: Vec::new(),
+            pre_launch_cached_gateways: Vec::new(),
+            selected_gateway_name: None,
+            gateways_cache_saved: false,
             gateway_prompt_active: false,
             gateway_selected: false,
             gateway_selected_at: None,
@@ -113,6 +125,7 @@ pub struct OpenConnectDesktopBackend {
     storage: Arc<StorageManager>,
     on_state: Mutex<Option<StateCallback>>,
     on_log: Mutex<Option<LogCallback>>,
+    on_gateways_cached: Mutex<Option<GatewayCacheCallback>>,
 }
 
 impl OpenConnectDesktopBackend {
@@ -122,12 +135,17 @@ impl OpenConnectDesktopBackend {
             storage,
             on_state: Mutex::new(None),
             on_log: Mutex::new(None),
+            on_gateways_cached: Mutex::new(None),
         })
     }
 
     pub fn set_callbacks(&self, on_state: StateCallback, on_log: LogCallback) {
         *self.on_state.lock().unwrap() = Some(on_state);
         *self.on_log.lock().unwrap() = Some(on_log);
+    }
+
+    pub fn set_gateway_cache_callback(&self, cb: GatewayCacheCallback) {
+        *self.on_gateways_cached.lock().unwrap() = Some(cb);
     }
 
     pub fn get_logs(&self) -> Vec<LogEntry> {
@@ -244,7 +262,7 @@ impl OpenConnectDesktopBackend {
     <os>{os_name}</os>\n\
     <arch>{arch}</arch>\n\
     <host-name>{host_name}</host-name>\n\
-    <client-version>GPClient Open 1.0.2</client-version>\n\
+    <client-version>GPClient Open 1.0.3</client-version>\n\
   </host-info>\n\
 </hip-report>"
         );
@@ -284,12 +302,83 @@ impl OpenConnectDesktopBackend {
         }
     }
 
+    fn emit_gateways_cached(
+        &self,
+        profile_id: String,
+        gateways: Vec<GatewayOption>,
+        preferred_gateway: Option<String>,
+    ) {
+        if let Some(cb) = self.on_gateways_cached.lock().unwrap().as_ref() {
+            cb(profile_id, gateways, preferred_gateway);
+        }
+    }
+
+    fn persist_discovered_gateways_if_needed(&self) {
+        let update_opt = {
+            let mut rt = self.runtime.lock().unwrap();
+            if rt.gateways_cache_saved {
+                None
+            } else if !rt.using_cached_gateway && !rt.discovered_gateways.is_empty() {
+                let valid: Vec<GatewayOption> = rt
+                    .discovered_gateways
+                    .iter()
+                    .filter(|g| !g.host.trim().is_empty() && SAFE_SERVER_REGEX.is_match(g.host.trim()))
+                    .cloned()
+                    .collect();
+                let profile_id = rt.active_profile.as_ref().map(|p| p.id.clone());
+                if let (false, Some(pid)) = (valid.is_empty(), profile_id) {
+                    rt.gateways_cache_saved = true;
+                    Some((pid, valid, rt.selected_gateway_name.clone(), true))
+                } else {
+                    None
+                }
+            } else if rt.using_cached_gateway {
+                let portal_info = rt.original_portal_profile.as_ref().map(|portal| {
+                    (
+                        portal.id.clone(),
+                        portal.cached_gateways.clone(),
+                        portal.preferred_gateway.clone(),
+                    )
+                });
+                if let Some((pid, cached_gws, prev_pref)) = portal_info {
+                    let chosen = rt.selected_gateway_name.clone();
+                    rt.gateways_cache_saved = true;
+                    if chosen.is_some() && prev_pref != chosen {
+                        Some((pid, cached_gws, chosen, false))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some((profile_id, gateways, preferred, newly_discovered)) = update_opt {
+            let count = gateways.len();
+            self.emit_gateways_cached(profile_id, gateways, preferred);
+            if newly_discovered {
+                self.emit_log(
+                    "INFO",
+                    format!(
+                        "[GPClient Open] {count} gateway önbelleğe alındı — sonraki bağlantılarda tek SMS ile doğrudan gateway'e bağlanılacak."
+                    ),
+                );
+            }
+        }
+    }
+
     fn start_process_internal(
         self: &Arc<Self>,
         profile: &VpnProfile,
         password: String,
         settings: &AppSettings,
         is_portal_fallback: bool,
+        using_cached_gateway: bool,
+        original_portal_profile: Option<VpnProfile>,
+        selected_gateway_name: Option<String>,
     ) -> Result<(), String> {
         let oc_path = settings.openconnect_path.trim().to_string();
         if !Path::new(&oc_path).exists() && cfg!(windows) {
@@ -311,8 +400,10 @@ impl OpenConnectDesktopBackend {
             rt.line_buffer.clear();
             rt.recent_lines.clear();
             rt.active_profile = Some(profile.clone());
+            rt.original_portal_profile = original_portal_profile;
             rt.active_settings = Some(settings.clone());
             rt.auto_portal_fallback_attempted = is_portal_fallback;
+            rt.using_cached_gateway = using_cached_gateway;
             rt.saw_ssl_vpn_prelogin = false;
             rt.saw_gateway_missing = false;
 
@@ -326,6 +417,9 @@ impl OpenConnectDesktopBackend {
             rt.cert_prompt_active = false;
 
             rt.discovered_gateways.clear();
+            rt.pre_launch_cached_gateways.clear();
+            rt.selected_gateway_name = selected_gateway_name.clone();
+            rt.gateways_cache_saved = false;
             rt.gateway_prompt_active = false;
             rt.gateway_selected = false;
             rt.gateway_selected_at = None;
@@ -337,6 +431,11 @@ impl OpenConnectDesktopBackend {
                 state: VpnState::Connecting,
                 message: if is_portal_fallback {
                     format!("{} Portal modunda yeniden bağlanılıyor...", profile.server)
+                } else if using_cached_gateway {
+                    match &selected_gateway_name {
+                        Some(gw) => format!("{gw} ({}) gateway'ine doğrudan bağlanılıyor...", profile.server),
+                        None => format!("{} gateway'ine doğrudan bağlanılıyor...", profile.server),
+                    }
                 } else {
                     format!("{} sunucusuna bağlanılıyor...", profile.server)
                 },
@@ -770,6 +869,7 @@ impl OpenConnectDesktopBackend {
                     rt.status.message = format!("Bağlandı ({ip})");
                     rt.status.clone()
                 };
+                self.persist_discovered_gateways_if_needed();
                 self.emit_state(snap);
                 return;
             }
@@ -790,6 +890,7 @@ impl OpenConnectDesktopBackend {
                 }
                 rt.status.clone()
             };
+            self.persist_discovered_gateways_if_needed();
             self.emit_state(snap);
             return;
         }
@@ -808,6 +909,7 @@ impl OpenConnectDesktopBackend {
                 rt.status.state = VpnState::Connected;
                 rt.status.clone()
             };
+            self.persist_discovered_gateways_if_needed();
             self.emit_state(snap);
             return;
         }
@@ -831,41 +933,82 @@ impl OpenConnectDesktopBackend {
     }
 
     fn handle_exit(self: &Arc<Self>, exit_code: i32) {
-        // Smart auto-fallback: if Direct Gateway failed before auth on a GlobalProtect Portal,
-        // automatically retry once in Portal mode (without --usergroup=gateway)!
-        let fallback_params = {
+        enum FallbackKind {
+            CachedGatewayToPortal(VpnProfile, String, AppSettings),
+            DirectGatewayToPortal(VpnProfile, String, AppSettings),
+        }
+
+        // Smart auto-fallback:
+        // 1) If a cached gateway could not be reached/accepted before auth, invalidate stale cache & fall back to Portal.
+        // 2) If a manually configured Direct Gateway failed prelogin on a Portal-only URL, retry once in Portal mode.
+        let fallback_action = {
             let mut rt = self.runtime.lock().unwrap();
-            let should_fallback = !rt.user_requested_disconnect
+            let can_fallback = !rt.user_requested_disconnect
                 && !rt.auto_portal_fallback_attempted
                 && !rt.password_sent
-                && !rt.session_password.is_empty()
+                && !rt.session_password.is_empty();
+
+            if can_fallback && rt.using_cached_gateway {
+                if let Some(mut portal_profile) = rt.original_portal_profile.clone() {
+                    portal_profile.use_direct_gateway = false;
+                    portal_profile.cached_gateways.clear();
+                    portal_profile.preferred_gateway = None;
+                    let settings = rt.active_settings.clone().unwrap_or_default();
+                    let pw = rt.session_password.clone();
+                    rt.process = None;
+                    Some(FallbackKind::CachedGatewayToPortal(portal_profile, pw, settings))
+                } else {
+                    None
+                }
+            } else if can_fallback
                 && (rt.saw_gateway_missing || rt.saw_ssl_vpn_prelogin)
                 && rt
                     .active_profile
                     .as_ref()
                     .map(|p| p.protocol == VpnProtocol::Gp && p.use_direct_gateway)
-                    .unwrap_or(false);
-
-            if should_fallback {
+                    .unwrap_or(false)
+            {
                 let mut portal_profile = rt.active_profile.clone().unwrap();
                 portal_profile.use_direct_gateway = false;
                 let settings = rt.active_settings.clone().unwrap_or_default();
                 let pw = rt.session_password.clone();
                 rt.process = None;
-                Some((portal_profile, pw, settings))
+                Some(FallbackKind::DirectGatewayToPortal(portal_profile, pw, settings))
             } else {
                 None
             }
         };
 
-        if let Some((portal_profile, pw, settings)) = fallback_params {
-            self.emit_log(
-                "WARN",
-                "[GPClient Open] Bu adres doğrudan gateway değil (Portal); otomatik olarak Portal modunda yeniden deneniyor...".to_string(),
-            );
+        if let Some(kind) = fallback_action {
+            let (portal_profile, pw, settings, warn_msg) = match kind {
+                FallbackKind::CachedGatewayToPortal(p, pw, s) => {
+                    self.emit_gateways_cached(p.id.clone(), Vec::new(), None);
+                    (
+                        p,
+                        pw,
+                        s,
+                        "[GPClient Open] Önbellekteki gateway'e ulaşılamadı; Portal üzerinden güncel gateway listesi alınıyor...",
+                    )
+                }
+                FallbackKind::DirectGatewayToPortal(p, pw, s) => (
+                    p,
+                    pw,
+                    s,
+                    "[GPClient Open] Bu adres doğrudan gateway değil (Portal); otomatik olarak Portal modunda yeniden deneniyor...",
+                ),
+            };
+            self.emit_log("WARN", warn_msg.to_string());
             let backend = Arc::clone(self);
             std::thread::spawn(move || {
-                if let Err(err) = backend.start_process_internal(&portal_profile, pw, &settings, true) {
+                if let Err(err) = backend.start_process_internal(
+                    &portal_profile,
+                    pw,
+                    &settings,
+                    true,
+                    false,
+                    None,
+                    None,
+                ) {
                     backend.emit_log("ERROR", format!("[GPClient Open] Portal yeniden denemesi başarısız: {err}"));
                 }
             });
@@ -880,6 +1023,8 @@ impl OpenConnectDesktopBackend {
             rt.sms_prompt_active = false;
             rt.cert_prompt_active = false;
             rt.gateway_prompt_active = false;
+            rt.pre_launch_cached_gateways.clear();
+            rt.using_cached_gateway = false;
             rt.process = None;
             rt.status.connected_at_epoch_ms = None;
             rt.status.pending_sms_prompt = None;
@@ -940,7 +1085,129 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
         if password.is_empty() {
             return Err("Bağlanmak için şifre girmeniz gerekir.".to_string());
         }
-        self.start_process_internal(profile, password, settings, false)
+
+        // Smart Gateway Cache (Single-SMS optimization):
+        // If this GlobalProtect Portal profile already cached gateways from a previous login,
+        // connect straight to a cached gateway (--usergroup=gateway) so only 1 OTP/SMS is requested.
+        if profile.protocol == VpnProtocol::Gp && !profile.use_direct_gateway {
+            let cached = usable_cached_gateways(profile);
+            if !cached.is_empty() {
+                if settings.gateway_selection == "manual" && cached.len() > 1 {
+                    let snap = {
+                        let mut rt = self.runtime.lock().unwrap();
+                        if let Some(p) = &rt.process {
+                            if p.is_running() {
+                                return Err("Zaten aktif bir VPN bağlantısı var.".to_string());
+                            }
+                        }
+                        rt.line_buffer.clear();
+                        rt.recent_lines.clear();
+                        rt.active_profile = Some(profile.clone());
+                        rt.original_portal_profile = Some(profile.clone());
+                        rt.active_settings = Some(settings.clone());
+                        rt.session_password = password;
+                        rt.pending_password.clear();
+                        rt.pre_launch_cached_gateways = cached.clone();
+                        rt.gateway_prompt_active = true;
+                        rt.user_requested_disconnect = false;
+                        rt.status = VpnStatusSnapshot {
+                            state: VpnState::WaitingForGatewaySelection,
+                            message: "Önbellekteki GlobalProtect gateway'ini seçin (tek SMS).".to_string(),
+                            active_profile_id: Some(profile.id.clone()),
+                            active_server: profile.server.clone(),
+                            assigned_ip: String::new(),
+                            tunnel_protocol: String::new(),
+                            connected_at_epoch_ms: None,
+                            pending_sms_prompt: None,
+                            pending_cert_server: None,
+                            pending_cert_pin: None,
+                            pending_gateways: cached.clone(),
+                        };
+                        rt.status.clone()
+                    };
+                    self.emit_log(
+                        "INFO",
+                        format!(
+                            "[GPClient Open] Önbellekteki {} gateway hazır; tek SMS için gateway seçimi bekleniyor.",
+                            cached.len()
+                        ),
+                    );
+                    self.emit_state(snap);
+                    return Ok(());
+                }
+
+                // Auto mode (or single cached gateway): probe fastest cached gateway off-thread and launch directly
+                let snap = {
+                    let mut rt = self.runtime.lock().unwrap();
+                    if let Some(p) = &rt.process {
+                        if p.is_running() {
+                            return Err("Zaten aktif bir VPN bağlantısı var.".to_string());
+                        }
+                    }
+                    rt.user_requested_disconnect = false;
+                    rt.pre_launch_cached_gateways.clear();
+                    rt.original_portal_profile = Some(profile.clone());
+                    rt.status = VpnStatusSnapshot {
+                        state: VpnState::Connecting,
+                        message: "Önbellekteki en hızlı gateway seçiliyor (tek SMS)...".to_string(),
+                        active_profile_id: Some(profile.id.clone()),
+                        active_server: profile.server.clone(),
+                        assigned_ip: String::new(),
+                        tunnel_protocol: String::new(),
+                        connected_at_epoch_ms: None,
+                        pending_sms_prompt: None,
+                        pending_cert_server: None,
+                        pending_cert_pin: None,
+                        pending_gateways: Vec::new(),
+                    };
+                    rt.status.clone()
+                };
+                self.emit_state(snap);
+
+                let backend = Arc::clone(self);
+                let portal_profile = profile.clone();
+                let settings_clone = settings.clone();
+                std::thread::spawn(move || {
+                    let chosen = if cached.len() == 1 {
+                        cached[0].clone()
+                    } else {
+                        pick_fastest_gateway(&cached)
+                    };
+                    if backend.runtime.lock().unwrap().user_requested_disconnect {
+                        return;
+                    }
+                    let direct_profile = build_cached_gateway_profile(&portal_profile, &chosen);
+                    backend.emit_log(
+                        "INFO",
+                        format!(
+                            "[GPClient Open] Önbellekteki gateway kullanılıyor (tek SMS): {} ({})",
+                            chosen.name, chosen.host
+                        ),
+                    );
+                    if let Err(err) = backend.start_process_internal(
+                        &direct_profile,
+                        password,
+                        &settings_clone,
+                        false,
+                        true,
+                        Some(portal_profile),
+                        Some(chosen.name),
+                    ) {
+                        let err_snap = {
+                            let mut rt = backend.runtime.lock().unwrap();
+                            rt.status.state = VpnState::Error;
+                            rt.status.message = err.clone();
+                            rt.status.clone()
+                        };
+                        backend.emit_log("ERROR", format!("[GPClient Open] Başlatma hatası: {err}"));
+                        backend.emit_state(err_snap);
+                    }
+                });
+                return Ok(());
+            }
+        }
+
+        self.start_process_internal(profile, password, settings, false, false, None, None)
     }
 
     fn submit_sms(&self, code: &str) -> Result<(), String> {
@@ -978,6 +1245,49 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
             return Err("Gateway adı boş olamaz.".to_string());
         }
 
+        // Case 1: Pre-launch manual selection from cached gateways (single-SMS direct launch)
+        let pre_launch = {
+            let mut rt = self.runtime.lock().unwrap();
+            if !rt.pre_launch_cached_gateways.is_empty() && rt.process.is_none() {
+                let chosen = rt
+                    .pre_launch_cached_gateways
+                    .iter()
+                    .find(|g| g.name == trimmed)
+                    .cloned()
+                    .or_else(|| rt.pre_launch_cached_gateways.first().cloned());
+                let portal = rt.original_portal_profile.clone();
+                let settings = rt.active_settings.clone().unwrap_or_default();
+                let pw = rt.session_password.clone();
+                rt.pre_launch_cached_gateways.clear();
+                rt.gateway_prompt_active = false;
+                rt.status.pending_gateways.clear();
+                chosen.zip(portal).map(|(gw, p)| (gw, p, pw, settings))
+            } else {
+                None
+            }
+        };
+
+        if let Some((chosen, portal_profile, pw, settings)) = pre_launch {
+            let direct_profile = build_cached_gateway_profile(&portal_profile, &chosen);
+            self.emit_log(
+                "INFO",
+                format!(
+                    "[GPClient Open] Önbellekteki gateway seçildi (tek SMS): {} ({})",
+                    chosen.name, chosen.host
+                ),
+            );
+            return self.start_process_internal(
+                &direct_profile,
+                pw,
+                &settings,
+                false,
+                true,
+                Some(portal_profile),
+                Some(chosen.name),
+            );
+        }
+
+        // Case 2: Mid-session Portal gateway prompt
         let (proc_opt, snap) = {
             let mut rt = self.runtime.lock().unwrap();
             if !rt.gateway_prompt_active {
@@ -986,6 +1296,7 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
             rt.gateway_prompt_active = false;
             rt.gateway_selected = true;
             rt.gateway_selected_at = Some(Instant::now());
+            rt.selected_gateway_name = Some(trimmed.to_string());
             // Re-arm password & SMS state in case the chosen gateway performs its own login step
             if !rt.session_password.is_empty() {
                 rt.pending_password = rt.session_password.clone();
@@ -1040,9 +1351,11 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
             let mut rt = self.runtime.lock().unwrap();
             rt.pending_password.clear();
             rt.session_password.clear();
+            rt.pre_launch_cached_gateways.clear();
+            rt.gateway_prompt_active = false;
+            rt.user_requested_disconnect = true;
             let proc = rt.process.clone();
             if proc.as_ref().map(|p| p.is_running()).unwrap_or(false) {
-                rt.user_requested_disconnect = true;
                 rt.status.state = VpnState::Disconnecting;
                 rt.status.message = "Bağlantı güvenli şekilde kapatılıyor...".to_string();
                 rt.status.pending_sms_prompt = None;
@@ -1051,6 +1364,7 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
             } else {
                 rt.status.state = VpnState::Disconnected;
                 rt.status.message = "Bağlı değil.".to_string();
+                rt.status.pending_sms_prompt = None;
                 rt.status.pending_gateways.clear();
                 (None, Some(rt.status.clone()))
             }
@@ -1074,6 +1388,27 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
         }
         Ok(())
     }
+}
+
+fn usable_cached_gateways(profile: &VpnProfile) -> Vec<GatewayOption> {
+    profile
+        .cached_gateways
+        .iter()
+        .filter(|g| !g.host.trim().is_empty() && SAFE_SERVER_REGEX.is_match(g.host.trim()))
+        .cloned()
+        .collect()
+}
+
+fn build_cached_gateway_profile(portal_profile: &VpnProfile, gw: &GatewayOption) -> VpnProfile {
+    let mut direct = portal_profile.clone();
+    direct.server = gw.host.trim().to_string();
+    direct.use_direct_gateway = true;
+    // A cert pin saved for the portal hostname will not match a distinct gateway hostname
+    if !direct.server_cert_pin.is_empty() && !direct.server.eq_ignore_ascii_case(&portal_profile.server)
+    {
+        direct.server_cert_pin.clear();
+    }
+    direct
 }
 
 fn parse_gateway_entry(line: &str) -> Option<GatewayOption> {
@@ -1180,6 +1515,8 @@ mod tests {
             server_cert_pin: String::new(),
             notes: String::new(),
             last_connected_at: None,
+            cached_gateways: Vec::new(),
+            preferred_gateway: None,
         };
         let mut settings = AppSettings::default();
         settings.reported_os = "win".into();
@@ -1208,9 +1545,54 @@ mod tests {
             server_cert_pin: String::new(),
             notes: String::new(),
             last_connected_at: None,
+            cached_gateways: Vec::new(),
+            preferred_gateway: None,
         };
         let settings = AppSettings::default();
         assert!(OpenConnectDesktopBackend::build_cli_args(&profile, &settings).is_err());
+    }
+
+    #[test]
+    fn builds_direct_single_sms_profile_from_cached_gateway() {
+        let portal = VpnProfile {
+            id: "p3".into(),
+            name: "Portal VPN".into(),
+            server: "portal.example.com".into(),
+            protocol: VpnProtocol::Gp,
+            use_direct_gateway: false,
+            auth_group: String::new(),
+            username: "alice".into(),
+            has_saved_password: true,
+            server_cert_pin: "pin-sha256:PORTALPIN==".into(),
+            notes: String::new(),
+            last_connected_at: None,
+            cached_gateways: vec![
+                GatewayOption {
+                    name: "GW-A".into(),
+                    host: "gw-a.example.com".into(),
+                    priority: Some(1),
+                },
+                GatewayOption {
+                    name: "BAD".into(),
+                    host: "gw.example.com; bad".into(),
+                    priority: Some(1),
+                },
+            ],
+            preferred_gateway: Some("GW-A".into()),
+        };
+
+        let usable = usable_cached_gateways(&portal);
+        assert_eq!(usable.len(), 1);
+        assert_eq!(usable[0].host, "gw-a.example.com");
+
+        let direct = build_cached_gateway_profile(&portal, &usable[0]);
+        assert!(direct.use_direct_gateway);
+        assert_eq!(direct.server, "gw-a.example.com");
+        assert!(direct.server_cert_pin.is_empty());
+
+        let args = OpenConnectDesktopBackend::build_cli_args(&direct, &AppSettings::default()).unwrap();
+        assert!(args.contains(&"--usergroup=gateway".to_string()));
+        assert_eq!(args.last().unwrap(), "gw-a.example.com");
     }
 
     #[test]

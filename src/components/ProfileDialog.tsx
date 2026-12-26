@@ -11,6 +11,7 @@ interface ProfileDialogProps {
   onClose: () => void;
   onSave: (input: SaveProfileInput) => Promise<void>;
   onClearPassword: (profileId: string) => Promise<void>;
+  onClearGatewayCache: (profileId: string) => Promise<void>;
 }
 
 export function ProfileDialog({
@@ -20,6 +21,7 @@ export function ProfileDialog({
   onClose,
   onSave,
   onClearPassword,
+  onClearGatewayCache,
 }: ProfileDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
 
@@ -200,6 +202,29 @@ export function ProfileDialog({
               </span>
             </label>
           )}
+
+          {protocol === "gp" &&
+            !useDirectGateway &&
+            editing &&
+            editing.cachedGateways.length > 0 && (
+              <div className="cached-gw-row">
+                <span className="cached-gw-text">
+                  {t.cachedGatewaysSummary
+                    .replace("{count}", String(editing.cachedGateways.length))
+                    .replace(
+                      "{list}",
+                      editing.cachedGateways.map((g) => g.name).join(", ")
+                    )}
+                </span>
+                <button
+                  type="button"
+                  className="inline-link-btn"
+                  onClick={() => onClearGatewayCache(editing.id)}
+                >
+                  {t.clearGatewayCache}
+                </button>
+              </div>
+            )}
 
           <div className="field-grid-2">
             <div className="field">

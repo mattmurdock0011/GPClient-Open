@@ -39,6 +39,8 @@ export interface VpnProfile {
   serverCertPin: string;
   notes: string;
   lastConnectedAt: string | null;
+  cachedGateways: GatewayOption[];
+  preferredGateway: string | null;
 }
 
 export interface SaveProfileInput {

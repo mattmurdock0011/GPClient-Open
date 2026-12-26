@@ -33,6 +33,7 @@ pub fn run() {
         .setup(move |app| {
             let handle_state = app.handle().clone();
             let handle_log = app.handle().clone();
+            let handle_cache = app.handle().clone();
 
             backend.set_callbacks(
                 Arc::new(move |snapshot| {
@@ -55,6 +56,25 @@ pub fn run() {
                     let _ = handle_log.emit("vpn://log", entry);
                 }),
             );
+
+            backend.set_gateway_cache_callback(Arc::new(move |profile_id, gateways, preferred| {
+                let st = handle_cache.state::<AppState>();
+                let updated = {
+                    let mut store = st.store.lock().unwrap();
+                    if st
+                        .storage
+                        .update_profile_cached_gateways(&mut store, &profile_id, gateways, preferred)
+                        .unwrap_or(false)
+                    {
+                        Some(store.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(next_store) = updated {
+                    let _ = handle_cache.emit("vpn://store", next_store);
+                }
+            }));
 
             // System tray setup
             let show_i = MenuItem::with_id(app, "show", "GPClient Open", true, None::<&str>)?;
@@ -138,6 +158,7 @@ pub fn run() {
             commands::delete_profile,
             commands::set_active_profile,
             commands::clear_profile_password,
+            commands::clear_profile_gateway_cache,
             commands::update_settings,
             commands::reset_settings,
             commands::connect_vpn,

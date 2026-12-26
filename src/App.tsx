@@ -110,6 +110,9 @@ export function App() {
           },
           (entry) => {
             setLogs((prev) => [...prev.slice(-499), entry]);
+          },
+          (nextStore) => {
+            setStore(nextStore);
           }
         );
       } catch (err) {
@@ -167,6 +170,14 @@ export function App() {
     setStore(updated);
     if (editingProfile?.id === id) {
       setEditingProfile({ ...editingProfile, hasSavedPassword: false });
+    }
+  };
+
+  const handleClearGatewayCache = async (id: string) => {
+    const updated = await vpnApi.clearProfileGatewayCache(id);
+    setStore(updated);
+    if (editingProfile?.id === id) {
+      setEditingProfile({ ...editingProfile, cachedGateways: [], preferredGateway: null });
     }
   };
 
@@ -322,6 +333,7 @@ export function App() {
         onClose={() => setProfileDialogOpen(false)}
         onSave={handleSaveProfile}
         onClearPassword={handleClearPassword}
+        onClearGatewayCache={handleClearGatewayCache}
       />
 
       <LogsDialog
