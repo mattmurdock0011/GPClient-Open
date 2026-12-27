@@ -21,7 +21,7 @@ use storage::StorageManager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let mut builder = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(move |app| {
@@ -176,28 +176,26 @@ pub fn run() {
         });
 
     #[cfg(desktop)]
-    {
-        builder = builder.on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                let st = window.state::<AppState>();
-                let is_connected = matches!(
-                    st.backend.status().state,
-                    VpnState::Connected
-                        | VpnState::Connecting
-                        | VpnState::WaitingForSms
-                        | VpnState::VerifyingSms
-                        | VpnState::WaitingForGatewaySelection
-                );
-                let flyout = st.store.lock().unwrap().settings.system_tray_flyout;
-                if is_connected || flyout {
-                    api.prevent_close();
-                    let _ = window.hide();
-                } else {
-                    let _ = st.backend.disconnect();
-                }
+    let builder = builder.on_window_event(|window, event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            let st = window.state::<AppState>();
+            let is_connected = matches!(
+                st.backend.status().state,
+                VpnState::Connected
+                    | VpnState::Connecting
+                    | VpnState::WaitingForSms
+                    | VpnState::VerifyingSms
+                    | VpnState::WaitingForGatewaySelection
+            );
+            let flyout = st.store.lock().unwrap().settings.system_tray_flyout;
+            if is_connected || flyout {
+                api.prevent_close();
+                let _ = window.hide();
+            } else {
+                let _ = st.backend.disconnect();
             }
-        });
-    }
+        }
+    });
 
     builder
         .invoke_handler(tauri::generate_handler![

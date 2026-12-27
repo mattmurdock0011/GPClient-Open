@@ -21,6 +21,7 @@ pub struct StorageManager {
 }
 
 impl StorageManager {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn new() -> Self {
         let base = dirs::data_local_dir()
             .or_else(dirs::config_dir)

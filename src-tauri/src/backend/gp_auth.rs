@@ -124,6 +124,7 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAllCertsVerifier {
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
     }
 
+    #[allow(deprecated)] // ring avoids CMake/NASM cross-compile deps on Android NDK
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         rustls::crypto::ring::default_provider()
             .signature_verification_algorithms
@@ -132,6 +133,7 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAllCertsVerifier {
 }
 
 #[cfg(target_os = "android")]
+#[allow(deprecated)] // ring avoids CMake/NASM cross-compile deps on Android NDK
 pub fn build_android_rustls_config(ignore_cert_errors: bool) -> Result<rustls::ClientConfig, String> {
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider)
@@ -714,6 +716,7 @@ pub fn parse_jnlp_gateway_cookie(xml: &str, computer: &str) -> Result<String, St
     Ok(cookie)
 }
 
+#[allow(dead_code)] // Fields consumed by Android GPST backend and desktop unit tests
 #[derive(Debug, Clone)]
 pub struct GatewayTunnelConfig {
     pub ip_address: String,
@@ -842,6 +845,7 @@ pub fn parse_gateway_config_xml(xml: &str) -> Result<GatewayTunnelConfig, String
 
 /// Extracts `user` and `authcookie` query parameters from a JNLP cookie string
 /// for the `GET /ssl-tunnel-connect.sslvpn?user=...&authcookie=...` GPST tunnel handshake.
+#[allow(dead_code)] // Consumed by Android GPST backend and desktop unit tests
 pub fn extract_tunnel_query_params(jnlp_cookie: &str) -> Result<String, String> {
     let mut parts = Vec::new();
     for pair in jnlp_cookie.split('&') {

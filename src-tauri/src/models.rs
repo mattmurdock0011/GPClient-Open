@@ -13,6 +13,7 @@ pub enum VpnProtocol {
 }
 
 impl VpnProtocol {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn as_cli_arg(&self) -> &'static str {
         match self {
             Self::Gp => "gp",
