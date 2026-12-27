@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.8.0)"
+        description: "Release tag (e.g. v1.8.1)"
         required: true
-        default: "v1.8.0"
+        default: "v1.8.1"
 
 permissions:
   contents: write
@@ -41,10 +41,10 @@ jobs:
 
           Cross-platform open-source **Desktop & Android** VPN client built with **Rust (Edition 2024) + Tauri v2**.
 
-          ### What's New (Android SAML WebView, Live TLS Pin Inspector & Enterprise Policy)
-          - **Embedded Android SAML / SSO WebView (`SamlAuthActivity`):** One-tap corporate Okta / Microsoft Entra ID SSO inside a `FLAG_SECURE`, `https://`-locked Android WebView that captures `globalprotectcallback:` directly via JNI and wipes all cookies/cache on exit.
-          - **One-Click Live TLS Pin Inspector (`Fetch Pin`) & Per-Profile mTLS (`.p12` / `.pfx`):** Inspect any gateway's TLS certificate live to pin its X.509 SPKI `pin-sha256:` fingerprint (displaying Subject CN, Issuer CN, and expiry) without disabling TLS verification globally, plus per-profile client certificates with vault-encrypted passphrases.
-          - **Enterprise Managed Deployment (`managed-profiles.json`) & CLI / Deep-Link Control:** Deploy read-only corporate profiles and locked security overrides (`ignoreCertErrors: false`, `allowDesktopHooks: false`) via GPO/Intune/MDM, and script Desktop sessions via `--connect`, `--disconnect`, or `gpclient://connect?profile=...`.
+          ### What's New (Windows ConPTY Encoding & Session Expiry Formatting Fix)
+          - **Windows ConPTY UTF-8 / ANSI (`CP_ACP`) Decoder:** Properly decodes split multi-byte UTF-8 chunks and falls back to Win32 `MultiByteToWideChar(CP_ACP)` for MinGW/MSVCRT ANSI output, eliminating garbled replacement characters (`U+FFFD`) on Turkish, German, French, and Spanish Windows systems.
+          - **Locale-Native Session Expiry Display:** Renders *Session Expires* in *Tunnel Details* cleanly via `Intl.DateTimeFormat` in the active UI language and normalizes malformed MSVCRT timezone labels in live logs.
+          - Includes all **v1.8.0** features (Embedded Android SAML WebView, Live TLS `Fetch Pin` Inspector, Per-Profile mTLS `.p12`, Enterprise `managed-profiles.json`, and Desktop CLI / `gpclient://` automation).
 
           See [`CHANGELOG.md`](https://github.com/mattmurdock0011/GPClient-Open/blob/main/CHANGELOG.md) for full details.
           EOF

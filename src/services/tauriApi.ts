@@ -222,7 +222,7 @@ export const vpnApi = {
       {
         os: "windows",
         arch: "x86_64",
-        appVersion: "1.8.0",
+        appVersion: "1.8.1",
         openconnectPath: "C:\\Program Files\\OpenConnect\\openconnect.exe",
         openconnectAvailable: true,
         openconnectVersion: "OpenConnect version v9.12 (Browser Preview)",
@@ -552,7 +552,7 @@ export const vpnApi = {
       osName: "windows",
       hostName: "DESKTOP-LOCAL",
       architecture: "x86_64",
-      xmlPreview: `<?xml version="1.0" encoding="UTF-8"?>\n<hip-report name="hip-report">\n  <host-info>\n    <os>windows</os>\n    <arch>x86_64</arch>\n    <client-version>GPClient Open 1.8.0</client-version>\n  </host-info>\n</hip-report>`,
+      xmlPreview: `<?xml version="1.0" encoding="UTF-8"?>\n<hip-report name="hip-report">\n  <host-info>\n    <os>windows</os>\n    <arch>x86_64</arch>\n    <client-version>GPClient Open 1.8.1</client-version>\n  </host-info>\n</hip-report>`,
     };
   },
 
@@ -569,7 +569,7 @@ export const vpnApi = {
     return {
       os: "windows",
       arch: "x86_64",
-      appVersion: "1.8.0",
+      appVersion: "1.8.1",
       openconnectPath: "C:\\Program Files\\OpenConnect\\openconnect.exe",
       openconnectAvailable: true,
       openconnectVersion: "OpenConnect version v9.12 (Browser Preview)",
@@ -585,8 +585,8 @@ export const vpnApi = {
     }
     return {
       updateAvailable: false,
-      currentVersion: "1.8.0",
-      latestVersion: "1.8.0",
+      currentVersion: "1.8.1",
+      latestVersion: "1.8.1",
       releaseUrl: "https://github.com/mattmurdock0011/GPClient-Open/releases/latest",
       publishedAt: null,
       releaseNotes: "",
@@ -690,7 +690,7 @@ export const vpnApi = {
     if (isTauriRuntime()) {
       return invokeTauri("export_sanitized_diagnostics");
     }
-    return "=== GPClient Open Sanitized Diagnostics Report ===\nApp Version: 1.8.0\nPlatform: windows/x86_64\nLogs scrubbed: 0 sensitive tokens.\n";
+    return "=== GPClient Open Sanitized Diagnostics Report ===\nApp Version: 1.8.1\nPlatform: windows/x86_64\nLogs scrubbed: 0 sensitive tokens.\n";
   },
 
   async getProfilePasswordForExport(profileId: string): Promise<string | null> {

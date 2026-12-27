@@ -563,10 +563,17 @@ export function ConnectView({
                       <span className="telemetry-value">{status.dnsServers.join(", ")}</span>
                     </div>
                   )}
-                  {status.sessionExpiresAt && (
+                  {(status.sessionExpiresAtEpochMs || status.sessionExpiresAt) && (
                     <div className="telemetry-item">
                       <span className="telemetry-label">{dict.connect.sessionExpiryLabel}</span>
-                      <span className="telemetry-value">{status.sessionExpiresAt}</span>
+                      <span className="telemetry-value">
+                        {status.sessionExpiresAtEpochMs
+                          ? new Intl.DateTimeFormat(document.documentElement.lang || undefined, {
+                              dateStyle: "medium",
+                              timeStyle: "short",
+                            }).format(new Date(status.sessionExpiresAtEpochMs))
+                          : status.sessionExpiresAt}
+                      </span>
                     </div>
                   )}
                   {status.includeRoutes && status.includeRoutes.length > 0 && (

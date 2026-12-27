@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use regex::Regex;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_ACP};
 use windows_sys::Win32::System::Console::{
     ClosePseudoConsole, CreatePseudoConsole, COORD, HPCON,
 };
@@ -182,14 +183,26 @@ impl ConPtyProcess {
                 running: running.clone(),
             });
 
-            // Reader thread
+            // Reader thread (UTF-8 aware with Windows CP_ACP fallback for MinGW/MSVCRT ANSI output)
             thread::spawn(move || {
                 let mut buf = [0u8; 4096];
+                let mut carry = Vec::<u8>::new();
                 loop {
                     match output_file.read(&mut buf) {
-                        Ok(0) => break,
+                        Ok(0) => {
+                            if !carry.is_empty() {
+                                let raw = decode_pty_bytes(&carry, true);
+                                let cleaned = sanitize_terminal_output(&raw);
+                                if !cleaned.is_empty() {
+                                    on_chunk(cleaned);
+                                }
+                            }
+                            break;
+                        }
                         Ok(n) => {
-                            let raw = String::from_utf8_lossy(&buf[..n]);
+                            carry.extend_from_slice(&buf[..n]);
+                            let (raw, remaining) = decode_pty_stream_chunk(&carry);
+                            carry = remaining;
                             let cleaned = sanitize_terminal_output(&raw);
                             if !cleaned.is_empty() {
                                 on_chunk(cleaned);
@@ -313,6 +326,82 @@ impl Drop for ConPtyProcess {
     }
 }
 
+/// Decodes a ConPTY byte stream chunk:
+/// - Preserves valid UTF-8 sequences (e.g. `cscript.exe` / Win32 `WriteConsoleW`)
+/// - Buffers trailing incomplete multi-byte UTF-8 sequences for the next pipe read
+/// - Decodes invalid UTF-8 runs via Windows `MultiByteToWideChar(CP_ACP)` so MinGW/MSVCRT
+///   localized output (e.g. CP1254 Turkish `ü/ı/ş/ğ/ç/ö`, CP1252 German/French/Spanish) renders cleanly.
+fn decode_pty_stream_chunk(input: &[u8]) -> (String, Vec<u8>) {
+    let mut out = String::with_capacity(input.len());
+    let mut cur = input;
+    while !cur.is_empty() {
+        match std::str::from_utf8(cur) {
+            Ok(valid) => {
+                out.push_str(valid);
+                return (out, Vec::new());
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    out.push_str(std::str::from_utf8(&cur[..valid_len]).unwrap_or(""));
+                    cur = &cur[valid_len..];
+                }
+                match err.error_len() {
+                    None => {
+                        // Incomplete UTF-8 sequence at the end of the chunk — hold for next read
+                        return (out, cur.to_vec());
+                    }
+                    Some(bad_len) => {
+                        out.push_str(&decode_ansi_cp_acp(&cur[..bad_len]));
+                        cur = &cur[bad_len..];
+                    }
+                }
+            }
+        }
+    }
+    (out, Vec::new())
+}
+
+fn decode_pty_bytes(input: &[u8], flush_tail: bool) -> String {
+    let (mut out, rem) = decode_pty_stream_chunk(input);
+    if flush_tail && !rem.is_empty() {
+        out.push_str(&decode_ansi_cp_acp(&rem));
+    }
+    out
+}
+
+fn decode_ansi_cp_acp(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    unsafe {
+        let needed = MultiByteToWideChar(
+            CP_ACP,
+            0,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            null_mut(),
+            0,
+        );
+        if needed <= 0 {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+        let mut wide = vec![0u16; needed as usize];
+        let written = MultiByteToWideChar(
+            CP_ACP,
+            0,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            wide.as_mut_ptr(),
+            needed,
+        );
+        if written <= 0 {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+        String::from_utf16_lossy(&wide[..written as usize])
+    }
+}
+
 pub fn sanitize_terminal_output(raw: &str) -> String {
     let stripped = ANSI_REGEX.replace_all(raw, "");
     let normalized = stripped.replace("\r\n", "\n").replace('\r', "");
@@ -331,6 +420,24 @@ mod tests {
     fn sanitize_strips_ansi_and_carriage_returns() {
         let raw = "\x1b[32mConnected\x1b[0m\r\nPassword: ";
         assert_eq!(sanitize_terminal_output(raw), "Connected\nPassword: ");
+    }
+
+    #[test]
+    fn decodes_split_utf8_and_cp_acp_fallback_without_replacement_char() {
+        // Split 2-byte UTF-8 character 'ü' (0xC3 0xBC) across two pipe reads
+        let (part1, carry) = decode_pty_stream_chunk(b"S\xc3");
+        assert_eq!(part1, "S");
+        assert_eq!(carry, vec![0xC3]);
+        let mut next = carry;
+        next.extend_from_slice(b"\xbcrm");
+        let (part2, carry2) = decode_pty_stream_chunk(&next);
+        assert_eq!(part2, "ürm");
+        assert!(carry2.is_empty());
+
+        // Raw CP1252/CP1254 byte 0xFC ('ü') must decode cleanly via CP_ACP (no U+FFFD)
+        let decoded = decode_pty_bytes(b"T\xfcrkiye", true);
+        assert!(!decoded.contains('\u{FFFD}'));
+        assert!(decoded.starts_with('T') && decoded.ends_with("rkiye"));
     }
 
     #[test]

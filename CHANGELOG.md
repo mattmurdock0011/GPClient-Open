@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.8.1 (2026-12-27) — Windows ConPTY Encoding & Session Expiry Formatting Fix
+
+### Fixed
+- **Windows ConPTY UTF-8 / ANSI (`CP_ACP`) Decoding (`conpty_win.rs`):** Replaced naive `String::from_utf8_lossy` on ConPTY pipe reads with a chunk-boundary-safe UTF-8 decoder that falls back to Win32 `MultiByteToWideChar(CP_ACP)` for MinGW/MSVCRT ANSI bytes (preventing replacement characters like `Trkiye` in Turkish, German, French, and Spanish Windows locales).
+- **Locale-Native Session Expiry Formatting (`ConnectView.tsx` & `openconnect.rs`):** Formats `sessionExpiresAtEpochMs` in *Tunnel Details* via `Intl.DateTimeFormat` using the active UI language and normalizes broken MSVCRT timezone strings in live logs.
+
 ## v1.8.0 (2026-12-27) — Android Embedded SAML WebView, Live TLS Pin Inspector & Enterprise Policy
 
 ### Added

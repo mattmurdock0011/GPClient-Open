@@ -806,7 +806,27 @@ impl OpenConnectDesktopBackend {
         }
 
         if !is_partial {
-            self.emit_log("INFO", line.to_string());
+            let log_line = if line.contains('\u{FFFD}') {
+                if let Some(rest) = line.trim().strip_prefix("Session authentication will expire at ") {
+                    if let Some(epoch_ms) = parse_session_expiry_epoch_ms(rest) {
+                        if let Some(dt) = chrono::DateTime::from_timestamp_millis(epoch_ms) {
+                            format!(
+                                "Session authentication will expire at {}",
+                                dt.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S")
+                            )
+                        } else {
+                            line.to_string()
+                        }
+                    } else {
+                        line.to_string()
+                    }
+                } else {
+                    line.to_string()
+                }
+            } else {
+                line.to_string()
+            };
+            self.emit_log("INFO", log_line);
         }
 
         if lower.contains("/ssl-vpn/prelogin.esp") {
@@ -3379,9 +3399,23 @@ pub fn apply_openconnect_inspector_line(status: &mut VpnStatusSnapshot, line: &s
     if let Some(rest) = trimmed.strip_prefix("Session authentication will expire at ") {
         let exp = rest.trim();
         if !exp.is_empty() {
-            status.session_expires_at = Some(exp.to_string());
             if let Some(epoch_ms) = parse_session_expiry_epoch_ms(exp) {
                 status.session_expires_at_epoch_ms = Some(epoch_ms);
+                if exp.contains('\u{FFFD}') {
+                    if let Some(dt) = chrono::DateTime::from_timestamp_millis(epoch_ms) {
+                        status.session_expires_at = Some(
+                            dt.with_timezone(&Local)
+                                .format("%Y-%m-%d %H:%M")
+                                .to_string(),
+                        );
+                    } else {
+                        status.session_expires_at = Some(exp.replace('\u{FFFD}', ""));
+                    }
+                } else {
+                    status.session_expires_at = Some(exp.to_string());
+                }
+            } else {
+                status.session_expires_at = Some(exp.to_string());
             }
             return true;
         }
@@ -3927,5 +3961,16 @@ mod tests {
         assert!(utc_ms > 1_790_000_000_000);
         let tr_ms = parse_session_expiry_epoch_ms("Pzt, 28 Ara 2026 02:35:25 GMT").unwrap();
         assert!(tr_ms > utc_ms);
+
+        // Broken MSVCRT timezone byte (U+FFFD) must still parse cleanly and never leak U+FFFD into session_expires_at
+        let mut st = VpnStatusSnapshot::default();
+        assert!(apply_openconnect_inspector_line(
+            &mut st,
+            "Session authentication will expire at Pzt, 28 Ara 2026 01:25:41 T\u{FFFD}rkiye Standart Saati"
+        ));
+        assert!(st.session_expires_at_epoch_ms.is_some());
+        let formatted = st.session_expires_at.unwrap();
+        assert!(!formatted.contains('\u{FFFD}'));
+        assert!(formatted.contains("2026-12-28"));
     }
 }
