@@ -1,7 +1,10 @@
+#[cfg(any(target_os = "android", target_os = "ios"))]
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use chrono::Local;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use keyring::Entry;
 use uuid::Uuid;
 
@@ -10,6 +13,7 @@ use crate::models::{
     VpnProfile,
 };
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const KEYRING_SERVICE: &str = "org.gpclientopen.vault";
 
 pub struct StorageManager {
@@ -21,7 +25,10 @@ impl StorageManager {
         let base = dirs::data_local_dir()
             .or_else(dirs::config_dir)
             .unwrap_or_else(|| PathBuf::from("."));
-        let config_dir = base.join("GPClientOpen");
+        Self::new_with_dir(base.join("GPClientOpen"))
+    }
+
+    pub fn new_with_dir(config_dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(config_dir.join("logs"));
         Self { config_dir }
     }
@@ -193,20 +200,24 @@ impl StorageManager {
         Ok(fresh)
     }
 
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn set_password(&self, profile_id: &str, password: &str) -> Result<(), String> {
         let entry = Entry::new(KEYRING_SERVICE, profile_id).map_err(|e| e.to_string())?;
         entry.set_password(password).map_err(|e| e.to_string())
     }
 
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn get_password(&self, profile_id: &str) -> Option<String> {
         let entry = Entry::new(KEYRING_SERVICE, profile_id).ok()?;
         entry.get_password().ok().filter(|s| !s.is_empty())
     }
 
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn has_password(&self, profile_id: &str) -> bool {
         self.get_password(profile_id).is_some()
     }
 
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn delete_password(&self, profile_id: &str) -> Result<(), String> {
         let entry = Entry::new(KEYRING_SERVICE, profile_id).map_err(|e| e.to_string())?;
         match entry.delete_credential() {
@@ -215,18 +226,21 @@ impl StorageManager {
         }
     }
 
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn set_portal_cookie(&self, profile_id: &str, cookie: &str) -> Result<(), String> {
         let key = format!("{profile_id}:gp_portal_cookie");
         let entry = Entry::new(KEYRING_SERVICE, &key).map_err(|e| e.to_string())?;
         entry.set_password(cookie).map_err(|e| e.to_string())
     }
 
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn get_portal_cookie(&self, profile_id: &str) -> Option<String> {
         let key = format!("{profile_id}:gp_portal_cookie");
         let entry = Entry::new(KEYRING_SERVICE, &key).ok()?;
         entry.get_password().ok().filter(|s| !s.is_empty())
     }
 
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn delete_portal_cookie(&self, profile_id: &str) -> Result<(), String> {
         let key = format!("{profile_id}:gp_portal_cookie");
         let entry = Entry::new(KEYRING_SERVICE, &key).map_err(|e| e.to_string())?;
@@ -234,6 +248,76 @@ impl StorageManager {
             Ok(_) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(e.to_string()),
         }
+    }
+
+    // Mobile sandboxed FBE-encrypted private app vault
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    fn mobile_vault_path(&self) -> PathBuf {
+        self.config_dir.join("vault.json")
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    fn load_mobile_vault(&self) -> HashMap<String, String> {
+        fs::read_to_string(self.mobile_vault_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    fn save_mobile_vault(&self, map: &HashMap<String, String>) -> Result<(), String> {
+        fs::create_dir_all(&self.config_dir).map_err(|e| e.to_string())?;
+        let json = serde_json::to_string(map).map_err(|e| e.to_string())?;
+        fs::write(self.mobile_vault_path(), json).map_err(|e| e.to_string())
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn set_password(&self, profile_id: &str, password: &str) -> Result<(), String> {
+        let mut map = self.load_mobile_vault();
+        map.insert(profile_id.to_string(), password.to_string());
+        self.save_mobile_vault(&map)
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn get_password(&self, profile_id: &str) -> Option<String> {
+        self.load_mobile_vault()
+            .get(profile_id)
+            .cloned()
+            .filter(|s| !s.is_empty())
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn has_password(&self, profile_id: &str) -> bool {
+        self.get_password(profile_id).is_some()
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn delete_password(&self, profile_id: &str) -> Result<(), String> {
+        let mut map = self.load_mobile_vault();
+        map.remove(profile_id);
+        self.save_mobile_vault(&map)
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn set_portal_cookie(&self, profile_id: &str, cookie: &str) -> Result<(), String> {
+        let mut map = self.load_mobile_vault();
+        map.insert(format!("{profile_id}:gp_portal_cookie"), cookie.to_string());
+        self.save_mobile_vault(&map)
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn get_portal_cookie(&self, profile_id: &str) -> Option<String> {
+        self.load_mobile_vault()
+            .get(&format!("{profile_id}:gp_portal_cookie"))
+            .cloned()
+            .filter(|s| !s.is_empty())
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn delete_portal_cookie(&self, profile_id: &str) -> Result<(), String> {
+        let mut map = self.load_mobile_vault();
+        map.remove(&format!("{profile_id}:gp_portal_cookie"));
+        self.save_mobile_vault(&map)
     }
 
     pub fn append_log_line(&self, level: &str, message: &str) {

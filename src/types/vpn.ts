@@ -65,7 +65,7 @@ export interface AppSettings {
 
   trafficRouting: "system_vpn" | "local_proxy";
   localProxyPort: number;
-  reportedOs: "linux" | "win" | "mac";
+  reportedOs: "linux" | "win" | "mac" | "android";
   clientVersion: string;
   hostId?: string;
   gatewaySelection: "auto" | "manual";

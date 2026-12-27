@@ -1,12 +1,12 @@
 use std::path::Path;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use tauri::{AppHandle, State};
 
-use crate::backend::openconnect::OpenConnectDesktopBackend;
-use crate::backend::VpnBackend;
+use crate::backend::{PlatformBackend, VpnBackend};
 use crate::models::{
     AppSettings, EnvironmentInfo, HipPreviewReport, LogEntry, PersistedStore, SaveProfileInput,
     VpnProfile, VpnStatusSnapshot,
@@ -16,7 +16,7 @@ use crate::storage::StorageManager;
 pub struct AppState {
     pub storage: Arc<StorageManager>,
     pub store: Mutex<PersistedStore>,
-    pub backend: Arc<OpenConnectDesktopBackend>,
+    pub backend: Arc<PlatformBackend>,
 }
 
 #[tauri::command]
@@ -206,13 +206,17 @@ pub fn reveal_log_file(state: State<'_, AppState>) -> Result<(), String> {
             .spawn()
             .map_err(|e| e.to_string())?;
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios"))))]
     {
         let dir = target.parent().unwrap_or(&target);
         Command::new("xdg-open")
             .arg(dir)
             .spawn()
             .map_err(|e| e.to_string())?;
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = target;
     }
     Ok(())
 }
@@ -240,15 +244,23 @@ fn build_env_info(state: &State<'_, AppState>, settings: &AppSettings) -> Enviro
 }
 
 fn probe_openconnect_version(path: &str) -> (bool, String) {
-    if cfg!(windows) && !Path::new(path).exists() {
-        return (false, "Kurulu değil".to_string());
+    #[cfg(target_os = "android")]
+    {
+        let _ = path;
+        return (true, "Built-in Rust GPST Engine (Android VpnService)".to_string());
     }
-    match Command::new(path).arg("--version").output() {
-        Ok(out) => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let first = text.lines().next().unwrap_or("OpenConnect").trim().to_string();
-            (true, first)
+    #[cfg(not(target_os = "android"))]
+    {
+        if cfg!(windows) && !Path::new(path).exists() {
+            return (false, "Kurulu değil".to_string());
         }
-        Err(_) => (false, "Bulunamadı".to_string()),
+        match Command::new(path).arg("--version").output() {
+            Ok(out) => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let first = text.lines().next().unwrap_or("OpenConnect").trim().to_string();
+                (true, first)
+            }
+            Err(_) => (false, "Bulunamadı".to_string()),
+        }
     }
 }

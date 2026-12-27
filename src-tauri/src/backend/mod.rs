@@ -1,11 +1,22 @@
 pub mod gp_auth;
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod openconnect;
+
+#[cfg(target_os = "android")]
+pub mod gpst_android;
 
 #[cfg(windows)]
 pub mod conpty_win;
 
-#[cfg(not(windows))]
+#[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
 pub mod pty_unix;
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub type PlatformBackend = openconnect::OpenConnectDesktopBackend;
+
+#[cfg(target_os = "android")]
+pub type PlatformBackend = gpst_android::AndroidVpnBackend;
 
 use crate::models::{AppSettings, VpnProfile, VpnStatusSnapshot};
 

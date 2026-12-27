@@ -4,40 +4,57 @@ mod models;
 mod storage;
 
 use std::sync::{Arc, Mutex};
+#[cfg(desktop)]
 use tauri::menu::{Menu, MenuItem};
+#[cfg(desktop)]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Emitter, Manager, WindowEvent};
+use tauri::{Emitter, Manager};
+#[cfg(desktop)]
+use tauri::WindowEvent;
 
-use backend::openconnect::OpenConnectDesktopBackend;
+use backend::PlatformBackend;
+#[cfg(desktop)]
 use backend::VpnBackend;
 use commands::AppState;
+#[cfg(desktop)]
 use models::VpnState;
 use storage::StorageManager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let storage = Arc::new(StorageManager::new());
-    let persisted = storage.load_store();
-    let backend = OpenConnectDesktopBackend::new(Arc::clone(&storage));
-
-    let app_state = AppState {
-        storage,
-        store: Mutex::new(persisted),
-        backend: Arc::clone(&backend),
-    };
-
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .manage(app_state)
         .setup(move |app| {
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let storage = {
+                let data_dir = app
+                    .path()
+                    .app_data_dir()
+                    .unwrap_or_else(|_| std::path::PathBuf::from("."));
+                Arc::new(StorageManager::new_with_dir(data_dir.join("GPClientOpen")))
+            };
+
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            let storage = Arc::new(StorageManager::new());
+
+            let persisted = storage.load_store();
+            let backend = PlatformBackend::new(Arc::clone(&storage));
+
+            let app_state = AppState {
+                storage,
+                store: Mutex::new(persisted),
+                backend: Arc::clone(&backend),
+            };
+            app.manage(app_state);
+
             let handle_state = app.handle().clone();
             let handle_log = app.handle().clone();
             let handle_cache = app.handle().clone();
 
             backend.set_callbacks(
                 Arc::new(move |snapshot| {
-                    // Bring window up automatically when SMS or Certificate approval is requested
+                    #[cfg(desktop)]
                     if matches!(
                         snapshot.state,
                         VpnState::WaitingForSms
@@ -76,63 +93,73 @@ pub fn run() {
                 }
             }));
 
-            // System tray setup
-            let show_i = MenuItem::with_id(app, "show", "GPClient Open", true, None::<&str>)?;
-            let disconnect_i =
-                MenuItem::with_id(app, "disconnect", "Bağlantıyı Kes / Disconnect", true, None::<&str>)?;
-            let quit_i = MenuItem::with_id(app, "quit", "Çıkış / Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_i, &disconnect_i, &quit_i])?;
+            #[cfg(desktop)]
+            {
+                let show_i = MenuItem::with_id(app, "show", "GPClient Open", true, None::<&str>)?;
+                let disconnect_i = MenuItem::with_id(
+                    app,
+                    "disconnect",
+                    "Bağlantıyı Kes / Disconnect",
+                    true,
+                    None::<&str>,
+                )?;
+                let quit_i = MenuItem::with_id(app, "quit", "Çıkış / Quit", true, None::<&str>)?;
+                let menu = Menu::with_items(app, &[&show_i, &disconnect_i, &quit_i])?;
 
-            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
-                .menu(&menu)
-                .tooltip("GPClient Open")
-                .show_menu_on_left_click(false)
-                .on_menu_event(|app_handle, event| match event.id.as_ref() {
-                    "show" => {
-                        if let Some(win) = app_handle.get_webview_window("main") {
-                            let _ = win.unminimize();
-                            let _ = win.show();
-                            let _ = win.set_focus();
+                let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+                    .menu(&menu)
+                    .tooltip("GPClient Open")
+                    .show_menu_on_left_click(false)
+                    .on_menu_event(|app_handle, event| match event.id.as_ref() {
+                        "show" => {
+                            if let Some(win) = app_handle.get_webview_window("main") {
+                                let _ = win.unminimize();
+                                let _ = win.show();
+                                let _ = win.set_focus();
+                            }
                         }
-                    }
-                    "disconnect" => {
-                        let st = app_handle.state::<AppState>();
-                        let b = Arc::clone(&st.backend);
-                        std::thread::spawn(move || {
-                            let _ = b.disconnect();
-                        });
-                    }
-                    "quit" => {
-                        let st = app_handle.state::<AppState>();
-                        let _ = st.backend.disconnect();
-                        app_handle.exit(0);
-                    }
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        let app_handle = tray.app_handle();
-                        if let Some(win) = app_handle.get_webview_window("main") {
-                            let _ = win.unminimize();
-                            let _ = win.show();
-                            let _ = win.set_focus();
+                        "disconnect" => {
+                            let st = app_handle.state::<AppState>();
+                            let b = Arc::clone(&st.backend);
+                            std::thread::spawn(move || {
+                                let _ = b.disconnect();
+                            });
                         }
-                    }
-                });
+                        "quit" => {
+                            let st = app_handle.state::<AppState>();
+                            let _ = st.backend.disconnect();
+                            app_handle.exit(0);
+                        }
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            let app_handle = tray.app_handle();
+                            if let Some(win) = app_handle.get_webview_window("main") {
+                                let _ = win.unminimize();
+                                let _ = win.show();
+                                let _ = win.set_focus();
+                            }
+                        }
+                    });
 
-            if let Some(icon) = app.default_window_icon().cloned() {
-                tray_builder = tray_builder.icon(icon);
+                if let Some(icon) = app.default_window_icon().cloned() {
+                    tray_builder = tray_builder.icon(icon);
+                }
+                let _ = tray_builder.build(app)?;
             }
-            let _ = tray_builder.build(app)?;
 
             Ok(())
-        })
-        .on_window_event(|window, event| {
+        });
+
+    #[cfg(desktop)]
+    {
+        builder = builder.on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let st = window.state::<AppState>();
                 let is_connected = matches!(
@@ -151,7 +178,10 @@ pub fn run() {
                     let _ = st.backend.disconnect();
                 }
             }
-        })
+        });
+    }
+
+    builder
         .invoke_handler(tauri::generate_handler![
             commands::get_initial_state,
             commands::save_profile,

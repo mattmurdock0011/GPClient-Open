@@ -294,7 +294,7 @@ export function SettingsView({
                   <span className="setting-desc">{dict.settings.connection.reportedOsDesc}</span>
                 </div>
                 <div className="setting-control">
-                  <SegmentedControl<"linux" | "win" | "mac">
+                  <SegmentedControl<"linux" | "win" | "mac" | "android">
                     ariaLabel={dict.settings.connection.reportedOsTitle}
                     value={settings.reportedOs}
                     onChange={(v) => patch({ reportedOs: v })}
@@ -302,6 +302,7 @@ export function SettingsView({
                       { value: "linux", label: "Linux" },
                       { value: "win", label: "Windows" },
                       { value: "mac", label: "macOS" },
+                      { value: "android", label: "Android" },
                     ]}
                   />
                 </div>

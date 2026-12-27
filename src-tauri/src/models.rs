@@ -137,6 +137,8 @@ impl Default for AppSettings {
             "win"
         } else if cfg!(target_os = "macos") {
             "mac"
+        } else if cfg!(target_os = "android") {
+            "android"
         } else {
             "linux"
         };

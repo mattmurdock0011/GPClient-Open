@@ -12,6 +12,15 @@ src-tauri/gen/
 *.local
 .env*
 
+# Android signing secrets & local build outputs (NEVER commit!)
+*.keystore
+*.jks
+keystore.properties
+key.properties
+local.properties
+*.apk
+*.aab
+
 # OS junk
 .DS_Store
 Thumbs.db

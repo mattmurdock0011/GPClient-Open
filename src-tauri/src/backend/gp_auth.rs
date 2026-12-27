@@ -25,6 +25,7 @@ impl GpClientIdentity {
         let (client_os, os_version) = match settings.reported_os.as_str() {
             "mac" => ("Mac", "Apple Mac OS X 14.0.0".to_string()),
             "linux" => ("Linux", "Linux Ubuntu 24.04.3 LTS".to_string()),
+            "android" => ("Android", "Android 14".to_string()),
             _ => ("Windows", "Microsoft Windows 11 Pro , 64-bit".to_string()),
         };
 
@@ -88,6 +89,72 @@ pub enum GpHttpOutcome<T> {
     FallbackToOpenConnect(String),
 }
 
+#[cfg(target_os = "android")]
+#[derive(Debug)]
+struct AcceptAllCertsVerifier;
+
+#[cfg(target_os = "android")]
+impl rustls::client::danger::ServerCertVerifier for AcceptAllCertsVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+#[cfg(target_os = "android")]
+pub fn build_android_rustls_config(ignore_cert_errors: bool) -> Result<rustls::ClientConfig, String> {
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS protokol sürümü ayarlanamadı: {e}"))?;
+
+    let mut cfg = if ignore_cert_errors {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(std::sync::Arc::new(AcceptAllCertsVerifier))
+            .with_no_client_auth()
+    } else {
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        builder
+            .with_root_certificates(root_store)
+            .with_no_client_auth()
+    };
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(cfg)
+}
+
+#[cfg(not(target_os = "android"))]
 pub fn build_http_client(identity: &GpClientIdentity, ignore_cert_errors: bool) -> Result<Client, String> {
     Client::builder()
         .user_agent(&identity.user_agent)
@@ -95,6 +162,17 @@ pub fn build_http_client(identity: &GpClientIdentity, ignore_cert_errors: bool) 
         .danger_accept_invalid_certs(ignore_cert_errors)
         .build()
         .map_err(|e| format!("HTTP istemcisi başlatılamadı: {e}"))
+}
+
+#[cfg(target_os = "android")]
+pub fn build_http_client(identity: &GpClientIdentity, ignore_cert_errors: bool) -> Result<Client, String> {
+    let tls_cfg = build_android_rustls_config(ignore_cert_errors)?;
+    Client::builder()
+        .user_agent(&identity.user_agent)
+        .timeout(Duration::from_secs(20))
+        .tls_backend_preconfigured(tls_cfg)
+        .build()
+        .map_err(|e| format!("Android HTTP istemcisi başlatılamadı: {e}"))
 }
 
 fn normalize_origin(host: &str) -> (String, String) {
@@ -636,6 +714,149 @@ pub fn parse_jnlp_gateway_cookie(xml: &str, computer: &str) -> Result<String, St
     Ok(cookie)
 }
 
+#[derive(Debug, Clone)]
+pub struct GatewayTunnelConfig {
+    pub ip_address: String,
+    pub mtu: u32,
+    pub dns_servers: Vec<String>,
+    pub include_routes: Vec<String>,
+    pub exclude_routes: Vec<String>,
+    pub ssl_tunnel_url: String,
+}
+
+/// Calls `POST /ssl-vpn/getconfig.esp` with the JNLP gateway session cookie to retrieve
+/// the tunnel IP address, DNS servers, split routes, MTU, and SSL tunnel endpoint path.
+#[allow(dead_code)]
+pub fn gateway_getconfig(
+    client: &Client,
+    gateway_host: &str,
+    jnlp_cookie: &str,
+    identity: &GpClientIdentity,
+) -> Result<GatewayTunnelConfig, String> {
+    let (origin, _) = normalize_origin(gateway_host);
+    let url = format!("{origin}/ssl-vpn/getconfig.esp");
+
+    let body = format!(
+        "client-type=1&protocol-version=p1&internal=no&app-version={}&ipv6-support=no&clientos={}&os-version={}&hmac-algo=sha1,md5,sha256&enc-algo=aes-128-cbc,aes-256-cbc&{}",
+        encode(&identity.client_version),
+        encode(identity.client_os),
+        encode(&identity.os_version),
+        jnlp_cookie
+    );
+
+    let resp = client
+        .post(&url)
+        .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(body)
+        .send()
+        .map_err(|e| format!("Gateway getconfig isteği başarısız: {e}"))?;
+
+    let status = resp.status();
+    let text = resp.text().unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("Gateway yapılandırması alınamadı (HTTP {}).", status.as_u16()));
+    }
+    if let Some(err_msg) = parse_gp_error(&text) {
+        return Err(err_msg);
+    }
+
+    parse_gateway_config_xml(&text)
+}
+
+/// Calls `POST /ssl-vpn/logout.esp` to cleanly invalidate the gateway session on disconnect.
+#[allow(dead_code)]
+pub fn gateway_logout(client: &Client, gateway_host: &str, jnlp_cookie: &str) {
+    let (origin, _) = normalize_origin(gateway_host);
+    let url = format!("{origin}/ssl-vpn/logout.esp");
+    let _ = client
+        .post(&url)
+        .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(jnlp_cookie.to_string())
+        .send();
+}
+
+pub fn parse_gateway_config_xml(xml: &str) -> Result<GatewayTunnelConfig, String> {
+    let doc = Document::parse(xml).map_err(|e| format!("Gateway yapılandırma XML hatası: {e}"))?;
+
+    let ip_address = find_descendant_text_ci(&doc, "ip-address")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Gateway yapılandırmasında VPN IP adresi (ip-address) bulunamadı.".to_string())?;
+
+    let mtu = find_descendant_text_ci(&doc, "mtu")
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&m| (576..=1500).contains(&m))
+        .unwrap_or(1326);
+
+    let ssl_tunnel_url = find_descendant_text_ci(&doc, "ssl-tunnel-url")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/ssl-tunnel-connect.sslvpn".to_string());
+
+    let mut dns_servers = Vec::new();
+    for node in doc.descendants().filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("dns")) {
+        for member in node.children().filter(|c| c.is_element() && c.tag_name().name().eq_ignore_ascii_case("member")) {
+            if let Some(val) = member.text().map(|s| s.trim()).filter(|s| !s.is_empty() && !s.contains(':')) {
+                if !dns_servers.iter().any(|d| d == val) {
+                    dns_servers.push(val.to_string());
+                }
+            }
+        }
+    }
+
+    let mut include_routes = Vec::new();
+    for node in doc.descendants().filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("access-routes")) {
+        for member in node.children().filter(|c| c.is_element() && c.tag_name().name().eq_ignore_ascii_case("member")) {
+            if let Some(val) = member.text().map(|s| s.trim()).filter(|s| !s.is_empty() && !s.contains(':')) {
+                if !include_routes.iter().any(|r| r == val) {
+                    include_routes.push(val.to_string());
+                }
+            }
+        }
+    }
+    if include_routes.is_empty() {
+        include_routes.push("0.0.0.0/0".to_string());
+    }
+
+    let mut exclude_routes = Vec::new();
+    for node in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("exclude-access-routes"))
+    {
+        for member in node.children().filter(|c| c.is_element() && c.tag_name().name().eq_ignore_ascii_case("member")) {
+            if let Some(val) = member.text().map(|s| s.trim()).filter(|s| !s.is_empty() && !s.contains(':')) {
+                if !exclude_routes.iter().any(|r| r == val) {
+                    exclude_routes.push(val.to_string());
+                }
+            }
+        }
+    }
+
+    Ok(GatewayTunnelConfig {
+        ip_address,
+        mtu,
+        dns_servers,
+        include_routes,
+        exclude_routes,
+        ssl_tunnel_url,
+    })
+}
+
+/// Extracts `user` and `authcookie` query parameters from a JNLP cookie string
+/// for the `GET /ssl-tunnel-connect.sslvpn?user=...&authcookie=...` GPST tunnel handshake.
+pub fn extract_tunnel_query_params(jnlp_cookie: &str) -> Result<String, String> {
+    let mut parts = Vec::new();
+    for pair in jnlp_cookie.split('&') {
+        if let Some((k, _)) = pair.split_once('=') {
+            if k == "user" || k == "authcookie" {
+                parts.push(pair);
+            }
+        }
+    }
+    if parts.len() < 2 {
+        return Err("Oturum çerezinde user veya authcookie alanı eksik.".to_string());
+    }
+    Ok(parts.join("&"))
+}
+
 fn find_descendant_text(doc: &Document<'_>, tag: &str) -> Option<String> {
     doc.descendants()
         .find(|n| n.has_tag_name(tag))
@@ -765,5 +986,35 @@ thisForm.inputStr.value = "5ef64e83000119ed";"#;
             cookie,
             "authcookie=AUTHCOOKIE123&persistent-cookie=PERSIST456&portal=gw-a.example.com&user=alice&domain=%28empty_domain%29&preferred-ip=10.44.25.211&computer=WORKSTATION"
         );
+        let q = extract_tunnel_query_params(&cookie).unwrap();
+        assert_eq!(q, "authcookie=AUTHCOOKIE123&user=alice");
+    }
+
+    #[test]
+    fn parses_gateway_getconfig_xml() {
+        let xml = r#"
+<response status="success">
+  <ip-address>10.44.25.211</ip-address>
+  <mtu>0</mtu>
+  <ssl-tunnel-url>/ssl-tunnel-connect.sslvpn</ssl-tunnel-url>
+  <dns>
+    <member>10.218.128.140</member>
+    <member>10.207.128.119</member>
+  </dns>
+  <access-routes>
+    <member>0.0.0.0/0</member>
+  </access-routes>
+  <exclude-access-routes>
+    <member>10.16.1.101/32</member>
+  </exclude-access-routes>
+</response>
+"#;
+        let cfg = parse_gateway_config_xml(xml).unwrap();
+        assert_eq!(cfg.ip_address, "10.44.25.211");
+        assert_eq!(cfg.mtu, 1326);
+        assert_eq!(cfg.ssl_tunnel_url, "/ssl-tunnel-connect.sslvpn");
+        assert_eq!(cfg.dns_servers, vec!["10.218.128.140", "10.207.128.119"]);
+        assert_eq!(cfg.include_routes, vec!["0.0.0.0/0"]);
+        assert_eq!(cfg.exclude_routes, vec!["10.16.1.101/32"]);
     }
 }
