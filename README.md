@@ -1,21 +1,36 @@
-# GPClient Open
+<div align="center">
+  <img src="public/app-icon.png" alt="GPClient Open Icon" width="92" height="92" />
+  <h1>GPClient Open</h1>
+  <p>
+    <strong>Open-source, cross-platform Desktop &amp; Android corporate VPN client built with Rust, Tauri v2, and React 19.</strong>
+  </p>
+  <p>
+    <a href="https://github.com/mattmurdock0011/GPClient-Open/actions/workflows/ci.yml"><img src="https://github.com/mattmurdock0011/GPClient-Open/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <a href="https://github.com/mattmurdock0011/GPClient-Open/releases/latest"><img src="https://img.shields.io/github/v/release/mattmurdock0011/GPClient-Open" alt="Latest Release" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg" alt="License: GPL-3.0" /></a>
+    <img src="https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-10b981" alt="Platforms" />
+  </p>
+  <p>
+    <a href="https://github.com/mattmurdock0011/GPClient-Open/releases/latest"><strong>Download Latest Release</strong></a> •
+    <a href="CHANGELOG.md">Changelog</a> •
+    <a href="PRIVACY.md">Privacy Policy</a> •
+    <a href="SECURITY.md">Security</a> •
+    <a href="CONTRIBUTING.md">Contributing</a> •
+    <a href="docs/PLAY_STORE_CHECKLIST.md">Play Store Guide</a>
+  </p>
+</div>
 
-[![CI](https://github.com/mattmurdock0011/GPClient-Open/actions/workflows/ci.yml/badge.svg)](https://github.com/mattmurdock0011/GPClient-Open/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/mattmurdock0011/GPClient-Open)](https://github.com/mattmurdock0011/GPClient-Open/releases/latest)
-[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
+---
 
-Open-source, cross-platform **Desktop & Android** VPN client built with **Rust**, **Tauri v2**, and **React 19 / TypeScript**, supporting **Palo Alto GlobalProtect** (single-SMS auth, SAML/SSO, real HIP reporting, UDP ESP + GPST TLS), **Cisco AnyConnect** (Desktop + native Android CSTP), **Fortinet FortiGate SSL VPN** (Desktop + native Android PPP-TLS), and **Ivanti / Pulse Connect Secure** (Desktop + native Android IF-T/TLS), plus Juniper NC, F5, and Array on Desktop.
+**GPClient Open** brings fast, clean multi-server corporate VPN management to **Windows, macOS, Linux, and Android** (no root required) — supporting **Palo Alto GlobalProtect** (first-login single-SMS auth, SAML/SSO, real HIP reporting, UDP ESP + GPST TLS), **Cisco AnyConnect** (Desktop + native Android CSTP), **Fortinet FortiGate SSL VPN** (Desktop + native Android PPP-TLS), and **Ivanti / Pulse Connect Secure** (Desktop + native Android IF-T/TLS), plus **Juniper NC**, **F5 BIG-IP**, and **Array** on Desktop.
 
-Designed for connecting cleanly to multiple corporate VPN servers with hardware-backed encrypted credential storage, **built-in RFC 6238 TOTP zero-click 2FA**, favorite pinning & auto-connect on launch, PC ↔ Phone QR profile transfer, encrypted `.gpclient` multi-profile backups, live traffic & latency telemetry, one-click DNS/IPv6 leak diagnostics, native Material 3 mobile UI, and **5-language global auto-locale** (`EN`, `DE`, `ES`, `FR`, `TR` — defaulting globally to English).
-
-**Latest Releases (Windows Installer & Portable ZIP, macOS, Linux, Android):** [GitHub Releases](https://github.com/mattmurdock0011/GPClient-Open/releases/latest)  
-**Privacy Policy:** [PRIVACY.md](PRIVACY.md) • **Security:** [SECURITY.md](SECURITY.md) • **Contributing:** [CONTRIBUTING.md](CONTRIBUTING.md) • **Play Store Guide:** [docs/PLAY_STORE_CHECKLIST.md](docs/PLAY_STORE_CHECKLIST.md)
+Built with hardware-backed encrypted credential storage, **built-in RFC 6238 TOTP zero-click 2FA & QR scanner**, live tunnel route/DNS inspection, 60-second bandwidth sparkline, `Ctrl/Cmd+K` Command Palette, PC ↔ Phone QR transfer, encrypted `.gpclient` backups, and **5-language automatic OS localization** (`EN`, `DE`, `ES`, `FR`, `TR` — defaulting globally to English).
 
 ---
 
 ## Screenshots
 
-| Desktop — Connected Telemetry | Desktop — Settings & About |
+| Desktop — Connected Telemetry & Tunnel Inspector | Desktop — Settings & About |
 | :---: | :---: |
 | ![Desktop Connected](docs/screenshots/desktop-connect.png) | ![Desktop About](docs/screenshots/desktop-about.png) |
 
@@ -25,45 +40,65 @@ Designed for connecting cleanly to multiple corporate VPN servers with hardware-
 
 ---
 
-## Features
+## Downloads & Verification
 
-- **Live Tunnel Inspector, 60s Bandwidth Sparkline & Session Traffic Summary** — Expand *Tunnel Details* while connected to inspect real-time Gateway IP, MTU, active VPN DNS servers, pushed Include/Exclude routes, and session expiry alongside a lightweight SVG bandwidth sparkline and aggregated Session History totals.
-- **OpenConnect CLI / Cisco XML Import & Environment Tags (`Prod / Staging / Client / Personal`)** — Import servers instantly from `openconnect` terminal commands or Cisco AnyConnect `.xml` profile files, and organize multi-account profiles with color-coded environment badges and instant filter chips.
-- **Built-In RFC 6238 TOTP Authenticator, QR Scanner & Live Code Widget** — Scan corporate `otpauth://` QR codes from camera or gallery (or paste Base32 secrets) into the OS Keychain / hardware `AndroidKeyStore`, view & copy live 6-digit TOTP codes with a 30s countdown, and enjoy zero-click 2FA auto-submission on Desktop and Android.
-- **Command Palette (`Ctrl/Cmd+K`), Favorite Pinning, Copy VPN IP & Dynamic System Tray** — Search/switch servers or actions from the keyboard, duplicate profiles in one click, copy your VPN IP from the telemetry bar or Desktop tray, pin favorites to the top, enable startup auto-connect, OS login autostart, native notifications, and global hotkeys (`Ctrl/Cmd+Alt+V`).
-- **Allow Local LAN Access & Hostname-Based Split Routes (Desktop + Android)** — Keep local printers, NAS, and LAN devices reachable (`192.168.0.0/16`, `172.16.0.0/12`, `169.254.0.0/16`) on full-tunnel VPNs, and configure per-profile Include/Exclude routes using IPv4 CIDRs or RFC-1123 hostnames (`jira.company.com`) alongside custom DNS.
-- **5-Language Global Auto-Locale (`EN`, `DE`, `ES`, `FR`, `TR`)** — Automatically matches the device/OS locale across English, German, Spanish, French, and Turkish (defaulting worldwide to English), with instant switching in *Settings → General*.
-- **One-Click Connection & DNS/IPv6 Leak Test + Session History** — Inspect public IPv4 exit address, IPv6 exposure, active DNS resolvers, and gateway TCP/443 latency right inside *Diagnostics*, review the last 30 VPN sessions, and export a sanitized `.txt` diagnostics report with credentials/cookies automatically redacted.
-- **Per-Profile Custom Split Routes & Custom DNS (Desktop + Android)** — Configure custom Include CIDRs, Exclude CIDRs, and custom IPv4 DNS servers per profile under *Advanced Options*, applied natively on Android (`VpnService`) and Desktop (validated `vpnc-script` wrapper) and preserved in QR Share and `.gpclient` backups.
-- **Live Gateway Latency (`ms`) & Sleep/Wake Auto-Recovery** — Live RTT (`ms`) readout alongside `↓ Download / ↑ Upload` traffic telemetry on Desktop and Android, plus cross-platform Desktop sleep/suspend jump detection and automatic tunnel recovery.
-- **Native GlobalProtect Single-SMS & SAML/SSO Authentication** — Speaks official `PAN GlobalProtect` portal/gateway HTTP flows natively in Rust (`gp_auth.rs`) with persistent `host-id` and `portal-userauthcookie` handoff for **single-SMS first-time logins**, plus built-in **SAML / SSO** support (dedicated Desktop SSO WebView capturing `globalprotectcallback:` / `prelogin-cookie`, plus mobile SSO handoff).
-- **Real GlobalProtect HIP Submission (Desktop + Android)** — Computes RFC 1321 MD5 host identity hashes and automatically answers `hipreportcheck.esp` / submits `hipreport.esp` posture XML natively in Rust on both Desktop and Android, updating *Last Submitted Report* live.
-- **Native Android VPN Client (No Root Required)**
-  - **Pure-Rust UDP ESP (RFC 4303) + GPST TLS Fallback (`esp_proto.rs` & `gpst_android.rs`):** High-throughput AES-128/256-CBC + HMAC-SHA1/SHA256-96 UDP ESP tunnel over Android `VpnService`, automatically falling back to GPST TLS if UDP/4501 is blocked.
-  - **Built-In Cisco AnyConnect (`cstp_proto.rs`), Fortinet FortiGate (`fortinet_proto.rs`) & Ivanti / Pulse (`pulse_proto.rs`):** Rootless Android support for Cisco AnyConnect (XML POST + CSTP), Fortinet FortiGate (`/remote/logincheck` + PPP-over-TLS), and Ivanti / Pulse Connect Secure (`DSID` + 2FA + IF-T/TLS).
-  - **Kill Switch & Always-On VPN:** Full IPv4 tunnel lock with split-app bypass disabled and IPv6 leak blocking (`::/0`), `SUPPORTS_ALWAYS_ON` manifest support + Always-On `GpVpnService` handling, and a one-tap *Open Android VPN Settings* button.
-  - **Per-App Split Tunneling:** Route *All Apps*, *Exclude Selected*, or *Only Selected* Android apps via Play Store–compliant `<queries>` launcher enumeration.
-  - **Hardware Vault (`AndroidKeyStore`) & Biometric Lock (`SecurityBridge.kt`):** Encrypts mobile credentials with hardware-backed `AndroidKeyStore` AES-256-GCM keys and supports optional `BiometricPrompt` lock on startup and password exports.
-  - **Quick Settings Tile, Notification Disconnect & Wi-Fi ↔ Cellular Roaming:** Control VPN from Android Quick Settings (`GpQuickSettingsTileService.kt`), tap **Disconnect** right in the VPN notification, and recover automatically across Wi-Fi ↔ 4.5G/5G switches (`ConnectivityManager.NetworkCallback`).
-  - **Play Store–Safe SMS OTP Auto-Fill (`SmsConsentBridge.kt`):** Uses **Google Play Services SMS User Consent API** with **zero SMS permissions** to pre-fill 4–8 digit Turkish/English OTP codes.
-  - **Native Material 3 Mobile UI:** Edge-to-edge `WindowInsetsCompat`, Material 3 `TopAppBar`, 3-tab `BottomNavigationBar` (**VPN**, **Logs**, **Settings**), and edge-to-edge bottom sheets.
-- **Trusted Wi-Fi Automation** — Configure trusted Wi-Fi SSIDs under *Settings → Connection* to automatically disconnect on office/home Wi-Fi or auto-connect when joining untrusted networks.
-- **QR Code Transfer & Encrypted Multi-Profile Backup (`.gpclient`)**
-  - Share any single profile via QR code or `gpclient://import?...` link with optional **AES-256-GCM 4-digit PIN** password protection (camera scan, gallery image decode, or link paste).
-  - Export/restore all profiles in a single passphrase-protected **PBKDF2-SHA256 (200k iterations) + AES-256-GCM** `.gpclient` vault file.
-- **Desktop In-App Updater & Windows OpenConnect Setup Helper**
-  - Live GitHub Releases check in *Settings → About* with one-click download progress, **strict `SHA256SUMS.txt` cryptographic verification**, and automatic installer launch on Desktop.
-  - One-click OpenConnect install helper and live **Rescan** button on Windows.
-- **Multi-Protocol Matrix**
-  | Protocol | OpenConnect Flag | Desktop | Android |
-  | --- | --- | :---: | :---: |
-  | Palo Alto GlobalProtect (Portal, Gateway, SAML) | `--protocol=gp` | Full | Native ESP + GPST |
-  | Cisco AnyConnect / OpenConnect | `--protocol=anyconnect` | Full | Native CSTP |
-  | Fortinet FortiGate SSL VPN | `--protocol=fortinet` | Full | Native PPP-TLS |
-  | Ivanti / Pulse Connect Secure | `--protocol=pulse` | Full | Native IF-T/TLS |
-  | Juniper Network Connect | `--protocol=nc` | Full | Planned |
-  | F5 BIG-IP APM | `--protocol=f5` | Full | Planned |
-  | Array Networks SSL VPN | `--protocol=array` | Full | Planned |
+All official installers, portable archives, and signed Android APKs are published on [**GitHub Releases**](https://github.com/mattmurdock0011/GPClient-Open/releases/latest) alongside cryptographic **`SHA256SUMS.txt`** checksums:
+
+| Platform | Formats | Notes |
+| --- | --- | --- |
+| **Windows (x64)** | `.exe` (NSIS), `.msi`, **Portable `.zip`** | Includes built-in OpenConnect setup helper & in-app SHA-256 updater |
+| **macOS** | Apple Silicon (`arm64`) `.dmg` & Intel (`x64`) `.dmg` | Install OpenConnect via `brew install openconnect` |
+| **Linux (x64)** | `.AppImage`, `.deb`, `.rpm` | Install OpenConnect via `sudo apt install openconnect` |
+| **Android (ARM64 + ARMv7)** | Signed Universal `.apk` (Play Store `.aab` local build) | Rootless `VpnService` engine — zero external binaries required |
+
+```bash
+# Verify any downloaded release artifact against SHA256SUMS.txt
+sha256sum -c --ignore-missing SHA256SUMS.txt
+```
+
+---
+
+## Key Features
+
+### Authentication, 2FA & Security
+- **Built-In RFC 6238 TOTP Authenticator, QR Scanner & Live Code Widget:** Scan corporate Okta / Microsoft / Google Authenticator `otpauth://` QR codes from camera or gallery (or paste Base32 secrets) into the OS Keychain / hardware `AndroidKeyStore`. Auto-submits 6-digit TOTP codes during login on Desktop & Android and shows a click-to-copy live code with a 30-second countdown.
+- **Native GlobalProtect Single-SMS & SAML/SSO:** Speaks official `PAN GlobalProtect` portal/gateway flows natively in Rust (`gp_auth.rs`) with persistent `host-id` and `portal-userauthcookie` handoff for single-SMS first-time logins, plus built-in SAML/SSO support (dedicated Desktop SSO WebView capturing `globalprotectcallback:` / `prelogin-cookie`, plus mobile SSO handoff).
+- **Real GlobalProtect HIP Submission (Desktop + Android):** Computes RFC 1321 MD5 host posture hashes and answers `hipreportcheck.esp` / submits `hipreport.esp` XML natively in Rust.
+- **OS Keychain, Hardware Vault & Biometric Lock:** Desktop uses Windows Credential Manager, macOS Keychain, and Linux Secret Service (`keyring`); Android encrypts credentials with hardware-backed `AndroidKeyStore` AES-256-GCM keys and supports optional `BiometricPrompt` lock.
+- **Play Store–Safe Android SMS OTP Auto-Fill:** Uses Google Play Services **SMS User Consent API** with **zero SMS runtime permissions** to pre-fill 4–8 digit OTP codes.
+
+### Networking, Routing & Diagnostics
+- **Live Tunnel Inspector & 60s Bandwidth SVG Sparkline:** Expand *Tunnel Details* while connected to inspect real-time Gateway IP, MTU, active VPN DNS servers, pushed Include/Exclude routes, and session expiry alongside a lightweight dual-line `↓/↑` SVG sparkline and `ms` gateway latency readout.
+- **Allow Local LAN Access & Hostname/CIDR Split Routes (Desktop + Android):** Keep local printers, NAS, and LAN devices (`192.168.0.0/16`, `172.16.0.0/12`, `169.254.0.0/16`) reachable on full-tunnel VPNs without breaking corporate `10.0.0.0/8` routes, and define per-profile Include/Exclude routes using IPv4 CIDRs or RFC-1123 hostnames (`jira.company.com`) alongside custom DNS.
+- **Parallel Gateway Latency Probe (`ms`):** Measures TCP/443 RTT across all portal gateways in parallel inside the manual gateway picker and cached gateway view.
+- **One-Click Connection & DNS/IPv6 Leak Self-Test + Session History Summary:** Verifies public IPv4 exit address, IPv6 exposure, active DNS resolvers, and gateway reachability; summarizes the last 30 sessions (*Total Time*, *Total Traffic*, *Avg Latency*) and exports scrubbed `.txt` diagnostics reports with secrets automatically redacted.
+- **Trusted Wi-Fi Automation & Sleep/Wake Auto-Recovery:** Automatically disconnect on trusted home/office Wi-Fi or auto-connect on untrusted Wi-Fi; Desktop detects system sleep/suspend and recovers dropped tunnels automatically.
+
+### Multi-Profile Productivity & Transfer
+- **Command Palette (`Ctrl/Cmd+K`) & Dynamic System Tray:** Search/switch servers, copy your assigned VPN IP (UI + tray), jump to settings, or trigger diagnostics from the keyboard; Desktop tray features a live 32×32 state-colored shield icon, one-click server switcher, OS login autostart (`--minimized`), native notifications, and global toggle hotkey (`Ctrl/Cmd+Alt+V`).
+- **Environment Tags, Pinning, Auto-Connect & Cloning:** Pin favorite servers to the top of both the server list and tray menu, label profiles as `Production`, `Staging`, `Client`, or `Personal` with instant filter chips, enable *Auto-Connect on Launch*, and clone profiles (with vault credentials) in one click.
+- **OpenConnect CLI & Cisco AnyConnect XML Importer:** Paste an existing `openconnect --protocol=...` command or upload an official Cisco `.xml` profile file to create or batch-import profiles immediately.
+- **QR Transfer & Encrypted Multi-Profile Backup (`.gpclient`):** Share any profile via QR code or `gpclient://import?...` link with optional **AES-256-GCM 4-digit PIN** password protection, or back up/restore all profiles in a single **PBKDF2-SHA256 (200k iterations) + AES-256-GCM** `.gpclient` file.
+- **5-Language Global Auto-Locale (`EN`, `DE`, `ES`, `FR`, `TR`):** Automatically follows the OS/device language (English default globally) with instant switching in *Settings → General*.
+
+### Native Android Client (No Root Required)
+- **4 Pure-Rust Rootless VPN Engines:** GlobalProtect **UDP ESP (RFC 4303)** with automatic GPST TLS fallback, **Cisco AnyConnect CSTP**, **Fortinet FortiGate PPP-over-TLS**, and **Ivanti / Pulse Connect Secure IF-T/TLS**.
+- **Kill Switch, Always-On VPN & Per-App Split Tunneling:** Full IPv4 tunnel enforcement with split-app bypass disabled and IPv6 leak blocking (`::/0`), `SUPPORTS_ALWAYS_ON` manifest support, and Play Store–compliant *All / Exclude / Only Selected* per-app routing.
+- **Quick Settings Tile, Notification Disconnect & Wi-Fi ↔ Cellular Roaming:** Control VPN from Android Quick Settings, disconnect straight from the notification, and keep sessions alive seamlessly across network switches (`NetworkCallback`).
+
+---
+
+## Supported Protocols
+
+| Protocol | OpenConnect Flag | Desktop | Android (Rootless) |
+| --- | --- | :---: | :---: |
+| Palo Alto GlobalProtect (Portal, Gateway, SAML, HIP) | `--protocol=gp` | Full | Native UDP ESP + GPST TLS |
+| Cisco AnyConnect / OpenConnect | `--protocol=anyconnect` | Full | Native CSTP TLS |
+| Fortinet FortiGate SSL VPN | `--protocol=fortinet` | Full | Native PPP-over-TLS |
+| Ivanti / Pulse Connect Secure | `--protocol=pulse` | Full | Native IF-T/TLS |
+| Juniper Network Connect | `--protocol=nc` | Full | Planned |
+| F5 BIG-IP APM | `--protocol=f5` | Full | Planned |
+| Array Networks SSL VPN | `--protocol=array` | Full | Planned |
 
 ---
 
@@ -71,41 +106,50 @@ Designed for connecting cleanly to multiple corporate VPN servers with hardware-
 
 ```text
 GPClient-Open/
+├── public/
+│   └── app-icon.png                   # Brand icon asset & web favicon
 ├── src/                               # React 19 + TypeScript + Vite 8 + semantic CSS tokens
-│   ├── components/                    # ConnectView, SettingsView, ProfileDialog, QrTransferDialogs, BackupDialog, AppSelect, LogsDialog
-│   ├── utils/                         # qrProfile.ts & backupVault.ts (Web Crypto AES-256-GCM)
+│   ├── components/                    # ConnectView, SettingsView, ProfileDialog, CommandPalette, QrTransferDialogs, BackupDialog, AppSelect, LogsDialog
+│   ├── utils/                         # qrProfile.ts, backupVault.ts (Web Crypto AES-256-GCM), profileImport.ts (CLI & Cisco XML)
 │   ├── i18n/                          # 5-language global dictionaries (en, de, es, fr, tr)
 │   ├── services/                      # Tauri IPC bridge + standalone browser preview adapter
 │   └── styles/                        # tokens.css & responsive Desktop + Material 3 Mobile CSS
 ├── scripts/
-│   └── sync-android-project.mjs       # Reproducible sync of Android Kotlin/manifest/resources/Gradle config
+│   └── sync-android-project.mjs       # Reproducible sync of Android Kotlin, manifest, Adaptive Icons, ProGuard & Gradle config
 ├── src-tauri/                         # Rust (Edition 2024) + Tauri v2 backend
+│   ├── icons/                         # Windows .ico, macOS .icns, Linux PNGs & Android Adaptive Icon mipmaps
 │   ├── android-vpn-src/               # Tracked Android Kotlin sources, manifest, ProGuard & vector icons
 │   │   ├── MainActivity.kt            # Edge-to-edge WindowInsetsCompat + Quick Settings intent handler
-│   │   ├── GpVpnService.kt            # VpnService, Split Tunneling, notification Disconnect & NetworkCallback roaming
+│   │   ├── GpVpnService.kt            # VpnService, Split Tunneling, Kill Switch, Always-On, notification Disconnect & roaming
 │   │   ├── GpQuickSettingsTileService.kt # Android Quick Settings Tile
 │   │   ├── SecurityBridge.kt          # Hardware AndroidKeyStore AES-256-GCM vault & BiometricPrompt
-│   │   ├── VpnBridge.kt               # Kotlin <-> Rust JNI bridge (TUN, apps, Wi-Fi SSID, tile state, roaming)
+│   │   ├── VpnBridge.kt               # Kotlin <-> Rust JNI bridge (TUN, apps, Wi-Fi SSID, tile state, locale, roaming)
 │   │   └── SmsConsentBridge.kt        # Google Play Services SMS User Consent OTP bridge
 │   └── src/
 │       ├── backend/
 │       │   ├── mod.rs                 # Platform-agnostic VpnBackend trait
-│       │   ├── gp_auth.rs             # GlobalProtect auth, SAML, RFC 1321 MD5, real HIP, OTP parser & updater
+│       │   ├── gp_auth.rs             # GlobalProtect auth, SAML, RFC 1321 MD5, real HIP, OTP parser, SHA256SUMS & updater
 │       │   ├── esp_proto.rs           # Pure-Rust RFC 4303 UDP ESP AES-CBC + HMAC-SHA1/SHA256 codec
 │       │   ├── cstp_proto.rs          # Pure-Rust Cisco AnyConnect XML auth & CSTP STF frame codec
 │       │   ├── fortinet_proto.rs      # Pure-Rust Fortinet FortiGate SSL VPN logincheck, XML & PPP-TLS codec
 │       │   ├── pulse_proto.rs         # Pure-Rust Ivanti / Pulse Connect Secure DSID auth & IF-T/TLS codec
-│       │   ├── openconnect.rs         # Desktop OpenConnect runner + single-SMS + SAML + HIP + live telemetry
-│       │   ├── gpst_android.rs        # Android ESP/GPST, AnyConnect CSTP & Fortinet PPP-TLS engine + JNI bridges
+│       │   ├── openconnect.rs         # Desktop OpenConnect runner, LAN bypass, hostname routes, Tunnel Inspector & telemetry
+│       │   ├── gpst_android.rs        # Android ESP/GPST, AnyConnect CSTP, Fortinet PPP-TLS & Ivanti/Pulse IF-T engine + JNI
 │       │   ├── conpty_win.rs          # Native Win32 ConPTY runner (clean Ctrl+C teardown)
 │       │   └── pty_unix.rs            # macOS & Linux process runner (clean SIGINT teardown)
 │       ├── totp.rs                    # Pure-Rust RFC 6238 TOTP (HMAC-SHA1 + Base32 / otpauth://)
-│       ├── desktop_os.rs              # Desktop OS autostart, global shortcut & native toast notifications
+│       ├── desktop_os.rs              # Desktop OS autostart, global shortcut, clipboard & native toast notifications
 │       ├── diagnostics.rs             # Network/DNS/IPv6 leak test & sanitized diagnostics report builder
-│       ├── storage.rs                 # Config store + OS Keyring / AndroidKeyStore hardware vault
-│       ├── commands.rs                # Tauri v2 IPC commands (updates, biometrics, Wi-Fi, setup helper)
-│       └── lib.rs                     # Tauri builder, SAML WebView, Trusted Wi-Fi monitor & tray integration
-└── .github/workflows/release.yml      # Multi-OS + Android automated release pipeline
+│       ├── storage.rs                 # Config store, profile cloning & OS Keyring / AndroidKeyStore vault
+│       ├── commands.rs                # Tauri v2 IPC commands (TOTP live code, gateway RTT probe, updates, biometrics, Wi-Fi)
+│       └── lib.rs                     # Tauri builder, SAML WebView, Trusted Wi-Fi monitor & dynamic tray integration
+├── .github/
+│   ├── workflows/ci.yml               # Continuous cross-platform TypeScript & Rust unit test CI
+│   ├── workflows/release.yml          # Automated Windows (Installer + Portable ZIP), macOS, Linux, Android & SHA256SUMS release pipeline
+│   └── ISSUE_TEMPLATE/                # Structured bug report & feature request forms
+├── PRIVACY.md                         # Privacy policy (zero telemetry)
+├── SECURITY.md                        # Security architecture & responsible vulnerability disclosure
+└── CONTRIBUTING.md                    # Developer setup, guidelines & PR checklist
 ```
 
 ---
@@ -121,12 +165,17 @@ GPClient-Open/
 
 #### 2. Build & Test
 ```bash
-npm install
+npm ci
 npm run tauri dev
 npm run tauri build
 
-# Run Rust unit tests (29 tests: Ivanti/Pulse IF-T, Tunnel Inspector, RFC 6238 TOTP, SHA256SUMS verifier, LAN bypass/hostname routes, ESP RFC 4303, AnyConnect CSTP, Fortinet PPP-TLS, SAML, HIP/MD5, diagnostics scrubber, OTP, semver, ConPTY)
-cd src-tauri && cargo test --lib
+# Typecheck & bundle frontend
+npm run build
+
+# Run Rust checks & all 29 unit tests
+cd src-tauri
+cargo check --all-targets
+cargo test --lib
 ```
 
 ### Android (Signed APK & Play Store AAB)
@@ -143,6 +192,6 @@ Create a gitignored `src-tauri/gen/android/keystore.properties` for local signin
 
 ## Disclaimer & License
 
-GPClient Open is an independent open-source project and is not affiliated with or endorsed by Palo Alto Networks, Inc., Cisco Systems, or Fortinet.
+GPClient Open is an independent open-source project and is not affiliated with or endorsed by Palo Alto Networks, Inc., Cisco Systems, Fortinet, or Ivanti.
 
 Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE) for details.
