@@ -842,6 +842,9 @@ fn open_desktop_saml_window(app: tauri::AppHandle, url_str: String) {
     let Ok(parsed_url) = tauri::Url::parse(&url_str) else {
         return;
     };
+    if parsed_url.scheme() != "https" {
+        return;
+    }
     let app_for_nav = app.clone();
     let _ = tauri::WebviewWindowBuilder::new(
         &app,
@@ -861,7 +864,8 @@ fn open_desktop_saml_window(app: tauri::AppHandle, url_str: String) {
             }
             return false;
         }
-        true
+        // Strictly restrict SSO WebView navigation to HTTPS URLs (block http://, file://, javascript:, etc.)
+        nav_url.scheme() == "https"
     })
     .build();
 }

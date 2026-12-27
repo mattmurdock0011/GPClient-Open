@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.5.1 (2026-12-27) — Enterprise Security Hardening
+
+### Security
+- **Android No-Backup, `FLAG_SECURE` & Fail-Closed Hardware Vault:** Disabled Android cloud/ADB backups (`android:allowBackup="false"`, `fullBackupContent="false"`), enabled `WindowManager.LayoutParams.FLAG_SECURE` to protect live TOTP codes, passwords, and QR transfer PINs from screen capture and Recents thumbnails, and removed the plaintext fallback in `save_mobile_vault` so `AndroidKeyStore` failures fail closed.
+- **Real X.509 SPKI Certificate Pinning (`pin-sha256:`) on Android TLS:** Implemented pure-Rust ASN.1 DER `SubjectPublicKeyInfo` extraction and constant-time `pin-sha256:` verification with real TLS 1.2/1.3 signature validation in `PinnedCertVerifier` across all 4 Android engines (GlobalProtect, AnyConnect, Fortinet, Pulse), allowing internal corporate CAs without disabling TLS verification globally.
+- **Mandatory (Fail-Closed) SHA-256 Update Verification & Shell-Free Launch:** `download_and_launch_update` now strictly requires a verified SHA-256 digest (auto-fetching `SHA256SUMS.txt` if absent and refusing to run unverified binaries), allowlists official installer extensions, and launches Windows `.exe`/`.msi` installers directly without `cmd.exe`.
+- **SAML SSO & External URL `https://` Lock:** Restricted Desktop SAML WebView initial loads and navigation redirects strictly to `https://` (plus `globalprotectcallback:` capture) and enforced `https://` validation in `openExternalUrl`.
+- **Backend Biometric Export Gate, `0600` Permissions, Live Log Scrubbing & CLI Guards:** Enforced `biometric_lock` directly inside Rust `get_profile_password_for_export` on Android, applied `0o700`/`0o600` Unix permissions on config/vault/log files, added live redaction (`DSID`, `SVPNCOOKIE`, `authcookie`, `secret`, `Bearer`, `Cookie`) + 5 MB rotation on `gpclient.log`, and hardened OpenConnect `--os` and file path argument validation.
+
 ## v1.5.0 (2026-12-27)
 
 ### Added

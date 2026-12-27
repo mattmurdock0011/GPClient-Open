@@ -30,7 +30,10 @@ impl StorageManager {
     }
 
     pub fn new_with_dir(config_dir: PathBuf) -> Self {
-        let _ = fs::create_dir_all(config_dir.join("logs"));
+        let logs_dir = config_dir.join("logs");
+        let _ = fs::create_dir_all(&logs_dir);
+        harden_dir_permissions(&config_dir);
+        harden_dir_permissions(&logs_dir);
         Self { config_dir }
     }
 
@@ -81,8 +84,12 @@ impl StorageManager {
 
     pub fn save_store(&self, store: &PersistedStore) -> Result<(), String> {
         fs::create_dir_all(&self.config_dir).map_err(|e| e.to_string())?;
+        harden_dir_permissions(&self.config_dir);
+        let path = self.config_file_path();
         let json = serde_json::to_string_pretty(store).map_err(|e| e.to_string())?;
-        fs::write(self.config_file_path(), json).map_err(|e| e.to_string())
+        fs::write(&path, json).map_err(|e| e.to_string())?;
+        harden_file_permissions(&path);
+        Ok(())
     }
 
     pub fn save_profile(&self, store: &mut PersistedStore, input: SaveProfileInput) -> Result<VpnProfile, String> {
@@ -407,14 +414,21 @@ impl StorageManager {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     fn save_mobile_vault(&self, map: &HashMap<String, String>) -> Result<(), String> {
         fs::create_dir_all(&self.config_dir).map_err(|e| e.to_string())?;
+        harden_dir_permissions(&self.config_dir);
         let json = serde_json::to_string(map).map_err(|e| e.to_string())?;
         #[cfg(target_os = "android")]
         let payload = crate::backend::gpst_android::jni_encrypt_vault(&json)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(json);
+            .filter(|s| s.starts_with("AKS1:") && s.len() > 16)
+            .ok_or_else(|| {
+                "Hardware AndroidKeyStore encryption failed; refusing to write plaintext credentials."
+                    .to_string()
+            })?;
         #[cfg(not(target_os = "android"))]
         let payload = json;
-        fs::write(self.mobile_vault_path(), payload).map_err(|e| e.to_string())
+        let path = self.mobile_vault_path();
+        fs::write(&path, payload).map_err(|e| e.to_string())?;
+        harden_file_permissions(&path);
+        Ok(())
     }
 
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -494,13 +508,44 @@ impl StorageManager {
     }
 
     pub fn append_log_line(&self, level: &str, message: &str) {
+        const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
         let log_path = self.log_file_path();
         if let Some(parent) = log_path.parent() {
             let _ = fs::create_dir_all(parent);
+            harden_dir_permissions(parent);
         }
-        if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(log_path) {
+        if let Ok(meta) = fs::metadata(&log_path) {
+            if meta.len() >= MAX_LOG_BYTES {
+                let rotated = log_path.with_extension("log.1");
+                let _ = fs::rename(&log_path, &rotated);
+                harden_file_permissions(&rotated);
+            }
+        }
+        let clean = crate::diagnostics::scrub_sensitive_line(message);
+        if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+            harden_file_permissions(&log_path);
             let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
-            let _ = writeln!(file, "[{ts}] [{level}] {message}");
+            let _ = writeln!(file, "[{ts}] [{level}] {clean}");
         }
     }
+}
+
+fn harden_dir_permissions(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+fn harden_file_permissions(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }

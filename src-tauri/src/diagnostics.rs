@@ -12,7 +12,7 @@ use crate::models::{
 
 static SCRUB_SECRET_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(authcookie|portal-userauthcookie|prelogin-cookie|SVPNCOOKIE|webvpn|password|credential|Authorization|Bearer)\s*([=:])\s*([^\s&;\r\n]+)",
+        r"(?i)(authcookie|portal-userauthcookie|portal-prelogonuserauthcookie|prelogin-cookie|SVPNCOOKIE|DSID|webvpn|inputStr|password|passcode|credential|secret|Set-Cookie|Cookie|Authorization|Bearer)\s*([=:])\s*([^\s&;\r\n]+)",
     )
     .unwrap()
 });
@@ -291,12 +291,15 @@ mod tests {
 
     #[test]
     fn scrubs_cookies_passwords_and_bearer_tokens_from_logs() {
-        let raw = "POST /ssl-vpn/login.esp authcookie=SECRET123&portal-userauthcookie=XYZ999 SVPNCOOKIE=forti_tok Authorization: Bearer eyJhbGciOi";
+        let raw = "POST /ssl-vpn/login.esp authcookie=SECRET123&portal-userauthcookie=XYZ999 SVPNCOOKIE=forti_tok DSID=pulse_sid_88 otpauth://totp/Corp?secret=JBSWY3DPEHPK3PXP Authorization: Bearer eyJhbGciOi";
         let scrubbed = scrub_sensitive_line(raw);
         assert!(!scrubbed.contains("SECRET123"));
         assert!(!scrubbed.contains("XYZ999"));
         assert!(!scrubbed.contains("forti_tok"));
+        assert!(!scrubbed.contains("pulse_sid_88"));
+        assert!(!scrubbed.contains("JBSWY3DPEHPK3PXP"));
         assert!(scrubbed.contains("authcookie=[REDACTED]"));
         assert!(scrubbed.contains("SVPNCOOKIE=[REDACTED]"));
+        assert!(scrubbed.contains("DSID=[REDACTED]"));
     }
 }

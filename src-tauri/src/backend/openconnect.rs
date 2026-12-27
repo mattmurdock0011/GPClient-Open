@@ -229,7 +229,7 @@ impl OpenConnectDesktopBackend {
 
         let mut args = vec![
             format!("--protocol={}", profile.protocol.as_cli_arg()),
-            format!("--os={}", settings.reported_os),
+            format!("--os={}", safe_reported_os(&settings.reported_os)),
         ];
 
         if profile.protocol == VpnProtocol::Gp && profile.use_direct_gateway {
@@ -276,13 +276,13 @@ impl OpenConnectDesktopBackend {
         {
             args.push(format!("--local-hostname={}", settings.custom_hostname.trim()));
         }
-        if settings.client_cert_enabled && !settings.client_cert_path.trim().is_empty() {
+        if settings.client_cert_enabled && is_safe_file_arg(&settings.client_cert_path) {
             args.push("--certificate".to_string());
             args.push(settings.client_cert_path.trim().to_string());
         }
         if settings.hip_enabled
             && settings.hip_generation_mode == "custom_script"
-            && !settings.hip_script_path.trim().is_empty()
+            && is_safe_file_arg(&settings.hip_script_path)
         {
             args.push("--csd-wrapper".to_string());
             args.push(settings.hip_script_path.trim().to_string());
@@ -315,7 +315,7 @@ impl OpenConnectDesktopBackend {
 
         let mut args = vec![
             "--protocol=gp".to_string(),
-            format!("--os={}", settings.reported_os),
+            format!("--os={}", safe_reported_os(&settings.reported_os)),
             "--usergroup=gateway".to_string(),
             "--cookie-on-stdin".to_string(),
             format!("--useragent={}", identity.user_agent),
@@ -360,13 +360,13 @@ impl OpenConnectDesktopBackend {
         {
             args.push(format!("--local-hostname={}", settings.custom_hostname.trim()));
         }
-        if settings.client_cert_enabled && !settings.client_cert_path.trim().is_empty() {
+        if settings.client_cert_enabled && is_safe_file_arg(&settings.client_cert_path) {
             args.push("--certificate".to_string());
             args.push(settings.client_cert_path.trim().to_string());
         }
         if settings.hip_enabled
             && settings.hip_generation_mode == "custom_script"
-            && !settings.hip_script_path.trim().is_empty()
+            && is_safe_file_arg(&settings.hip_script_path)
         {
             args.push("--csd-wrapper".to_string());
             args.push(settings.hip_script_path.trim().to_string());
@@ -2822,6 +2822,25 @@ pub fn parse_valid_ipv4(raw: &str) -> Option<Ipv4Addr> {
     raw.trim().parse::<Ipv4Addr>().ok()
 }
 
+pub fn safe_reported_os(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "win" | "windows" => "win",
+        "mac" | "macos" | "mac-intel" => "mac",
+        "android" => "android",
+        "linux" | "linux-64" => "linux",
+        _ => "linux",
+    }
+}
+
+pub fn is_safe_file_arg(raw: &str) -> bool {
+    let t = raw.trim();
+    !t.is_empty()
+        && !t.starts_with('-')
+        && !t.contains('\0')
+        && !t.contains('\r')
+        && !t.contains('\n')
+}
+
 /// Validates a strict RFC-1123 hostname (no whitespace, scheme, port, or shell metacharacters).
 pub fn is_valid_route_hostname(raw: &str) -> bool {
     let trimmed = raw.trim();
@@ -3481,5 +3500,15 @@ mod tests {
             st.session_expires_at.as_deref(),
             Some("Mon, 28 Dec 2026 02:01:56 UTC")
         );
+    }
+
+    #[test]
+    fn sanitizes_reported_os_and_rejects_option_injection_in_file_paths() {
+        assert_eq!(safe_reported_os("win"), "win");
+        assert_eq!(safe_reported_os("mac"), "mac");
+        assert_eq!(safe_reported_os("win;calc.exe"), "linux");
+        assert!(is_safe_file_arg(r"C:\Certs\client.p12"));
+        assert!(!is_safe_file_arg("--script=evil.sh"));
+        assert!(!is_safe_file_arg("cert.pem\n--script=evil.sh"));
     }
 }

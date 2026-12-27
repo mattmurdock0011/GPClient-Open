@@ -5,6 +5,7 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Bundle
 import android.view.View
+import android.view.WindowManager
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.core.view.ViewCompat
@@ -31,6 +32,10 @@ class MainActivity : TauriActivity() {
     )
 
     super.onCreate(savedInstanceState)
+
+    // Prevent screenshots, screen-recording malware, and Android Recents thumbnails
+    // from leaking corporate passwords, live TOTP codes, or QR transfer PINs.
+    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
 
     window.decorView.setBackgroundColor(barBg)
     WindowInsetsControllerCompat(window, window.decorView).apply {

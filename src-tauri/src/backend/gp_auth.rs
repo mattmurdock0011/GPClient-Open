@@ -144,14 +144,235 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAllCertsVerifier {
 }
 
 #[cfg(target_os = "android")]
+#[derive(Debug)]
+struct PinnedCertVerifier {
+    expected_pin: String,
+}
+
+#[cfg(target_os = "android")]
+impl rustls::client::danger::ServerCertVerifier for PinnedCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if verify_cert_pin_sha256(end_entity.as_ref(), &self.expected_pin) {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer,
+            ))
+        }
+    }
+
+    #[allow(deprecated)]
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    #[allow(deprecated)]
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    #[allow(deprecated)]
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Parses one ASN.1 DER element -> `(tag, full_encoded_slice, value_slice, remainder)`.
+#[allow(dead_code)]
+fn parse_der_element(input: &[u8]) -> Option<(u8, &[u8], &[u8], &[u8])> {
+    if input.len() < 2 {
+        return None;
+    }
+    let tag = input[0];
+    let len_byte = input[1];
+    let (val_len, header_len) = if len_byte & 0x80 == 0 {
+        (len_byte as usize, 2usize)
+    } else {
+        let num_octets = (len_byte & 0x7F) as usize;
+        if num_octets == 0 || num_octets > 4 || input.len() < 2 + num_octets {
+            return None;
+        }
+        let mut l = 0usize;
+        for &b in &input[2..2 + num_octets] {
+            l = (l << 8) | (b as usize);
+        }
+        (l, 2 + num_octets)
+    };
+    let end = header_len.checked_add(val_len)?;
+    if end > input.len() {
+        return None;
+    }
+    Some((tag, &input[..end], &input[header_len..end], &input[end..]))
+}
+
+/// Extracts the raw DER-encoded `SubjectPublicKeyInfo` (SPKI) bytes from an X.509 DER certificate.
+#[allow(dead_code)]
+pub fn extract_x509_spki_der(cert_der: &[u8]) -> Option<&[u8]> {
+    // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+    let (cert_tag, _, cert_val, _) = parse_der_element(cert_der)?;
+    if cert_tag != 0x30 {
+        return None;
+    }
+    // TBSCertificate ::= SEQUENCE { [0] version OPTIONAL, serialNumber, signature, issuer, validity, subject, subjectPublicKeyInfo, ... }
+    let (tbs_tag, _, mut cursor, _) = parse_der_element(cert_val)?;
+    if tbs_tag != 0x30 {
+        return None;
+    }
+    // Skip optional [0] EXPLICIT version (tag 0xA0)
+    if let Some((t, _, _, rest)) = parse_der_element(cursor) {
+        if t == 0xA0 {
+            cursor = rest;
+        }
+    }
+    // Skip 5 mandatory fields: serialNumber, signature, issuer, validity, subject
+    for _ in 0..5 {
+        let (_, _, _, rest) = parse_der_element(cursor)?;
+        cursor = rest;
+    }
+    // 6th mandatory field is SubjectPublicKeyInfo (SEQUENCE, tag 0x30)
+    let (spki_tag, spki_full, _, _) = parse_der_element(cursor)?;
+    if spki_tag != 0x30 {
+        return None;
+    }
+    Some(spki_full)
+}
+
+#[allow(dead_code)]
+fn base64_encode_std(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[allow(dead_code)]
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Computes OpenConnect-compatible `pin-sha256:<base64(SHA-256(SPKI))>` from an X.509 DER certificate.
+#[allow(dead_code)]
+pub fn compute_spki_pin_sha256(cert_der: &[u8]) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let spki = extract_x509_spki_der(cert_der)?;
+    let digest = Sha256::digest(spki);
+    Some(format!("pin-sha256:{}", base64_encode_std(&digest)))
+}
+
+/// Verifies an X.509 DER certificate against a configured `server_cert_pin`
+/// (supports OpenConnect `pin-sha256:<base64(SHA-256(SPKI))>`, full-cert `pin-sha256:<base64>`, or 64-hex SHA-256).
+#[allow(dead_code)]
+pub fn verify_cert_pin_sha256(cert_der: &[u8], expected_pin: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    let trimmed = expected_pin.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let expected_val = trimmed
+        .strip_prefix("pin-sha256:")
+        .or_else(|| trimmed.strip_prefix("sha256:"))
+        .unwrap_or(trimmed)
+        .trim();
+    if expected_val.is_empty() {
+        return false;
+    }
+
+    if let Some(spki) = extract_x509_spki_der(cert_der) {
+        let spki_hash = Sha256::digest(spki);
+        let spki_b64 = base64_encode_std(&spki_hash);
+        if ct_eq_bytes(spki_b64.as_bytes(), expected_val.as_bytes()) {
+            return true;
+        }
+        let spki_hex: String = spki_hash.iter().map(|b| format!("{b:02x}")).collect();
+        if ct_eq_bytes(spki_hex.as_bytes(), expected_val.to_ascii_lowercase().as_bytes()) {
+            return true;
+        }
+    }
+
+    // Fallback: match full DER certificate SHA-256 (base64 or hex)
+    let cert_hash = Sha256::digest(cert_der);
+    let cert_b64 = base64_encode_std(&cert_hash);
+    if ct_eq_bytes(cert_b64.as_bytes(), expected_val.as_bytes()) {
+        return true;
+    }
+    let cert_hex: String = cert_hash.iter().map(|b| format!("{b:02x}")).collect();
+    ct_eq_bytes(cert_hex.as_bytes(), expected_val.to_ascii_lowercase().as_bytes())
+}
+
+#[cfg(target_os = "android")]
 #[allow(deprecated)] // ring avoids CMake/NASM cross-compile deps on Android NDK
-pub fn build_android_rustls_config(ignore_cert_errors: bool) -> Result<rustls::ClientConfig, String> {
+pub fn build_android_rustls_config_pinned(
+    ignore_cert_errors: bool,
+    cert_pin: Option<&str>,
+) -> Result<rustls::ClientConfig, String> {
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("Failed to set minimum TLS version: {e}"))?;
 
-    let mut cfg = if ignore_cert_errors {
+    let pin_clean = cert_pin.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut cfg = if let Some(pin) = pin_clean {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(std::sync::Arc::new(PinnedCertVerifier {
+                expected_pin: pin.to_string(),
+            }))
+            .with_no_client_auth()
+    } else if ignore_cert_errors {
         builder
             .dangerous()
             .with_custom_certificate_verifier(std::sync::Arc::new(AcceptAllCertsVerifier))
@@ -179,7 +400,16 @@ pub fn build_http_client(identity: &GpClientIdentity, ignore_cert_errors: bool) 
 
 #[cfg(target_os = "android")]
 pub fn build_http_client(identity: &GpClientIdentity, ignore_cert_errors: bool) -> Result<Client, String> {
-    let tls_cfg = build_android_rustls_config(ignore_cert_errors)?;
+    build_http_client_pinned(identity, ignore_cert_errors, None)
+}
+
+#[cfg(target_os = "android")]
+pub fn build_http_client_pinned(
+    identity: &GpClientIdentity,
+    ignore_cert_errors: bool,
+    cert_pin: Option<&str>,
+) -> Result<Client, String> {
+    let tls_cfg = build_android_rustls_config_pinned(ignore_cert_errors, cert_pin)?;
     Client::builder()
         .user_agent(&identity.user_agent)
         .timeout(Duration::from_secs(20))
@@ -1725,6 +1955,41 @@ not-a-valid-hash  broken.bin
             Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
         );
         assert_eq!(parse_sha256sums_for_asset(manifest, "missing.dmg"), None);
+    }
+
+    #[test]
+    fn extracts_x509_spki_and_verifies_pin_sha256() {
+        // Construct minimal valid DER X.509 certificate structure:
+        // Certificate = SEQ { TBSCertificate = SEQ { [0] v3, serial, sigAlg, issuer, validity, subject, SPKI }, sigAlg, sigVal }
+        fn der_wrap(tag: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag, body.len() as u8];
+            out.extend_from_slice(body);
+            out
+        }
+        let version = der_wrap(0xA0, &[0x02, 0x01, 0x02]);
+        let serial = der_wrap(0x02, &[0x01]);
+        let sig_alg = der_wrap(0x30, &[0x06, 0x01, 0x00]);
+        let issuer = der_wrap(0x30, &[]);
+        let validity = der_wrap(0x30, &[]);
+        let subject = der_wrap(0x30, &[]);
+        let spki = der_wrap(0x30, b"TEST-PUBLIC-KEY-INFO-BYTES-123456");
+
+        let mut tbs_body = Vec::new();
+        for part in [&version, &serial, &sig_alg, &issuer, &validity, &subject, &spki] {
+            tbs_body.extend_from_slice(part);
+        }
+        let tbs = der_wrap(0x30, &tbs_body);
+        let mut cert_body = Vec::new();
+        cert_body.extend_from_slice(&tbs);
+        cert_body.extend_from_slice(&sig_alg);
+        cert_body.extend_from_slice(&der_wrap(0x03, &[0x00, 0xAA]));
+        let cert_der = der_wrap(0x30, &cert_body);
+
+        assert_eq!(extract_x509_spki_der(&cert_der), Some(spki.as_slice()));
+        let pin = compute_spki_pin_sha256(&cert_der).unwrap();
+        assert!(pin.starts_with("pin-sha256:"));
+        assert!(verify_cert_pin_sha256(&cert_der, &pin));
+        assert!(!verify_cert_pin_sha256(&cert_der, "pin-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="));
     }
 
     #[test]

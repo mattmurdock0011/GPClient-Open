@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.5.0)"
+        description: "Release tag (e.g. v1.5.1)"
         required: true
-        default: "v1.5.0"
+        default: "v1.5.1"
 
 permissions:
   contents: write
@@ -41,11 +41,11 @@ jobs:
 
           Cross-platform open-source **Desktop & Android** VPN client built with **Rust (Edition 2024) + Tauri v2**.
 
-          ### What's New
-          - **Live Tunnel Inspector & 60s Bandwidth Sparkline:** Expandable *Tunnel Details* inside the connected card showing real-time Gateway IP, MTU, active VPN DNS servers, pushed Include/Exclude routes, and session expiry, paired with a minimalist live `↓/↑` SVG bandwidth sparkline and Session History traffic summary.
-          - **OpenConnect CLI / Cisco AnyConnect XML Importer & Profile Environment Tags:** Paste an `openconnect --protocol=...` command or import official Cisco `.xml` profiles straight into GPClient Open, and label profiles as `Production`, `Staging`, `Client`, or `Personal` with one-click filter chips.
-          - **Native Android Ivanti / Pulse Connect Secure Engine (`pulse_proto.rs`):** Rootless pure-Rust Ivanti / Pulse SSL VPN (`DSID` auth + TOTP/2FA + IF-T/TLS framing) bringing Android native protocol coverage to 4 enterprise VPN protocols alongside GlobalProtect, Cisco AnyConnect, and Fortinet FortiGate.
-          - **Windows x64 Portable `.zip` & Open-Source Community Standards:** Added a no-install Windows Portable `.zip` package alongside NSIS/MSI installers (covered by `SHA256SUMS.txt`), plus `SECURITY.md`, `CONTRIBUTING.md`, and GitHub Issue/PR templates.
+          ### What's New (Enterprise Security Hardening)
+          - **Android No-Backup, `FLAG_SECURE` & Fail-Closed Hardware Vault:** Disabled cloud/ADB backups (`allowBackup="false"`), protected passwords, live TOTP codes, and QR PINs from screenshots/Recents thumbnails via `FLAG_SECURE`, and enforced fail-closed `AndroidKeyStore` encryption with zero plaintext fallback.
+          - **Real X.509 SPKI Certificate Pinning (`pin-sha256:`) on Android TLS:** Pure-Rust DER SPKI pinning with full TLS 1.2/1.3 signature verification across GlobalProtect, AnyConnect, Fortinet, and Pulse — supporting internal corporate CAs without disabling global TLS verification.
+          - **Mandatory Fail-Closed `SHA256SUMS.txt` Updater & Shell-Free Launch:** Desktop updater refuses to execute any installer without a verified SHA-256 digest and launches Windows installers directly without `cmd.exe`.
+          - **SAML HTTPS Lock, Backend Biometric Gate, `0600` Permissions & Live Log Redaction:** Locked SAML SSO navigation strictly to `https://`, enforced Android biometric verification inside the Rust credential export command, set `0600`/`0700` Unix file modes, scrubbed secrets before writing `gpclient.log` (with 5 MB rotation), and hardened OpenConnect CLI argument allowlists.
 
           See [`CHANGELOG.md`](https://github.com/mattmurdock0011/GPClient-Open/blob/main/CHANGELOG.md) for full details.
           EOF

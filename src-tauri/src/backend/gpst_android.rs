@@ -62,6 +62,7 @@ struct AndroidRuntime {
     active_gateway_host: String,
     active_jnlp_cookie: String,
     active_ignore_cert: bool,
+    active_cert_pin: String,
     active_identity: Option<GpClientIdentity>,
     sms_tx: Option<mpsc::Sender<Option<String>>>,
     gw_tx: Option<mpsc::Sender<Option<String>>>,
@@ -80,6 +81,7 @@ impl Default for AndroidRuntime {
             active_gateway_host: String::new(),
             active_jnlp_cookie: String::new(),
             active_ignore_cert: false,
+            active_cert_pin: String::new(),
             active_identity: None,
             sms_tx: None,
             gw_tx: None,
@@ -398,8 +400,12 @@ impl AndroidVpnBackend {
         }
 
         let stop_flag = self.runtime.lock().unwrap().stop_flag.clone();
+        let pin_opt = {
+            let p = profile.server_cert_pin.trim();
+            if p.is_empty() { None } else { Some(p) }
+        };
         let mut identity = GpClientIdentity::from_settings(&settings);
-        let client = match gp_auth::build_http_client(&identity, settings.ignore_cert_errors) {
+        let client = match gp_auth::build_http_client_pinned(&identity, settings.ignore_cert_errors, pin_opt) {
             Ok(c) => c,
             Err(e) => {
                 self.fail_with(e);
@@ -862,6 +868,11 @@ impl AndroidVpnBackend {
             rt.active_gateway_host = gateway.host.clone();
             rt.active_jnlp_cookie = jnlp_cookie.clone();
             rt.active_ignore_cert = settings.ignore_cert_errors;
+            rt.active_cert_pin = if gateway.host.eq_ignore_ascii_case(&profile.server) {
+                profile.server_cert_pin.trim().to_string()
+            } else {
+                String::new()
+            };
             rt.active_identity = Some(final_identity.clone());
             rt.status.gateway_ip = tunnel_cfg
                 .ipsec
@@ -1303,7 +1314,14 @@ impl AndroidVpnBackend {
         let _ = tcp.set_read_timeout(Some(Duration::from_millis(250)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
 
-        let tls_cfg = Arc::new(gp_auth::build_android_rustls_config(ignore_cert_errors)?);
+        let active_pin = {
+            let p = self.runtime.lock().unwrap().active_cert_pin.clone();
+            if p.is_empty() { None } else { Some(p) }
+        };
+        let tls_cfg = Arc::new(gp_auth::build_android_rustls_config_pinned(
+            ignore_cert_errors,
+            active_pin.as_deref(),
+        )?);
         let server_name = ServerName::try_from(host_only.to_string())
             .map_err(|e| format!("Invalid SNI hostname: {e}"))?;
         let conn = ClientConnection::new(tls_cfg, server_name)
@@ -1472,8 +1490,12 @@ impl AndroidVpnBackend {
             return;
         }
         let stop_flag = self.runtime.lock().unwrap().stop_flag.clone();
+        let pin_opt = {
+            let p = profile.server_cert_pin.trim();
+            if p.is_empty() { None } else { Some(p) }
+        };
         let identity = GpClientIdentity::from_settings(&settings);
-        let client = match gp_auth::build_http_client(&identity, settings.ignore_cert_errors) {
+        let client = match gp_auth::build_http_client_pinned(&identity, settings.ignore_cert_errors, pin_opt) {
             Ok(c) => c,
             Err(e) => {
                 self.fail_with(e);
@@ -1606,7 +1628,10 @@ impl AndroidVpnBackend {
         let _ = tcp.set_read_timeout(Some(Duration::from_millis(250)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
 
-        let tls_cfg = match gp_auth::build_android_rustls_config(settings.ignore_cert_errors) {
+        let tls_cfg = match gp_auth::build_android_rustls_config_pinned(
+            settings.ignore_cert_errors,
+            pin_opt,
+        ) {
             Ok(c) => Arc::new(c),
             Err(e) => {
                 self.fail_with(e);
@@ -1868,8 +1893,12 @@ X-CSTP-Address-Type: IPv4\r\n\r\n"
             return;
         }
         let stop_flag = self.runtime.lock().unwrap().stop_flag.clone();
+        let pin_opt = {
+            let p = profile.server_cert_pin.trim();
+            if p.is_empty() { None } else { Some(p) }
+        };
         let identity = GpClientIdentity::from_settings(&settings);
-        let client = match gp_auth::build_http_client(&identity, settings.ignore_cert_errors) {
+        let client = match gp_auth::build_http_client_pinned(&identity, settings.ignore_cert_errors, pin_opt) {
             Ok(c) => c,
             Err(e) => {
                 self.fail_with(e);
@@ -2032,7 +2061,10 @@ X-CSTP-Address-Type: IPv4\r\n\r\n"
         let _ = tcp.set_read_timeout(Some(Duration::from_millis(250)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
 
-        let tls_cfg = match gp_auth::build_android_rustls_config(settings.ignore_cert_errors) {
+        let tls_cfg = match gp_auth::build_android_rustls_config_pinned(
+            settings.ignore_cert_errors,
+            pin_opt,
+        ) {
             Ok(c) => Arc::new(c),
             Err(e) => {
                 self.fail_with(e);
@@ -2391,8 +2423,22 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n"
             format!("[GPClient Open] Starting Android Ivanti / Pulse SSL VPN: {host_port}"),
         );
 
+        let pin_opt = {
+            let p = profile.server_cert_pin.trim();
+            if p.is_empty() { None } else { Some(p) }
+        };
+        let pulse_tls_cfg = match gp_auth::build_android_rustls_config_pinned(
+            settings.ignore_cert_errors,
+            pin_opt,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                self.fail_with(e);
+                return;
+            }
+        };
         let client = match reqwest::blocking::Client::builder()
-            .danger_accept_invalid_certs(settings.ignore_cert_errors)
+            .tls_backend_preconfigured(pulse_tls_cfg)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20))
             .user_agent("Pulse-Secure/9.1.15")
@@ -2525,7 +2571,10 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n"
         let _ = tcp.set_read_timeout(Some(Duration::from_millis(25)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
 
-        let tls_cfg = match gp_auth::build_android_rustls_config(settings.ignore_cert_errors) {
+        let tls_cfg = match gp_auth::build_android_rustls_config_pinned(
+            settings.ignore_cert_errors,
+            pin_opt,
+        ) {
             Ok(c) => Arc::new(c),
             Err(e) => {
                 self.fail_with(e);

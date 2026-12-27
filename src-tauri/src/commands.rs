@@ -399,11 +399,29 @@ pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
 }
 
 #[tauri::command]
-pub fn get_profile_password_for_export(
+pub async fn get_profile_password_for_export(
     state: State<'_, AppState>,
     profile_id: String,
-) -> Option<String> {
-    state.storage.get_password(&profile_id)
+) -> Result<Option<String>, String> {
+    let require_biometric = state.store.lock().unwrap().settings.biometric_lock;
+    #[cfg(target_os = "android")]
+    if require_biometric {
+        let ok = tauri::async_runtime::spawn_blocking(|| {
+            crate::backend::gpst_android::jni_authenticate_biometric(
+                "GPClient Open",
+                "Verify your identity to export saved credentials.",
+            )
+        })
+        .await
+        .map_err(|e| format!("Biometric verification failed: {e}"))?;
+        if !ok {
+            return Err("Biometric verification required before exporting credentials.".to_string());
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = require_biometric;
+
+    Ok(state.storage.get_password(&profile_id))
 }
 
 #[tauri::command]
@@ -610,8 +628,16 @@ pub async fn download_and_launch_update(
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         .collect();
-    if safe_name.is_empty() {
-        return Err("Invalid update asset filename.".to_string());
+    let lower_name = safe_name.to_ascii_lowercase();
+    let allowed_ext = lower_name.ends_with(".exe")
+        || lower_name.ends_with(".msi")
+        || lower_name.ends_with(".dmg")
+        || lower_name.ends_with(".appimage")
+        || lower_name.ends_with(".deb")
+        || lower_name.ends_with(".rpm")
+        || lower_name.ends_with(".apk");
+    if safe_name.is_empty() || safe_name.contains("..") || !allowed_ext {
+        return Err("Invalid or unsupported update installer filename.".to_string());
     }
 
     tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
@@ -675,26 +701,51 @@ pub async fn download_and_launch_update(
         }
         drop(file);
 
-        if let Some(expected) = expected_sha256
+        let mut resolved_sha256 = expected_sha256
             .as_deref()
             .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| s.len() == 64)
-        {
-            let _ = app.emit(
-                "vpn://update-progress",
-                UpdateProgressEvent {
-                    downloaded_bytes: downloaded,
-                    total_bytes: total,
-                    percent: 100,
-                    stage: "verifying".to_string(),
-                },
-            );
-            let digest = hasher.finalize();
-            let actual: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-            if actual != expected {
-                let _ = std::fs::remove_file(&dest);
-                return Err("SHA-256 integrity verification failed for downloaded update.".to_string());
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        // Fail-closed: if caller did not supply a SHA-256 digest, fetch official SHA256SUMS.txt from the same tag
+        if resolved_sha256.is_none() {
+            if let Some((tag_base, _)) = url.rsplit_once('/') {
+                let sums_url = format!("{tag_base}/SHA256SUMS.txt");
+                if let Ok(sums_resp) = client.get(&sums_url).send() {
+                    if sums_resp.status().is_success() {
+                        if let Ok(sums_text) = sums_resp.text() {
+                            resolved_sha256 =
+                                gp_auth::parse_sha256sums_for_asset(&sums_text, &safe_name);
+                        }
+                    }
+                }
             }
+        }
+
+        let expected = match resolved_sha256 {
+            Some(h) => h,
+            None => {
+                let _ = std::fs::remove_file(&dest);
+                return Err(
+                    "Refusing to launch unverified update: no official SHA-256 checksum available."
+                        .to_string(),
+                );
+            }
+        };
+
+        let _ = app.emit(
+            "vpn://update-progress",
+            UpdateProgressEvent {
+                downloaded_bytes: downloaded,
+                total_bytes: total,
+                percent: 100,
+                stage: "verifying".to_string(),
+            },
+        );
+        let digest = hasher.finalize();
+        let actual: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        if actual != expected {
+            let _ = std::fs::remove_file(&dest);
+            return Err("SHA-256 integrity verification failed for downloaded update.".to_string());
         }
 
         let _ = app.emit(
@@ -709,10 +760,16 @@ pub async fn download_and_launch_update(
 
         #[cfg(windows)]
         {
-            Command::new("cmd.exe")
-                .args(["/C", "start", "", &dest.to_string_lossy()])
-                .spawn()
-                .map_err(|e| format!("Failed to launch installer: {e}"))?;
+            if safe_name.to_ascii_lowercase().ends_with(".msi") {
+                Command::new("msiexec.exe")
+                    .args(["/i", &dest.to_string_lossy()])
+                    .spawn()
+                    .map_err(|e| format!("Failed to launch MSI installer: {e}"))?;
+            } else {
+                Command::new(&dest)
+                    .spawn()
+                    .map_err(|e| format!("Failed to launch installer: {e}"))?;
+            }
         }
         #[cfg(target_os = "macos")]
         {
