@@ -31,6 +31,8 @@ class GpVpnService : VpnService() {
         const val EXTRA_INCLUDE_ROUTES = "include_routes"
         const val EXTRA_EXCLUDE_ROUTES = "exclude_routes"
         const val EXTRA_SERVER = "server"
+        const val EXTRA_SPLIT_MODE = "split_mode"
+        const val EXTRA_SPLIT_APPS = "split_apps"
 
         private const val CHANNEL_ID = "gpclient_vpn_channel"
         private const val NOTIF_ID = 4101
@@ -62,6 +64,8 @@ class GpVpnService : VpnService() {
             val includeCsv = intent.getStringExtra(EXTRA_INCLUDE_ROUTES).orEmpty()
             val excludeCsv = intent.getStringExtra(EXTRA_EXCLUDE_ROUTES).orEmpty()
             val server = intent.getStringExtra(EXTRA_SERVER).orEmpty()
+            val splitMode = intent.getStringExtra(EXTRA_SPLIT_MODE).orEmpty().ifBlank { "all" }
+            val splitAppsCsv = intent.getStringExtra(EXTRA_SPLIT_APPS).orEmpty()
 
             ensureNotificationChannel()
             val notif = buildNotification(server, ip)
@@ -80,11 +84,34 @@ class GpVpnService : VpnService() {
                     .setMtu(mtu)
                     .addAddress(ip, 32)
 
-                // Exclude our own app so the GPST HTTPS tunnel socket never loops into the TUN
-                try {
-                    builder.addDisallowedApplication(packageName)
-                } catch (e: Exception) {
-                    Log.w(TAG, "addDisallowedApplication warning: ${e.message}")
+                // Per-App Split Tunneling (always keeps our own tunnel app outside TUN)
+                val splitApps = splitAppsCsv.split(",")
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() && it != packageName }
+
+                if (splitMode == "include" && splitApps.isNotEmpty()) {
+                    for (pkg in splitApps) {
+                        try {
+                            builder.addAllowedApplication(pkg)
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Skipped allowed app $pkg: ${e.message}")
+                        }
+                    }
+                } else {
+                    try {
+                        builder.addDisallowedApplication(packageName)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "addDisallowedApplication warning: ${e.message}")
+                    }
+                    if (splitMode == "exclude") {
+                        for (pkg in splitApps) {
+                            try {
+                                builder.addDisallowedApplication(pkg)
+                            } catch (e: Exception) {
+                                Log.w(TAG, "Skipped excluded app $pkg: ${e.message}")
+                            }
+                        }
+                    }
                 }
 
                 dnsCsv.split(",")

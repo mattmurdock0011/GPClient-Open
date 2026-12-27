@@ -5,6 +5,7 @@ use reqwest::blocking::Client;
 use roxmltree::Document;
 use urlencoding::{decode, encode};
 
+use crate::backend::esp_proto::{decode_hex, parse_hex_u32, EspEncAlgo, EspHmacAlgo, EspParams};
 use crate::models::{AppSettings, GatewayOption};
 
 const DEFAULT_GP_CLIENT_VERSION: &str = "6.3.3-1121";
@@ -82,10 +83,20 @@ pub struct PortalPolicyResult {
     pub connect_method: Option<String>,
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct SamlChallenge {
+    pub auth_method: String,
+    pub saml_request_decoded: String,
+    pub login_url: Option<String>,
+    pub region: String,
+}
+
 #[derive(Debug)]
 pub enum GpHttpOutcome<T> {
     Ready(T),
     MfaChallenge { message: String, input_str: String },
+    SamlRequired(SamlChallenge),
     FallbackToOpenConnect(String),
 }
 
@@ -266,16 +277,78 @@ pub fn prelogin(
         return Err(msg);
     }
 
+    let region = find_descendant_text(&doc, "region").unwrap_or_else(|| "Any".to_string());
+
     if let Some(saml_method) = find_descendant_text(&doc, "saml-auth-method") {
         if !saml_method.trim().is_empty() {
-            return Ok(GpHttpOutcome::FallbackToOpenConnect(format!(
-                "SAML kimlik doğrulaması tespit edildi ({saml_method}); OpenConnect akışına geçiliyor."
-            )));
+            let raw_req = find_descendant_text(&doc, "saml-request").unwrap_or_default();
+            let decoded = decode_base64_str(&raw_req).unwrap_or(raw_req);
+            let login_url = extract_saml_login_url(&saml_method, &decoded);
+            return Ok(GpHttpOutcome::SamlRequired(SamlChallenge {
+                auth_method: saml_method,
+                saml_request_decoded: decoded,
+                login_url,
+                region,
+            }));
         }
     }
 
-    let region = find_descendant_text(&doc, "region").unwrap_or_else(|| "Any".to_string());
     Ok(GpHttpOutcome::Ready(region))
+}
+
+#[allow(dead_code)]
+pub fn portal_getconfig_with_prelogin_cookie(
+    client: &Client,
+    portal_host: &str,
+    username: &str,
+    prelogin_cookie: &str,
+    region: &str,
+    identity: &GpClientIdentity,
+) -> Result<GpHttpOutcome<PortalPolicyResult>, String> {
+    let (origin, clean_host) = normalize_origin(portal_host);
+    let url = format!("{origin}/global-protect/getconfig.esp");
+
+    let form: Vec<(&str, String)> = vec![
+        ("user", username.to_string()),
+        ("passwd", String::new()),
+        ("prelogin-cookie", prelogin_cookie.to_string()),
+        ("portal-userauthcookie", "empty".to_string()),
+        ("portal-prelogonuserauthcookie", "empty".to_string()),
+        ("token", String::new()),
+        ("inputStr", String::new()),
+        ("ok", "Login".to_string()),
+        ("clientVer", "4100".to_string()),
+        ("clientos", identity.client_os.to_string()),
+        ("clientgpversion", identity.client_version.clone()),
+        ("computer", identity.computer.clone()),
+        ("os-version", identity.os_version.clone()),
+        ("host-id", identity.host_id.clone()),
+        ("ipv6-support", "yes".to_string()),
+        ("serialno", identity.host_id.clone()),
+        ("csc-digest", String::new()),
+        ("config-digest", String::new()),
+        ("csc-support", "no".to_string()),
+        ("host", clean_host),
+    ];
+
+    let resp = client
+        .post(&url)
+        .form(&form)
+        .send()
+        .map_err(|e| format!("Portal SAML oturumu alınamadı: {e}"))?;
+    let status = resp.status();
+    let body = resp.text().unwrap_or_default();
+    if status.as_u16() == 512 || status.as_u16() == 401 {
+        return Err("SAML oturum çerezi reddedildi veya süresi doldu.".to_string());
+    }
+    if !status.is_success() {
+        return Err(format!("Portal SAML hatası (HTTP {}).", status.as_u16()));
+    }
+    if let Some(err_msg) = parse_gp_error(&body) {
+        return Err(err_msg);
+    }
+    let policy = parse_portal_policy_xml(&body, region)?;
+    Ok(GpHttpOutcome::Ready(policy))
 }
 
 /// Calls `POST /global-protect/getconfig.esp` with official GlobalProtect parameters
@@ -363,6 +436,10 @@ pub enum GatewayLoginAuth<'a> {
         secret: &'a str,
         input_str: &'a str,
     },
+    #[allow(dead_code)]
+    PreloginCookie {
+        cookie: &'a str,
+    },
 }
 
 /// Calls `POST /ssl-vpn/login.esp` with official GlobalProtect parameters.
@@ -380,11 +457,12 @@ pub fn gateway_login(
     let (origin, clean_host) = normalize_origin(&gateway.host);
     let url = format!("{origin}/ssl-vpn/login.esp");
 
-    let (passwd, portal_cookie, prelogon_cookie, input_str) = match auth {
+    let (passwd, prelogin_cookie_val, portal_cookie, prelogon_cookie, input_str) = match auth {
         GatewayLoginAuth::PortalCookie {
             user_auth_cookie,
             prelogon_cookie,
         } => (
+            String::new(),
             String::new(),
             if user_auth_cookie.is_empty() {
                 "empty".to_string()
@@ -399,9 +477,17 @@ pub fn gateway_login(
         ),
         GatewayLoginAuth::Password { secret, input_str } => (
             secret.to_string(),
+            String::new(),
             "empty".to_string(),
             "empty".to_string(),
             input_str.to_string(),
+        ),
+        GatewayLoginAuth::PreloginCookie { cookie } => (
+            String::new(),
+            cookie.to_string(),
+            "empty".to_string(),
+            "empty".to_string(),
+            String::new(),
         ),
     };
 
@@ -410,7 +496,7 @@ pub fn gateway_login(
     let mut form: Vec<(&str, String)> = vec![
         ("user", username.to_string()),
         ("passwd", passwd),
-        ("prelogin-cookie", String::new()),
+        ("prelogin-cookie", prelogin_cookie_val),
         ("portal-userauthcookie", portal_cookie),
         ("portal-prelogonuserauthcookie", prelogon_cookie),
         ("token", String::new()),
@@ -458,6 +544,9 @@ pub fn gateway_login(
                 "SMS / OTP doğrulama kodu reddedildi veya süresi doldu (HTTP 512)."
             }
             GatewayLoginAuth::Password { .. } => "Kullanıcı adı veya şifre reddedildi (HTTP 512).",
+            GatewayLoginAuth::PreloginCookie { .. } => {
+                "SAML oturum çerezi gateway tarafından kabul edilmedi (HTTP 512)."
+            }
         };
         return Err(msg.to_string());
     }
@@ -716,7 +805,7 @@ pub fn parse_jnlp_gateway_cookie(xml: &str, computer: &str) -> Result<String, St
     Ok(cookie)
 }
 
-#[allow(dead_code)] // Fields consumed by Android GPST backend and desktop unit tests
+#[allow(dead_code)] // Fields consumed by Android GPST/ESP backend and desktop unit tests
 #[derive(Debug, Clone)]
 pub struct GatewayTunnelConfig {
     pub ip_address: String,
@@ -725,6 +814,7 @@ pub struct GatewayTunnelConfig {
     pub include_routes: Vec<String>,
     pub exclude_routes: Vec<String>,
     pub ssl_tunnel_url: String,
+    pub ipsec: Option<EspParams>,
 }
 
 /// Calls `POST /ssl-vpn/getconfig.esp` with the JNLP gateway session cookie to retrieve
@@ -833,6 +923,8 @@ pub fn parse_gateway_config_xml(xml: &str) -> Result<GatewayTunnelConfig, String
         }
     }
 
+    let ipsec = parse_ipsec_block(&doc);
+
     Ok(GatewayTunnelConfig {
         ip_address,
         mtu,
@@ -840,7 +932,148 @@ pub fn parse_gateway_config_xml(xml: &str) -> Result<GatewayTunnelConfig, String
         include_routes,
         exclude_routes,
         ssl_tunnel_url,
+        ipsec,
     })
+}
+
+fn parse_ipsec_block(doc: &Document<'_>) -> Option<EspParams> {
+    let ipsec_node = doc
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("ipsec"))?;
+
+    let child_text = |tag: &str| -> Option<String> {
+        ipsec_node
+            .descendants()
+            .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case(tag))
+            .and_then(|n| n.text())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+
+    let udp_port = child_text("udp-port")
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(4501);
+    let c2s_spi = parse_hex_u32(&child_text("c2s-spi")?)?;
+    let s2c_spi = parse_hex_u32(&child_text("s2c-spi")?)?;
+    let enc_algo = match child_text("enc-algo")?.to_ascii_lowercase().as_str() {
+        "aes-128-cbc" | "aes128" => EspEncAlgo::Aes128Cbc,
+        "aes-256-cbc" | "aes256" => EspEncAlgo::Aes256Cbc,
+        _ => return None,
+    };
+    let hmac_algo = match child_text("hmac-algo")?.to_ascii_lowercase().as_str() {
+        "sha1" | "hmac-sha1" => EspHmacAlgo::Sha1,
+        "sha256" | "hmac-sha256" | "sha-256" => EspHmacAlgo::Sha256,
+        _ => return None,
+    };
+    let enc_key = decode_hex(&child_text("ekey")?)?;
+    let hmac_key = decode_hex(&child_text("akey")?)?;
+    let gw_address = find_descendant_text_ci(doc, "gw-address");
+
+    Some(EspParams {
+        udp_port,
+        c2s_spi,
+        s2c_spi,
+        enc_algo,
+        hmac_algo,
+        enc_key,
+        hmac_key,
+        gw_address,
+    })
+}
+
+pub fn decode_base64_str(input: &str) -> Option<String> {
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.is_empty() {
+        return None;
+    }
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((clean.len() * 3) / 4);
+    let mut i = 0;
+    while i < clean.len() {
+        let a = val(clean[i])?;
+        let b = if i + 1 < clean.len() { val(clean[i + 1])? } else { break };
+        out.push((a << 2) | (b >> 4));
+        if i + 2 < clean.len() && clean[i + 2] != b'=' {
+            let c = val(clean[i + 2])?;
+            out.push((b << 4) | (c >> 2));
+            if i + 3 < clean.len() && clean[i + 3] != b'=' {
+                let d = val(clean[i + 3])?;
+                out.push((c << 6) | d);
+            }
+        }
+        i += 4;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn extract_saml_login_url(method: &str, decoded: &str) -> Option<String> {
+    let trimmed = decoded.trim();
+    if method.eq_ignore_ascii_case("REDIRECT")
+        && (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+    {
+        return Some(trimmed.to_string());
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
+/// Parses a `globalprotectcallback:...` URI or SAML completion URL to extract `(username, prelogin_cookie)`.
+#[allow(dead_code)]
+pub fn parse_saml_callback_url(raw_url: &str) -> Option<(Option<String>, String)> {
+    let trimmed = raw_url.trim();
+    if let Some(rest) = trimmed.strip_prefix("globalprotectcallback:") {
+        let payload = decode(rest).map(|c| c.into_owned()).unwrap_or_else(|_| rest.to_string());
+        let decoded_text = decode_base64_str(&payload).unwrap_or(payload);
+        if let Ok(doc) = Document::parse(&decoded_text) {
+            let cookie = find_descendant_text_ci(&doc, "prelogin-cookie")
+                .or_else(|| find_descendant_text_ci(&doc, "portal-userauthcookie"))?;
+            let user = find_descendant_text_ci(&doc, "saml-username")
+                .or_else(|| find_descendant_text_ci(&doc, "username"));
+            return Some((user, cookie));
+        }
+        if let Some((u, c)) = parse_cookie_from_query(&decoded_text) {
+            return Some((u, c));
+        }
+    }
+    if let Some((_, query)) = trimmed.split_once('?') {
+        return parse_cookie_from_query(query);
+    }
+    None
+}
+
+fn parse_cookie_from_query(query: &str) -> Option<(Option<String>, String)> {
+    let mut cookie = None;
+    let mut user = None;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = decode(v).map(|c| c.into_owned()).unwrap_or_else(|_| v.to_string());
+            if key == "prelogin-cookie" || key == "portal-userauthcookie" {
+                if !val.trim().is_empty() {
+                    cookie = Some(val.trim().to_string());
+                }
+            } else if key == "saml-username" || key == "username" || key == "user" {
+                if !val.trim().is_empty() {
+                    user = Some(val.trim().to_string());
+                }
+            }
+        }
+    }
+    cookie.map(|c| (user, c))
 }
 
 /// Extracts `user` and `authcookie` query parameters from a JNLP cookie string
@@ -1304,6 +1537,55 @@ pub fn check_github_latest_release(
         .collect::<Vec<_>>()
         .join("\n");
 
+    let mut asset_name = None;
+    let mut asset_download_url = None;
+    let mut asset_size_bytes = None;
+    let mut asset_sha256 = None;
+
+    if let Some(assets) = json.get("assets").and_then(|v| v.as_array()) {
+        let pick = |predicate: &dyn Fn(&str) -> bool| {
+            assets.iter().find(|a| {
+                a.get("name")
+                    .and_then(|v| v.as_str())
+                    .map(predicate)
+                    .unwrap_or(false)
+            })
+        };
+
+        let chosen = if cfg!(target_os = "windows") {
+            pick(&|n| n.ends_with("-setup.exe"))
+                .or_else(|| pick(&|n| n.ends_with(".msi")))
+        } else if cfg!(target_os = "macos") {
+            if cfg!(target_arch = "aarch64") {
+                pick(&|n| n.contains("aarch64") && n.ends_with(".dmg"))
+                    .or_else(|| pick(&|n| n.ends_with(".dmg")))
+            } else {
+                pick(&|n| n.contains("x64") && n.ends_with(".dmg"))
+                    .or_else(|| pick(&|n| n.ends_with(".dmg")))
+            }
+        } else if cfg!(target_os = "android") {
+            pick(&|n| n.ends_with("_android-arm.apk"))
+                .or_else(|| pick(&|n| n.ends_with(".apk")))
+        } else {
+            pick(&|n| n.ends_with(".AppImage"))
+                .or_else(|| pick(&|n| n.ends_with(".deb")))
+        };
+
+        if let Some(a) = chosen {
+            asset_name = a.get("name").and_then(|v| v.as_str()).map(|s| s.to_string());
+            asset_download_url = a
+                .get("browser_download_url")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            asset_size_bytes = a.get("size").and_then(|v| v.as_u64());
+            asset_sha256 = a
+                .get("digest")
+                .and_then(|v| v.as_str())
+                .and_then(|d| d.strip_prefix("sha256:"))
+                .map(|s| s.to_string());
+        }
+    }
+
     Ok(crate::models::UpdateCheckResult {
         update_available: compare_semver(current_version, &latest_version),
         current_version: current_version.to_string(),
@@ -1311,12 +1593,52 @@ pub fn check_github_latest_release(
         release_url,
         published_at,
         release_notes,
+        asset_name,
+        asset_download_url,
+        asset_size_bytes,
+        asset_sha256,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_saml_callback_and_ipsec_gateway_config() {
+        let cb_xml = "<prelogin-response><saml-username>alice@corp.com</saml-username><prelogin-cookie>SAML_COOKIE_999</prelogin-cookie></prelogin-response>";
+        let url = format!("globalprotectcallback:{}", urlencoding::encode(cb_xml));
+        let (u, c) = parse_saml_callback_url(&url).unwrap();
+        assert_eq!(u.as_deref(), Some("alice@corp.com"));
+        assert_eq!(c, "SAML_COOKIE_999");
+
+        let xml = r#"
+<response status="success">
+  <ip-address>10.44.25.211</ip-address>
+  <mtu>1380</mtu>
+  <gw-address>203.0.113.10</gw-address>
+  <ssl-tunnel-url>/ssl-tunnel-connect.sslvpn</ssl-tunnel-url>
+  <ipsec>
+    <udp-port>4501</udp-port>
+    <c2s-spi>0x1a2b3c4d</c2s-spi>
+    <s2c-spi>0x5e6f7a8b</s2c-spi>
+    <enc-algo>aes-256-cbc</enc-algo>
+    <hmac-algo>sha256</hmac-algo>
+    <ekey>00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff</ekey>
+    <akey>ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100</akey>
+  </ipsec>
+</response>
+"#;
+        let cfg = parse_gateway_config_xml(xml).unwrap();
+        let ipsec = cfg.ipsec.unwrap();
+        assert_eq!(ipsec.udp_port, 4501);
+        assert_eq!(ipsec.c2s_spi, 0x1a2b3c4d);
+        assert_eq!(ipsec.s2c_spi, 0x5e6f7a8b);
+        assert_eq!(ipsec.enc_algo, EspEncAlgo::Aes256Cbc);
+        assert_eq!(ipsec.hmac_algo, EspHmacAlgo::Sha256);
+        assert_eq!(ipsec.enc_key.len(), 32);
+        assert_eq!(ipsec.gw_address.as_deref(), Some("203.0.113.10"));
+    }
 
     #[test]
     fn computes_rfc1321_md5_and_builds_hip_xml() {

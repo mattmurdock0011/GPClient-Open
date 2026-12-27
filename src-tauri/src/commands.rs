@@ -8,10 +8,11 @@ use tauri::{AppHandle, State};
 
 use crate::backend::{gp_auth, PlatformBackend, VpnBackend};
 use crate::models::{
-    AppSettings, EnvironmentInfo, HipPreviewReport, LogEntry, PersistedStore, SaveProfileInput,
-    UpdateCheckResult, VpnProfile, VpnStatusSnapshot,
+    AppSettings, EnvironmentInfo, HipPreviewReport, InstalledAppInfo, LogEntry, PersistedStore,
+    SaveProfileInput, UpdateCheckResult, UpdateProgressEvent, VpnProfile, VpnStatusSnapshot,
 };
 use crate::storage::StorageManager;
+use tauri::Emitter;
 
 pub struct AppState {
     pub storage: Arc<StorageManager>,
@@ -142,6 +143,17 @@ pub fn submit_sms_code(state: State<'_, AppState>, code: String) -> Result<(), S
 }
 
 #[tauri::command]
+pub fn submit_saml_cookie(
+    state: State<'_, AppState>,
+    prelogin_cookie: String,
+    username: Option<String>,
+) -> Result<(), String> {
+    state
+        .backend
+        .submit_saml(&prelogin_cookie, username.as_deref())
+}
+
+#[tauri::command]
 pub fn select_gateway(state: State<'_, AppState>, gateway_name: String) -> Result<(), String> {
     state.backend.select_gateway(&gateway_name)
 }
@@ -212,6 +224,267 @@ pub fn get_profile_password_for_export(
     profile_id: String,
 ) -> Option<String> {
     state.storage.get_password(&profile_id)
+}
+
+#[tauri::command]
+pub fn list_installed_apps() -> Vec<InstalledAppInfo> {
+    #[cfg(target_os = "android")]
+    {
+        crate::backend::gpst_android::jni_list_installed_apps()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Vec::new()
+    }
+}
+
+#[tauri::command]
+pub fn check_biometric_available() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        crate::backend::gpst_android::jni_is_biometric_available()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        false
+    }
+}
+
+#[tauri::command]
+pub async fn authenticate_biometric(title: String, subtitle: String) -> Result<bool, String> {
+    #[cfg(target_os = "android")]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            crate::backend::gpst_android::jni_authenticate_biometric(&title, &subtitle)
+        })
+        .await
+        .map_err(|e| format!("Biyometrik doğrulama hatası: {e}"))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (title, subtitle);
+        Ok(true)
+    }
+}
+
+#[tauri::command]
+pub fn get_current_wifi_ssid() -> Option<String> {
+    detect_current_wifi_ssid()
+}
+
+pub fn detect_current_wifi_ssid() -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        crate::backend::gpst_android::jni_get_current_wifi_ssid()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out = Command::new("netsh")
+            .args(["wlan", "show", "interfaces"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some((k, v)) = trimmed.split_once(':') {
+                let key = k.trim();
+                if key.eq_ignore_ascii_case("SSID") {
+                    let ssid = v.trim();
+                    if !ssid.is_empty() {
+                        return Some(ssid.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("networksetup")
+            .args(["-getairportnetwork", "en0"])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.split_once(':')
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.contains("not associated"))
+    }
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios"))))]
+    {
+        if let Ok(out) = Command::new("iwgetid").arg("-r").output() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+        if let Ok(out) = Command::new("nmcli")
+            .args(["-t", "-f", "active,ssid", "dev", "wifi"])
+            .output()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Some(ssid) = line.strip_prefix("yes:") {
+                    let s = ssid.trim();
+                    if !s.is_empty() {
+                        return Some(s.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "ios")]
+    {
+        None
+    }
+}
+
+#[tauri::command]
+pub async fn download_and_launch_update(
+    app: AppHandle,
+    url: String,
+    filename: String,
+    expected_sha256: Option<String>,
+) -> Result<String, String> {
+    if !url.starts_with("https://github.com/mattmurdock0011/GPClient-Open/releases/download/") {
+        return Err("Yalnızca resmi GPClient Open GitHub Release dosyaları indirilebilir.".to_string());
+    }
+    let safe_name: String = filename
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    if safe_name.is_empty() {
+        return Err("Geçersiz güncelleme dosya adı.".to_string());
+    }
+
+    tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        use sha2::{Digest, Sha256};
+        use std::io::{Read, Write};
+
+        let identity = gp_auth::GpClientIdentity {
+            client_os: "Generic",
+            os_version: std::env::consts::OS.to_string(),
+            client_version: env!("CARGO_PKG_VERSION").to_string(),
+            user_agent: format!("GPClient-Open/{}", env!("CARGO_PKG_VERSION")),
+            computer: String::new(),
+            host_id: String::new(),
+        };
+        let client = gp_auth::build_http_client(&identity, false)?;
+        let mut resp = client
+            .get(&url)
+            .send()
+            .map_err(|e| format!("Güncelleme indirilemedi: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Güncelleme indirme hatası (HTTP {}).", resp.status().as_u16()));
+        }
+
+        let total = resp.content_length().unwrap_or(0);
+        let dir = std::env::temp_dir().join("GPClientOpen-Updates");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let dest = dir.join(&safe_name);
+        let mut file = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
+
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 32768];
+        let mut downloaded: u64 = 0;
+        let mut last_pct: u8 = 255;
+
+        loop {
+            let n = resp.read(&mut buf).map_err(|e| format!("İndirme okuma hatası: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            hasher.update(&buf[..n]);
+            downloaded += n as u64;
+
+            let pct = if total > 0 {
+                ((downloaded.saturating_mul(100)) / total).min(100) as u8
+            } else {
+                0
+            };
+            if pct != last_pct && (pct == 100 || pct % 4 == 0) {
+                last_pct = pct;
+                let _ = app.emit(
+                    "vpn://update-progress",
+                    UpdateProgressEvent {
+                        downloaded_bytes: downloaded,
+                        total_bytes: total,
+                        percent: pct,
+                        stage: "downloading".to_string(),
+                    },
+                );
+            }
+        }
+        drop(file);
+
+        if let Some(expected) = expected_sha256
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.len() == 64)
+        {
+            let _ = app.emit(
+                "vpn://update-progress",
+                UpdateProgressEvent {
+                    downloaded_bytes: downloaded,
+                    total_bytes: total,
+                    percent: 100,
+                    stage: "verifying".to_string(),
+                },
+            );
+            let digest = hasher.finalize();
+            let actual: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            if actual != expected {
+                let _ = std::fs::remove_file(&dest);
+                return Err("İndirilen dosyanın SHA-256 bütünlük doğrulaması başarısız oldu.".to_string());
+            }
+        }
+
+        let _ = app.emit(
+            "vpn://update-progress",
+            UpdateProgressEvent {
+                downloaded_bytes: downloaded,
+                total_bytes: total,
+                percent: 100,
+                stage: "launching".to_string(),
+            },
+        );
+
+        #[cfg(windows)]
+        {
+            Command::new("cmd.exe")
+                .args(["/C", "start", "", &dest.to_string_lossy()])
+                .spawn()
+                .map_err(|e| format!("Kurulum başlatılamadı: {e}"))?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Command::new("open")
+                .arg(&dest)
+                .spawn()
+                .map_err(|e| format!("Paket açılamadı: {e}"))?;
+        }
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios"))))]
+        {
+            let _ = Command::new("xdg-open").arg(&dest).spawn();
+        }
+
+        let _ = app.emit(
+            "vpn://update-progress",
+            UpdateProgressEvent {
+                downloaded_bytes: downloaded,
+                total_bytes: total,
+                percent: 100,
+                stage: "done".to_string(),
+            },
+        );
+
+        Ok(dest.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("Güncelleme görevi başarısız: {e}"))?
 }
 
 #[tauri::command]

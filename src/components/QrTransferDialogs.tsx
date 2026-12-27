@@ -1,6 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import QRCode from "qrcode";
-import jsQR from "jsqr";
 import type { Dictionary } from "../i18n";
 import { vpnApi } from "../services/tauriApi";
 import { PROTOCOL_OPTIONS, type SaveProfileInput, type VpnProfile } from "../types/vpn";
@@ -15,11 +13,17 @@ import { IconCamera, IconClose, IconLock } from "./Icons";
 
 interface QrShareDialogProps {
   profile: VpnProfile | null;
+  biometricRequired?: boolean;
   dict: Dictionary;
   onClose: () => void;
 }
 
-export function QrShareDialog({ profile, dict, onClose }: QrShareDialogProps) {
+export function QrShareDialog({
+  profile,
+  biometricRequired = false,
+  dict,
+  onClose,
+}: QrShareDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [includePassword, setIncludePassword] = useState(false);
   const [transferPin, setTransferPin] = useState("");
@@ -57,6 +61,7 @@ export function QrShareDialog({ profile, dict, onClose }: QrShareDialogProps) {
           }
         }
         const uri = await encodeProfileToQrUri(profile, pwOpt);
+        const { default: QRCode } = await import("qrcode");
         const dataUrl = await QRCode.toDataURL(uri, {
           width: 240,
           margin: 2,
@@ -142,9 +147,15 @@ export function QrShareDialog({ profile, dict, onClose }: QrShareDialogProps) {
               <input
                 type="checkbox"
                 checked={includePassword}
-                onChange={(e) => {
+                onChange={async (e) => {
                   const checked = e.target.checked;
-                  if (checked) setTransferPin(generateTransferPin());
+                  if (checked) {
+                    if (biometricRequired) {
+                      const ok = await vpnApi.authenticateBiometric(t.shareTitle, t.includePasswordLabel);
+                      if (!ok) return;
+                    }
+                    setTransferPin(generateTransferPin());
+                  }
                   setIncludePassword(checked);
                 }}
               />
@@ -259,6 +270,7 @@ export function QrImportDialog({ open, dict, onClose, onImport }: QrImportDialog
       });
       streamRef.current = stream;
       setScanning(true);
+      const { default: jsQR } = await import("jsqr");
 
       const tick = () => {
         const video = videoRef.current;
@@ -315,13 +327,15 @@ export function QrImportDialog({ open, dict, onClose, onImport }: QrImportDialog
         }
         ctx.drawImage(img, 0, 0);
         const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        const hit = jsQR(imgData.data, imgData.width, imgData.height);
-        if (hit?.data) {
-          setPasteValue(hit.data);
-          tryDecodeRaw(hit.data);
-        } else {
-          setError(t.errInvalidQr);
-        }
+        void import("jsqr").then(({ default: jsQR }) => {
+          const hit = jsQR(imgData.data, imgData.width, imgData.height);
+          if (hit?.data) {
+            setPasteValue(hit.data);
+            tryDecodeRaw(hit.data);
+          } else {
+            setError(t.errInvalidQr);
+          }
+        });
       };
       img.onerror = () => setError(t.errInvalidQr);
       img.src = String(reader.result);

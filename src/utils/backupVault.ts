@@ -1,0 +1,181 @@
+import type { SaveProfileInput, VpnProfile, VpnProtocol } from "../types/vpn";
+
+const VALID_PROTOCOLS: VpnProtocol[] = [
+  "gp",
+  "anyconnect",
+  "fortinet",
+  "pulse",
+  "nc",
+  "f5",
+  "array",
+];
+
+export interface BackupProfileItem {
+  name: string;
+  server: string;
+  protocol: VpnProtocol;
+  useDirectGateway: boolean;
+  authGroup: string;
+  username: string;
+  password?: string;
+  serverCertPin: string;
+  notes: string;
+}
+
+interface EncryptedVaultEnvelope {
+  format: "gpclient-backup";
+  version: 1;
+  kdf: "pbkdf2-sha256";
+  iter: number;
+  salt: string;
+  iv: string;
+  ct: string;
+}
+
+interface DecryptedBackupPayload {
+  exportedAt: string;
+  profiles: BackupProfileItem[];
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(b64);
+  const out = new Uint8Array(new ArrayBuffer(binary.length));
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+async function deriveVaultKey(
+  passphrase: string,
+  salt: Uint8Array<ArrayBuffer>,
+  iterations: number
+): Promise<CryptoKey> {
+  const baseKey = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(passphrase),
+    "PBKDF2",
+    false,
+    ["deriveKey"]
+  );
+  return crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt, iterations, hash: "SHA-256" },
+    baseKey,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"]
+  );
+}
+
+export async function createEncryptedBackupFile(
+  profiles: VpnProfile[],
+  passwordsById: Record<string, string | null>,
+  passphrase: string
+): Promise<string> {
+  const iter = 200_000;
+  const salt = new Uint8Array(new ArrayBuffer(16));
+  const iv = new Uint8Array(new ArrayBuffer(12));
+  crypto.getRandomValues(salt);
+  crypto.getRandomValues(iv);
+
+  const payload: DecryptedBackupPayload = {
+    exportedAt: new Date().toISOString(),
+    profiles: profiles.map((p) => ({
+      name: p.name,
+      server: p.server,
+      protocol: p.protocol,
+      useDirectGateway: p.useDirectGateway,
+      authGroup: p.authGroup,
+      username: p.username,
+      password: passwordsById[p.id] ?? undefined,
+      serverCertPin: p.serverCertPin,
+      notes: p.notes,
+    })),
+  };
+
+  const key = await deriveVaultKey(passphrase, salt, iter);
+  const cipher = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv },
+    key,
+    new TextEncoder().encode(JSON.stringify(payload))
+  );
+
+  const envelope: EncryptedVaultEnvelope = {
+    format: "gpclient-backup",
+    version: 1,
+    kdf: "pbkdf2-sha256",
+    iter,
+    salt: bytesToBase64(salt),
+    iv: bytesToBase64(iv),
+    ct: bytesToBase64(new Uint8Array(cipher)),
+  };
+
+  return JSON.stringify(envelope, null, 2);
+}
+
+export async function decryptBackupFile(
+  rawText: string,
+  passphrase: string
+): Promise<SaveProfileInput[]> {
+  let envelope: Partial<EncryptedVaultEnvelope>;
+  try {
+    envelope = JSON.parse(rawText) as Partial<EncryptedVaultEnvelope>;
+  } catch {
+    throw new Error("INVALID_FILE");
+  }
+
+  if (
+    envelope.format !== "gpclient-backup" ||
+    envelope.version !== 1 ||
+    typeof envelope.salt !== "string" ||
+    typeof envelope.iv !== "string" ||
+    typeof envelope.ct !== "string"
+  ) {
+    throw new Error("INVALID_FILE");
+  }
+
+  const iter =
+    typeof envelope.iter === "number" && envelope.iter >= 50_000 && envelope.iter <= 600_000
+      ? envelope.iter
+      : 200_000;
+
+  let plainBytes: ArrayBuffer;
+  try {
+    const key = await deriveVaultKey(passphrase, base64ToBytes(envelope.salt), iter);
+    plainBytes = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: base64ToBytes(envelope.iv) },
+      key,
+      base64ToBytes(envelope.ct)
+    );
+  } catch {
+    throw new Error("WRONG_PASSPHRASE");
+  }
+
+  const payload = JSON.parse(new TextDecoder().decode(plainBytes)) as Partial<DecryptedBackupPayload>;
+  if (!Array.isArray(payload.profiles)) {
+    throw new Error("INVALID_FILE");
+  }
+
+  return payload.profiles
+    .filter((p) => p && typeof p.server === "string" && p.server.trim().length > 0)
+    .map((p) => ({
+      id: null,
+      name: (p.name && p.name.trim()) || p.server.trim(),
+      server: p.server.trim(),
+      protocol: VALID_PROTOCOLS.includes(p.protocol) ? p.protocol : "gp",
+      useDirectGateway: Boolean(p.useDirectGateway),
+      authGroup: typeof p.authGroup === "string" ? p.authGroup : "",
+      username: typeof p.username === "string" ? p.username : "",
+      password: typeof p.password === "string" ? p.password : "",
+      serverCertPin: typeof p.serverCertPin === "string" ? p.serverCertPin : "",
+      notes: typeof p.notes === "string" ? p.notes : "",
+    }));
+}

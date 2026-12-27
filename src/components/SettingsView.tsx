@@ -4,10 +4,12 @@ import type {
   AppSettings,
   EnvironmentInfo,
   HipPreviewReport,
+  InstalledAppInfo,
   LanguageCode,
   RouteId,
   ThemeMode,
   UpdateCheckResult,
+  UpdateProgressEvent,
   VpnProfile,
 } from "../types/vpn";
 import { AppSelect } from "./AppSelect";
@@ -32,13 +34,17 @@ interface SettingsViewProps {
   updateInfo: UpdateCheckResult | null;
   checkingUpdate: boolean;
   updateError: string | null;
+  updateProgress: UpdateProgressEvent | null;
+  biometricAvailable: boolean;
   setupHint: string | null;
   dict: Dictionary;
   onUpdateSettings: (next: AppSettings) => Promise<void>;
   onResetSettings: () => Promise<void>;
   onRevokePin: (profile: VpnProfile) => Promise<void>;
   onOpenLogs: () => void;
+  onOpenBackup: () => void;
   onCheckUpdates: () => Promise<void>;
+  onDownloadUpdate: () => Promise<void>;
   onRefreshEnv: () => Promise<void>;
   onLaunchSetup: () => Promise<void>;
 }
@@ -51,13 +57,17 @@ export function SettingsView({
   updateInfo,
   checkingUpdate,
   updateError,
+  updateProgress,
+  biometricAvailable,
   setupHint,
   dict,
   onUpdateSettings,
   onResetSettings,
   onRevokePin,
   onOpenLogs,
+  onOpenBackup,
   onCheckUpdates,
+  onDownloadUpdate,
   onRefreshEnv,
   onLaunchSetup,
 }: SettingsViewProps) {
@@ -65,6 +75,11 @@ export function SettingsView({
   const [tunablesOpen, setTunablesOpen] = useState(false);
   const [hipPreview, setHipPreview] = useState<HipPreviewReport | null>(null);
   const [resetMessage, setResetMessage] = useState<string | null>(null);
+  const [installedApps, setInstalledApps] = useState<InstalledAppInfo[]>([]);
+  const [appsLoading, setAppsLoading] = useState(false);
+  const [appFilter, setAppFilter] = useState("");
+  const [currentWifiSsid, setCurrentWifiSsid] = useState<string | null>(null);
+  const [newWifiInput, setNewWifiInput] = useState("");
 
   const clientVerDialogRef = useRef<HTMLDialogElement>(null);
   const tunablesDialogRef = useRef<HTMLDialogElement>(null);
@@ -143,6 +158,40 @@ export function SettingsView({
   };
 
   const isAndroid = envInfo?.os === "android";
+
+  useEffect(() => {
+    if (section !== "settings/connection") return;
+    void vpnApi.getCurrentWifiSsid().then(setCurrentWifiSsid).catch(() => setCurrentWifiSsid(null));
+    if (isAndroid && installedApps.length === 0) {
+      setAppsLoading(true);
+      void vpnApi
+        .listInstalledApps()
+        .then(setInstalledApps)
+        .finally(() => setAppsLoading(false));
+    }
+  }, [section, isAndroid, installedApps.length]);
+
+  const addTrustedWifi = (ssid: string) => {
+    const clean = ssid.trim();
+    if (!clean) return;
+    const existing = settings.trustedWifiSsids ?? [];
+    if (existing.some((x) => x.toLowerCase() === clean.toLowerCase())) return;
+    patch({ trustedWifiSsids: [...existing, clean] });
+  };
+
+  const removeTrustedWifi = (ssid: string) => {
+    const existing = settings.trustedWifiSsids ?? [];
+    patch({ trustedWifiSsids: existing.filter((x) => x !== ssid) });
+  };
+
+  const toggleSplitApp = (pkg: string) => {
+    const existing = settings.splitTunnelApps ?? [];
+    if (existing.includes(pkg)) {
+      patch({ splitTunnelApps: existing.filter((p) => p !== pkg) });
+    } else {
+      patch({ splitTunnelApps: [...existing, pkg] });
+    }
+  };
 
   const hasCustomTunables =
     Boolean(settings.customHostname) ||
@@ -385,51 +434,55 @@ export function SettingsView({
             </div>
           </section>
 
-          {!isAndroid && (
-            <section className="section-block">
-              <h2 className="section-heading">{dict.settings.connection.transportGroup}</h2>
-              <div className="setting-group">
-                <div className="setting-row">
-                  <div className="setting-copy">
-                    <label htmlFor="sel-gw-ip" className="setting-title">
-                      {dict.settings.connection.gatewayIpPrefTitle}
-                    </label>
-                    <span className="setting-desc">{dict.settings.connection.gatewayIpPrefDesc}</span>
+          <section className="section-block">
+            <h2 className="section-heading">{dict.settings.connection.transportGroup}</h2>
+            <div className="setting-group">
+              {!isAndroid && (
+                <>
+                  <div className="setting-row">
+                    <div className="setting-copy">
+                      <label htmlFor="sel-gw-ip" className="setting-title">
+                        {dict.settings.connection.gatewayIpPrefTitle}
+                      </label>
+                      <span className="setting-desc">{dict.settings.connection.gatewayIpPrefDesc}</span>
+                    </div>
+                    <div className="setting-control">
+                      <AppSelect<AppSettings["gatewayIpPreference"]>
+                        id="sel-gw-ip"
+                        value={settings.gatewayIpPreference}
+                        onChange={(v) => patch({ gatewayIpPreference: v })}
+                        options={[
+                          { value: "auto", label: dict.common.automatic },
+                          { value: "ipv4", label: "IPv4" },
+                          { value: "ipv6", label: "IPv6" },
+                        ]}
+                      />
+                    </div>
                   </div>
-                  <div className="setting-control">
-                    <AppSelect<AppSettings["gatewayIpPreference"]>
-                      id="sel-gw-ip"
-                      value={settings.gatewayIpPreference}
-                      onChange={(v) => patch({ gatewayIpPreference: v })}
-                      options={[
-                        { value: "auto", label: dict.common.automatic },
-                        { value: "ipv4", label: "IPv4" },
-                        { value: "ipv6", label: "IPv6" },
-                      ]}
-                    />
-                  </div>
-                </div>
 
-                <SwitchRow
-                  id="sw-ipv4-only"
-                  title={dict.settings.connection.ipv4OnlyTitle}
-                  description={dict.settings.connection.ipv4OnlyDesc}
-                  checked={settings.ipv4OnlyTunnel}
-                  onLabel={dict.common.on}
-                  offLabel={dict.common.off}
-                  onChange={(v) => patch({ ipv4OnlyTunnel: v })}
-                />
+                  <SwitchRow
+                    id="sw-ipv4-only"
+                    title={dict.settings.connection.ipv4OnlyTitle}
+                    description={dict.settings.connection.ipv4OnlyDesc}
+                    checked={settings.ipv4OnlyTunnel}
+                    onLabel={dict.common.on}
+                    offLabel={dict.common.off}
+                    onChange={(v) => patch({ ipv4OnlyTunnel: v })}
+                  />
+                </>
+              )}
 
-                <SwitchRow
-                  id="sw-force-tcp"
-                  title={dict.settings.connection.forceTcpTitle}
-                  description={dict.settings.connection.forceTcpDesc}
-                  checked={settings.forceTcpTransport}
-                  onLabel={dict.common.on}
-                  offLabel={dict.common.off}
-                  onChange={(v) => patch({ forceTcpTransport: v })}
-                />
+              <SwitchRow
+                id="sw-force-tcp"
+                title={dict.settings.connection.forceTcpTitle}
+                description={dict.settings.connection.forceTcpDesc}
+                checked={settings.forceTcpTransport}
+                onLabel={dict.common.on}
+                offLabel={dict.common.off}
+                onChange={(v) => patch({ forceTcpTransport: v })}
+              />
 
+              {!isAndroid && (
                 <SwitchRow
                   id="sw-disable-xmlpost"
                   title={dict.settings.connection.disableXmlPostTitle}
@@ -439,9 +492,183 @@ export function SettingsView({
                   offLabel={dict.common.off}
                   onChange={(v) => patch({ disableXmlPost: v })}
                 />
+              )}
+            </div>
+          </section>
+
+          {isAndroid && (
+            <section className="section-block">
+              <h2 className="section-heading">{dict.settings.connection.splitTunnelGroup}</h2>
+              <div className="setting-group">
+                <div className="setting-row">
+                  <div className="setting-copy">
+                    <span className="setting-title">{dict.settings.connection.splitTunnelModeTitle}</span>
+                    <span className="setting-desc">{dict.settings.connection.splitTunnelModeDesc}</span>
+                  </div>
+                  <div className="setting-control">
+                    <SegmentedControl<AppSettings["splitTunnelMode"]>
+                      ariaLabel={dict.settings.connection.splitTunnelModeTitle}
+                      value={settings.splitTunnelMode ?? "all"}
+                      onChange={(v) => patch({ splitTunnelMode: v })}
+                      options={[
+                        { value: "all", label: dict.settings.connection.splitModeAll },
+                        { value: "exclude", label: dict.settings.connection.splitModeExclude },
+                        { value: "include", label: dict.settings.connection.splitModeInclude },
+                      ]}
+                    />
+                  </div>
+                </div>
+
+                {(settings.splitTunnelMode === "exclude" || settings.splitTunnelMode === "include") && (
+                  <div className="setting-row setting-row-stack">
+                    <div className="field-label-row" style={{ width: "100%" }}>
+                      <input
+                        type="search"
+                        aria-label={dict.settings.connection.splitAppsSearchPlaceholder}
+                        className="text-input"
+                        style={{ flex: "1 1 auto" }}
+                        value={appFilter}
+                        onChange={(e) => setAppFilter(e.target.value)}
+                        placeholder={dict.settings.connection.splitAppsSearchPlaceholder}
+                      />
+                      <span className="tag saved">
+                        {dict.settings.connection.splitAppsSelectedCount.replace(
+                          "{count}",
+                          String((settings.splitTunnelApps ?? []).length)
+                        )}
+                      </span>
+                    </div>
+                    {appsLoading ? (
+                      <span className="setting-desc">{dict.settings.connection.splitAppsLoading}</span>
+                    ) : (
+                      <div className="app-picker-list" role="list">
+                        {installedApps
+                          .filter((a) => {
+                            const q = appFilter.trim().toLowerCase();
+                            return (
+                              !q ||
+                              a.label.toLowerCase().includes(q) ||
+                              a.packageName.toLowerCase().includes(q)
+                            );
+                          })
+                          .map((app) => {
+                            const checked = (settings.splitTunnelApps ?? []).includes(app.packageName);
+                            return (
+                              <label key={app.packageName} className="app-picker-item">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => toggleSplitApp(app.packageName)}
+                                />
+                                <span className="setting-copy">
+                                  <span className="setting-title">{app.label}</span>
+                                  <span className="setting-mono">{app.packageName}</span>
+                                </span>
+                              </label>
+                            );
+                          })}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             </section>
           )}
+
+          <section className="section-block">
+            <h2 className="section-heading">{dict.settings.connection.trustedWifiGroup}</h2>
+            <div className="setting-group">
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <label htmlFor="sel-wifi-action" className="setting-title">
+                    {dict.settings.connection.trustedWifiActionTitle}
+                  </label>
+                  <span className="setting-desc">{dict.settings.connection.trustedWifiActionDesc}</span>
+                </div>
+                <div className="setting-control">
+                  <AppSelect<AppSettings["trustedWifiAction"]>
+                    id="sel-wifi-action"
+                    value={settings.trustedWifiAction ?? "none"}
+                    onChange={(v) => patch({ trustedWifiAction: v })}
+                    options={[
+                      { value: "none", label: dict.settings.connection.wifiActionNone },
+                      { value: "disconnect", label: dict.settings.connection.wifiActionDisconnect },
+                      { value: "auto_connect_untrusted", label: dict.settings.connection.wifiActionAutoConnect },
+                    ]}
+                  />
+                </div>
+              </div>
+
+              <div className="setting-row setting-row-stack">
+                <div className="banner-actions" style={{ width: "100%", justifyContent: "space-between" }}>
+                  <span className="setting-desc">
+                    {dict.settings.connection.trustedWifiCurrentLabel}:{" "}
+                    <strong className="mono">
+                      {currentWifiSsid || dict.settings.connection.trustedWifiUnknown}
+                    </strong>
+                  </span>
+                  {currentWifiSsid && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => addTrustedWifi(currentWifiSsid)}
+                    >
+                      + {dict.settings.connection.trustedWifiAddCurrentBtn}
+                    </button>
+                  )}
+                </div>
+
+                <div className="banner-actions" style={{ width: "100%" }}>
+                  <input
+                    type="text"
+                    aria-label={dict.settings.connection.trustedWifiInputPlaceholder}
+                    className="text-input"
+                    style={{ flex: "1 1 200px" }}
+                    value={newWifiInput}
+                    onChange={(e) => setNewWifiInput(e.target.value)}
+                    placeholder={dict.settings.connection.trustedWifiInputPlaceholder}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        addTrustedWifi(newWifiInput);
+                        setNewWifiInput("");
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      addTrustedWifi(newWifiInput);
+                      setNewWifiInput("");
+                    }}
+                  >
+                    {dict.common.add}
+                  </button>
+                </div>
+
+                {(settings.trustedWifiSsids ?? []).length === 0 ? (
+                  <span className="setting-desc">{dict.settings.connection.trustedWifiEmpty}</span>
+                ) : (
+                  <div className="wifi-chips">
+                    {(settings.trustedWifiSsids ?? []).map((ssid) => (
+                      <span key={ssid} className="wifi-chip">
+                        <span className="mono">{ssid}</span>
+                        <button
+                          type="button"
+                          className="wifi-chip-remove"
+                          aria-label={`${dict.common.delete} ${ssid}`}
+                          onClick={() => removeTrustedWifi(ssid)}
+                        >
+                          <IconClose size={12} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </section>
 
           <section className="section-block">
             <h2 className="section-heading">{dict.settings.connection.openconnectGroup}</h2>
@@ -619,6 +846,24 @@ export function SettingsView({
                   onLabel={dict.common.on}
                   offLabel={dict.common.off}
                   onChange={(v) => patch({ autoReadSmsOtp: v })}
+                />
+              )}
+
+              {biometricAvailable && (
+                <SwitchRow
+                  id="sw-biometric-lock"
+                  title={dict.settings.auth.biometricLockTitle}
+                  description={dict.settings.auth.biometricLockDesc}
+                  checked={Boolean(settings.biometricLock)}
+                  onLabel={dict.common.on}
+                  offLabel={dict.common.off}
+                  onChange={async (v) => {
+                    const ok = await vpnApi.authenticateBiometric(
+                      dict.settings.auth.biometricLockTitle,
+                      dict.settings.auth.biometricLockDesc
+                    );
+                    if (ok) patch({ biometricLock: v });
+                  }}
                 />
               )}
 
@@ -878,6 +1123,18 @@ export function SettingsView({
             <div className="setting-group">
               <div className="setting-row setting-row-inline">
                 <div className="setting-copy">
+                  <span className="setting-title">{dict.settings.diagnostics.backupTitle}</span>
+                  <span className="setting-desc">{dict.settings.diagnostics.backupDesc}</span>
+                </div>
+                <div className="setting-control setting-control-inline">
+                  <button type="button" className="btn" onClick={onOpenBackup}>
+                    {dict.settings.diagnostics.backupBtn}
+                  </button>
+                </div>
+              </div>
+
+              <div className="setting-row setting-row-inline">
+                <div className="setting-copy">
                   <span className="setting-title">{dict.settings.diagnostics.resetTitle}</span>
                   <span className="setting-desc">{dict.settings.diagnostics.resetDesc}</span>
                 </div>
@@ -931,14 +1188,37 @@ export function SettingsView({
                           updateInfo.latestVersion
                         )}
                       </span>
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        onClick={() => void vpnApi.openExternalUrl(updateInfo.releaseUrl)}
-                      >
-                        <IconDownload size={14} />
-                        <span>{dict.settings.about.downloadUpdateBtn}</span>
-                      </button>
+                      {!isAndroid && updateInfo.assetDownloadUrl ? (
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          disabled={Boolean(updateProgress && updateProgress.stage !== "done")}
+                          onClick={() => void onDownloadUpdate()}
+                        >
+                          <IconDownload size={14} />
+                          <span>
+                            {updateProgress && updateProgress.stage === "downloading"
+                              ? dict.settings.about.downloadingUpdate.replace(
+                                  "{pct}",
+                                  String(updateProgress.percent)
+                                )
+                              : updateProgress && updateProgress.stage === "verifying"
+                              ? dict.settings.about.verifyingUpdate
+                              : updateProgress && updateProgress.stage === "launching"
+                              ? dict.settings.about.launchingUpdate
+                              : dict.settings.about.installUpdateBtn}
+                          </span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          onClick={() => void vpnApi.openExternalUrl(updateInfo.releaseUrl)}
+                        >
+                          <IconDownload size={14} />
+                          <span>{dict.settings.about.downloadUpdateBtn}</span>
+                        </button>
+                      )}
                     </>
                   ) : (
                     <span className="tag saved">

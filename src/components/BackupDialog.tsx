@@ -1,0 +1,293 @@
+import { useEffect, useRef, useState } from "react";
+import type { Dictionary } from "../i18n";
+import { vpnApi } from "../services/tauriApi";
+import type { SaveProfileInput, VpnProfile } from "../types/vpn";
+import { createEncryptedBackupFile, decryptBackupFile } from "../utils/backupVault";
+import { IconClose, IconDownload, IconEye, IconEyeOff } from "./Icons";
+
+interface BackupDialogProps {
+  open: boolean;
+  profiles: VpnProfile[];
+  biometricRequired: boolean;
+  dict: Dictionary;
+  onClose: () => void;
+  onRestoreProfiles: (inputs: SaveProfileInput[]) => Promise<number>;
+}
+
+export function BackupDialog({
+  open,
+  profiles,
+  biometricRequired,
+  dict,
+  onClose,
+  onRestoreProfiles,
+}: BackupDialogProps) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  const [mode, setMode] = useState<"export" | "import">("export");
+  const [passphrase, setPassphrase] = useState("");
+  const [showPass, setShowPass] = useState(false);
+  const [includePasswords, setIncludePasswords] = useState(true);
+  const [importFileText, setImportFileText] = useState("");
+  const [importFileName, setImportFileName] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const dlg = dialogRef.current;
+    if (!dlg) return;
+    if (open && !dlg.open) {
+      setMode("export");
+      setPassphrase("");
+      setShowPass(false);
+      setIncludePasswords(true);
+      setImportFileText("");
+      setImportFileName("");
+      setBusy(false);
+      setStatusMsg(null);
+      setError(null);
+      dlg.showModal();
+    }
+    if (!open && dlg.open) {
+      dlg.close();
+    }
+  }, [open]);
+
+  const t = dict.backupDialog;
+
+  const handleExport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setStatusMsg(null);
+    if (profiles.length === 0) {
+      setError(t.errNoProfiles);
+      return;
+    }
+    if (passphrase.trim().length < 6) {
+      setError(t.errPassphraseShort);
+      return;
+    }
+    setBusy(true);
+    try {
+      const passwordsById: Record<string, string | null> = {};
+      if (includePasswords) {
+        if (biometricRequired) {
+          const ok = await vpnApi.authenticateBiometric(t.title, t.exportDesc);
+          if (!ok) {
+            setError(t.errBiometricDenied);
+            setBusy(false);
+            return;
+          }
+        }
+        for (const p of profiles) {
+          if (p.hasSavedPassword) {
+            passwordsById[p.id] = await vpnApi.getProfilePasswordForExport(p.id);
+          }
+        }
+      }
+      const encryptedJson = await createEncryptedBackupFile(
+        profiles,
+        passwordsById,
+        passphrase
+      );
+      const blob = new Blob([encryptedJson], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const dateStamp = new Date().toISOString().slice(0, 10);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `gpclient-backup-${dateStamp}.gpclient`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setStatusMsg(t.exportDone.replace("{count}", String(profiles.length)));
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePickFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    e.target.value = "";
+    if (!f) return;
+    setImportFileName(f.name);
+    setError(null);
+    setStatusMsg(null);
+    const reader = new FileReader();
+    reader.onload = () => setImportFileText(String(reader.result || ""));
+    reader.readAsText(f);
+  };
+
+  const handleImport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setStatusMsg(null);
+    if (!importFileText) {
+      setError(t.errNoFile);
+      return;
+    }
+    if (!passphrase.trim()) {
+      setError(t.errPassphraseShort);
+      return;
+    }
+    setBusy(true);
+    try {
+      const restored = await decryptBackupFile(importFileText, passphrase);
+      const count = await onRestoreProfiles(restored);
+      setStatusMsg(t.importDone.replace("{count}", String(count)));
+    } catch (err) {
+      const code = err instanceof Error ? err.message : String(err);
+      if (code === "WRONG_PASSPHRASE") {
+        setError(t.errWrongPassphrase);
+      } else {
+        setError(t.errInvalidFile);
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="app-dialog"
+      onCancel={(e) => {
+        e.preventDefault();
+        onClose();
+      }}
+    >
+      <form onSubmit={mode === "export" ? handleExport : handleImport} noValidate>
+        <div className="dialog-header">
+          <h2 className="dialog-title">{t.title}</h2>
+          <button
+            type="button"
+            className="btn btn-ghost btn-icon"
+            onClick={onClose}
+            aria-label={dict.common.close}
+          >
+            <IconClose />
+          </button>
+        </div>
+
+        <div className="dialog-body">
+          <div className="segmented" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === "export"}
+              className={`segmented-btn ${mode === "export" ? "active" : ""}`}
+              onClick={() => {
+                setMode("export");
+                setError(null);
+                setStatusMsg(null);
+              }}
+            >
+              {t.exportTab}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === "import"}
+              className={`segmented-btn ${mode === "import" ? "active" : ""}`}
+              onClick={() => {
+                setMode("import");
+                setError(null);
+                setStatusMsg(null);
+              }}
+            >
+              {t.importTab}
+            </button>
+          </div>
+
+          <p className="setting-desc" style={{ margin: 0 }}>
+            {mode === "export" ? t.exportDesc : t.importDesc}
+          </p>
+
+          {error && (
+            <div className="notice-banner error" role="alert">
+              {error}
+            </div>
+          )}
+          {statusMsg && (
+            <div className="notice-banner" role="status">
+              {statusMsg}
+            </div>
+          )}
+
+          {mode === "import" && (
+            <div className="field">
+              <button
+                type="button"
+                className="btn"
+                onClick={() => fileRef.current?.click()}
+              >
+                {importFileName || t.pickBackupBtn}
+              </button>
+              <input
+                ref={fileRef}
+                type="file"
+                accept=".gpclient,.json,application/json"
+                style={{ display: "none" }}
+                onChange={handlePickFile}
+              />
+            </div>
+          )}
+
+          {mode === "export" && (
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={includePasswords}
+                onChange={(e) => setIncludePasswords(e.target.checked)}
+              />
+              <span>
+                <span className="setting-title" style={{ display: "block" }}>
+                  {t.includePasswordsLabel}
+                </span>
+                <span className="setting-desc">{t.includePasswordsHelp}</span>
+              </span>
+            </label>
+          )}
+
+          <div className="field">
+            <label htmlFor="inp-backup-pass">{t.passphraseLabel}</label>
+            <div className="password-input-wrap">
+              <input
+                id="inp-backup-pass"
+                type={showPass ? "text" : "password"}
+                className="text-input has-trailing-btn"
+                value={passphrase}
+                onChange={(e) => setPassphrase(e.target.value)}
+                placeholder={t.passphrasePlaceholder}
+                autoComplete="new-password"
+              />
+              <button
+                type="button"
+                className="input-trailing-btn"
+                aria-label={showPass ? dict.common.hidePassword : dict.common.showPassword}
+                aria-pressed={showPass}
+                onClick={() => setShowPass((p) => !p)}
+              >
+                {showPass ? <IconEyeOff /> : <IconEye />}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div className="dialog-footer">
+          <button type="button" className="btn" onClick={onClose}>
+            {dict.common.close}
+          </button>
+          <button type="submit" className="btn btn-primary" disabled={busy}>
+            <IconDownload size={14} />
+            <span>{mode === "export" ? t.exportBtn : t.importBtn}</span>
+          </button>
+        </div>
+      </form>
+    </dialog>
+  );
+}

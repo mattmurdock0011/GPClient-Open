@@ -14,6 +14,7 @@ export type VpnState =
   | "waiting_for_sms"
   | "verifying_sms"
   | "waiting_for_gateway_selection"
+  | "waiting_for_saml"
   | "connected"
   | "disconnecting"
   | "error";
@@ -77,6 +78,10 @@ export interface AppSettings {
   reconnectTimeout: number;
   mtu: number | null;
   dpdInterval: number | null;
+  splitTunnelMode: "all" | "exclude" | "include";
+  splitTunnelApps: string[];
+  trustedWifiSsids: string[];
+  trustedWifiAction: "none" | "disconnect" | "auto_connect_untrusted";
 
   hipEnabled: boolean;
   hipGenerationMode: "auto" | "custom_script";
@@ -88,6 +93,7 @@ export interface AppSettings {
   rememberPasswords: boolean;
   rememberSessionCookies: boolean;
   autoReadSmsOtp: boolean;
+  biometricLock: boolean;
   useSystemBrowser: boolean;
   browser: "auto" | "edge" | "chrome" | "firefox" | "safari";
   clientCertEnabled: boolean;
@@ -120,6 +126,11 @@ export interface VpnStatusSnapshot {
   pendingCertServer: string | null;
   pendingCertPin: string | null;
   pendingGateways: GatewayOption[];
+  pendingSamlUrl?: string | null;
+  rxBytes?: number;
+  txBytes?: number;
+  rxBps?: number;
+  txBps?: number;
 }
 
 export interface LogEntry {
@@ -155,6 +166,22 @@ export interface UpdateCheckResult {
   releaseUrl: string;
   publishedAt: string | null;
   releaseNotes: string;
+  assetName?: string | null;
+  assetDownloadUrl?: string | null;
+  assetSizeBytes?: number | null;
+  assetSha256?: string | null;
+}
+
+export interface InstalledAppInfo {
+  packageName: string;
+  label: string;
+}
+
+export interface UpdateProgressEvent {
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  stage: "downloading" | "verifying" | "launching" | "done";
 }
 
 export type RouteId =

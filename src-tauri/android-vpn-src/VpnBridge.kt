@@ -4,11 +4,17 @@ import android.app.Activity
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.VpnService
+import android.net.wifi.WifiInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.service.quicksettings.TileService
 import android.util.Log
 import androidx.core.content.ContextCompat
+import org.json.JSONArray
+import org.json.JSONObject
 import java.lang.ref.WeakReference
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -114,6 +120,61 @@ object VpnBridge {
     }
 
     @JvmStatic
+    fun listInstalledApps(context: Context): String {
+        return try {
+            val pm = context.packageManager
+            val launcherIntent = Intent(Intent.ACTION_MAIN, null).apply {
+                addCategory(Intent.CATEGORY_LAUNCHER)
+            }
+            val resolved = pm.queryIntentActivities(launcherIntent, 0)
+            val seen = HashMap<String, String>()
+            val ownPkg = context.packageName
+            for (info in resolved) {
+                val pkg = info.activityInfo?.packageName ?: continue
+                if (pkg == ownPkg || seen.containsKey(pkg)) continue
+                val label = info.loadLabel(pm)?.toString()?.trim().orEmpty().ifEmpty { pkg }
+                seen[pkg] = label
+            }
+            val sorted = seen.entries.sortedBy { it.value.lowercase() }
+            val arr = JSONArray()
+            for ((pkg, label) in sorted) {
+                arr.put(JSONObject().put("packageName", pkg).put("label", label))
+            }
+            arr.toString()
+        } catch (e: Throwable) {
+            Log.w(TAG, "listInstalledApps failed: ${e.message}")
+            "[]"
+        }
+    }
+
+    @JvmStatic
+    fun getCurrentWifiSsid(context: Context): String {
+        return try {
+            val appCtx = context.applicationContext
+            val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val active = cm?.activeNetwork
+            val caps = if (active != null) cm.getNetworkCapabilities(active) else null
+            if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                return ""
+            }
+            val rawSsid: String? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                (caps.transportInfo as? WifiInfo)?.ssid
+            } else {
+                @Suppress("DEPRECATION")
+                (appCtx.getSystemService(Context.WIFI_SERVICE) as? WifiManager)?.connectionInfo?.ssid
+            }
+            val cleaned = rawSsid?.trim()?.trim('"').orEmpty()
+            if (cleaned.isEmpty() || cleaned.equals("<unknown ssid>", ignoreCase = true)) {
+                ""
+            } else {
+                cleaned
+            }
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    @JvmStatic
     fun establishTunnel(
         context: Context,
         ip: String,
@@ -121,7 +182,9 @@ object VpnBridge {
         dnsCsv: String,
         includeRoutesCsv: String,
         excludeRoutesCsv: String,
-        serverName: String
+        serverName: String,
+        splitMode: String,
+        splitAppsCsv: String
     ): Int {
         return try {
             val prepareIntent = VpnService.prepare(context)
@@ -158,6 +221,8 @@ object VpnBridge {
                 putExtra(GpVpnService.EXTRA_INCLUDE_ROUTES, includeRoutesCsv)
                 putExtra(GpVpnService.EXTRA_EXCLUDE_ROUTES, excludeRoutesCsv)
                 putExtra(GpVpnService.EXTRA_SERVER, serverName)
+                putExtra(GpVpnService.EXTRA_SPLIT_MODE, splitMode)
+                putExtra(GpVpnService.EXTRA_SPLIT_APPS, splitAppsCsv)
             }
             ContextCompat.startForegroundService(context, svcIntent)
 

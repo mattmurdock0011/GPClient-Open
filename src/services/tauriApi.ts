@@ -2,10 +2,12 @@ import type {
   AppSettings,
   EnvironmentInfo,
   HipPreviewReport,
+  InstalledAppInfo,
   LogEntry,
   PersistedStore,
   SaveProfileInput,
   UpdateCheckResult,
+  UpdateProgressEvent,
   VpnStatusSnapshot,
 } from "../types/vpn";
 
@@ -43,6 +45,10 @@ const previewSettings: AppSettings = {
   reconnectTimeout: 300,
   mtu: null,
   dpdInterval: null,
+  splitTunnelMode: "all",
+  splitTunnelApps: [],
+  trustedWifiSsids: [],
+  trustedWifiAction: "none",
   hipEnabled: false,
   hipGenerationMode: "auto",
   hipScriptPath: "",
@@ -52,6 +58,7 @@ const previewSettings: AppSettings = {
   rememberPasswords: true,
   rememberSessionCookies: true,
   autoReadSmsOtp: true,
+  biometricLock: false,
   useSystemBrowser: false,
   browser: "auto",
   clientCertEnabled: false,
@@ -151,7 +158,7 @@ export const vpnApi = {
       {
         os: "windows",
         arch: "x86_64",
-        appVersion: "1.0.4",
+        appVersion: "1.1.0",
         openconnectPath: "C:\\Program Files\\OpenConnect\\openconnect.exe",
         openconnectAvailable: true,
         openconnectVersion: "OpenConnect version v9.12 (Browser Preview)",
@@ -394,7 +401,7 @@ export const vpnApi = {
     return {
       os: "windows",
       arch: "x86_64",
-      appVersion: "1.0.4",
+      appVersion: "1.1.0",
       openconnectPath: "C:\\Program Files\\OpenConnect\\openconnect.exe",
       openconnectAvailable: true,
       openconnectVersion: "OpenConnect version v9.12 (Browser Preview)",
@@ -410,12 +417,73 @@ export const vpnApi = {
     }
     return {
       updateAvailable: false,
-      currentVersion: "1.0.4",
-      latestVersion: "1.0.4",
+      currentVersion: "1.1.0",
+      latestVersion: "1.1.0",
       releaseUrl: "https://github.com/mattmurdock0011/GPClient-Open/releases/latest",
       publishedAt: null,
       releaseNotes: "",
+      assetName: null,
+      assetDownloadUrl: null,
+      assetSizeBytes: null,
+      assetSha256: null,
     };
+  },
+
+  async downloadAndLaunchUpdate(
+    url: string,
+    filename: string,
+    expectedSha256?: string | null
+  ): Promise<string> {
+    if (isTauriRuntime()) {
+      return invokeTauri("download_and_launch_update", {
+        url,
+        filename,
+        expectedSha256: expectedSha256 ?? null,
+      });
+    }
+    return filename;
+  },
+
+  async submitSamlCookie(preloginCookie: string, username?: string | null): Promise<void> {
+    if (isTauriRuntime()) {
+      return invokeTauri("submit_saml_cookie", {
+        preloginCookie,
+        username: username ?? null,
+      });
+    }
+  },
+
+  async listInstalledApps(): Promise<InstalledAppInfo[]> {
+    if (isTauriRuntime()) {
+      return invokeTauri("list_installed_apps");
+    }
+    return [
+      { packageName: "com.android.chrome", label: "Google Chrome" },
+      { packageName: "com.whatsapp", label: "WhatsApp" },
+      { packageName: "com.spotify.music", label: "Spotify" },
+      { packageName: "com.microsoft.rdc.androidx", label: "Windows App (RDP)" },
+    ];
+  },
+
+  async checkBiometricAvailable(): Promise<boolean> {
+    if (isTauriRuntime()) {
+      return invokeTauri("check_biometric_available");
+    }
+    return false;
+  },
+
+  async authenticateBiometric(title: string, subtitle: string): Promise<boolean> {
+    if (isTauriRuntime()) {
+      return invokeTauri("authenticate_biometric", { title, subtitle });
+    }
+    return true;
+  },
+
+  async getCurrentWifiSsid(): Promise<string | null> {
+    if (isTauriRuntime()) {
+      return invokeTauri("get_current_wifi_ssid");
+    }
+    return "Office-WiFi-5G";
   },
 
   async getProfilePasswordForExport(profileId: string): Promise<string | null> {
@@ -455,7 +523,8 @@ export const vpnApi = {
     onLog: (l: LogEntry) => void,
     onStore?: (store: PersistedStore) => void,
     onSmsOtp?: (code: string) => void,
-    onQuickConnect?: () => void
+    onQuickConnect?: () => void,
+    onUpdateProgress?: (progress: UpdateProgressEvent) => void
   ): Promise<() => void> {
     if (isTauriRuntime()) {
       const { listen } = await import("@tauri-apps/api/event");
@@ -470,12 +539,18 @@ export const vpnApi = {
       const unQuick = onQuickConnect
         ? await listen<boolean>("vpn://quick-connect", () => onQuickConnect())
         : null;
+      const unUpd = onUpdateProgress
+        ? await listen<UpdateProgressEvent>("vpn://update-progress", (e) =>
+            onUpdateProgress(e.payload)
+          )
+        : null;
       return () => {
         unState();
         unLog();
         unStore?.();
         unSms?.();
         unQuick?.();
+        unUpd?.();
       };
     }
     previewStateListeners.add(onState);

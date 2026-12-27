@@ -10,6 +10,7 @@ import type {
   SaveProfileInput,
   ThemeMode,
   UpdateCheckResult,
+  UpdateProgressEvent,
   VpnProfile,
   VpnStatusSnapshot,
 } from "./types/vpn";
@@ -18,6 +19,7 @@ import { SettingsView } from "./components/SettingsView";
 import { ProfileDialog } from "./components/ProfileDialog";
 import { LogsDialog } from "./components/LogsDialog";
 import { QrImportDialog, QrShareDialog } from "./components/QrTransferDialogs";
+import { BackupDialog } from "./components/BackupDialog";
 import {
   BrandMark,
   IconArrowLeft,
@@ -92,10 +94,14 @@ export function App() {
   const [logsDialogOpen, setLogsDialogOpen] = useState(false);
   const [qrShareProfile, setQrShareProfile] = useState<VpnProfile | null>(null);
   const [qrImportOpen, setQrImportOpen] = useState(false);
+  const [backupDialogOpen, setBackupDialogOpen] = useState(false);
   const [receivedSmsOtp, setReceivedSmsOtp] = useState<{ code: string; seq: number } | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [biometricAvailable, setBiometricAvailable] = useState(false);
+  const [appLocked, setAppLocked] = useState(false);
   const [setupHint, setSetupHint] = useState<string | null>(null);
 
   const latestStoreRef = useRef<PersistedStore | null>(null);
@@ -119,11 +125,24 @@ export function App() {
       try {
         const [initialStore, initialStatus, info] = await vpnApi.getInitialState();
         const existingLogs = await vpnApi.getLogs();
+        const bioAvail = await vpnApi.checkBiometricAvailable().catch(() => false);
         if (!active) return;
         setStore(initialStore);
         setStatus(initialStatus);
         setEnvInfo(info);
         setLogs(existingLogs);
+        setBiometricAvailable(bioAvail);
+        if (bioAvail && initialStore.settings.biometricLock) {
+          setAppLocked(true);
+          void vpnApi
+            .authenticateBiometric(
+              getDictionary(initialStore.settings.language).connect.biometricLockedTitle,
+              getDictionary(initialStore.settings.language).connect.biometricLockedDesc
+            )
+            .then((ok) => {
+              if (active && ok) setAppLocked(false);
+            });
+        }
 
         if (initialStore.settings.checkUpdatesAuto) {
           void vpnApi
@@ -145,7 +164,8 @@ export function App() {
             if (
               nextStatus.state === "waiting_for_sms" ||
               nextStatus.state === "waiting_for_cert_approval" ||
-              nextStatus.state === "waiting_for_gateway_selection"
+              nextStatus.state === "waiting_for_gateway_selection" ||
+              nextStatus.state === "waiting_for_saml"
             ) {
               window.location.hash = "#/connect";
             }
@@ -169,6 +189,9 @@ export function App() {
               window.location.hash = "#/connect";
               void vpnApi.connectVpn(target.id);
             }
+          },
+          (prog) => {
+            setUpdateProgress(prog);
           }
         );
       } catch (err) {
@@ -272,6 +295,7 @@ export function App() {
   const handleCheckUpdates = async () => {
     setCheckingUpdate(true);
     setUpdateError(null);
+    setUpdateProgress(null);
     try {
       const res = await vpnApi.checkForUpdates();
       setUpdateInfo(res);
@@ -280,6 +304,33 @@ export function App() {
     } finally {
       setCheckingUpdate(false);
     }
+  };
+
+  const handleDownloadUpdate = async () => {
+    if (!updateInfo?.assetDownloadUrl || !updateInfo?.assetName) return;
+    setUpdateError(null);
+    setUpdateProgress({ downloadedBytes: 0, totalBytes: updateInfo.assetSizeBytes ?? 0, percent: 0, stage: "downloading" });
+    try {
+      await vpnApi.downloadAndLaunchUpdate(
+        updateInfo.assetDownloadUrl,
+        updateInfo.assetName,
+        updateInfo.assetSha256
+      );
+    } catch (err) {
+      setUpdateError(String(err));
+      setUpdateProgress(null);
+    }
+  };
+
+  const handleRestoreProfiles = async (inputs: SaveProfileInput[]): Promise<number> => {
+    let added = 0;
+    let latest = store;
+    for (const item of inputs) {
+      latest = await vpnApi.saveProfile(item);
+      added += 1;
+    }
+    if (latest) setStore(latest);
+    return added;
   };
 
   const handleRefreshEnv = async () => {
@@ -419,6 +470,34 @@ export function App() {
     );
   }
 
+  if (appLocked) {
+    return (
+      <main className="main-viewport lock-screen">
+        <div className="lock-card">
+          <BrandMark size={54} />
+          <h1 className="status-title">{dict.connect.biometricLockedTitle}</h1>
+          <p className="setting-desc" style={{ margin: 0 }}>
+            {dict.connect.biometricLockedDesc}
+          </p>
+          <button
+            type="button"
+            className="btn btn-primary btn-lg"
+            onClick={async () => {
+              const ok = await vpnApi.authenticateBiometric(
+                dict.connect.biometricLockedTitle,
+                dict.connect.biometricLockedDesc
+              );
+              if (ok) setAppLocked(false);
+            }}
+          >
+            <IconLock size={16} />
+            <span>{dict.connect.biometricUnlockBtn}</span>
+          </button>
+        </div>
+      </main>
+    );
+  }
+
   return (
     <div className="app-shell">
       {/* Desktop Left-Rail Sidebar (> 720px) */}
@@ -518,6 +597,8 @@ export function App() {
             onConnect={handleConnect}
             onDisconnect={() => vpnApi.disconnectVpn()}
             onSubmitSms={(code) => vpnApi.submitSmsCode(code)}
+            onSubmitSaml={(cookie) => vpnApi.submitSamlCookie(cookie)}
+            onOpenExternalUrl={(url) => vpnApi.openExternalUrl(url)}
             onSelectGateway={(gw) => vpnApi.selectGateway(gw)}
             onRespondCert={(accept, savePin, pin) =>
               vpnApi.respondCertApproval(accept, savePin, pin)
@@ -577,13 +658,17 @@ export function App() {
             updateInfo={updateInfo}
             checkingUpdate={checkingUpdate}
             updateError={updateError}
+            updateProgress={updateProgress}
+            biometricAvailable={biometricAvailable}
             setupHint={setupHint}
             dict={dict}
             onUpdateSettings={handleUpdateSettings}
             onResetSettings={handleResetSettings}
             onRevokePin={handleRevokePin}
             onOpenLogs={() => setLogsDialogOpen(true)}
+            onOpenBackup={() => setBackupDialogOpen(true)}
             onCheckUpdates={handleCheckUpdates}
+            onDownloadUpdate={handleDownloadUpdate}
             onRefreshEnv={handleRefreshEnv}
             onLaunchSetup={handleLaunchSetup}
           />
@@ -651,6 +736,7 @@ export function App() {
 
       <QrShareDialog
         profile={qrShareProfile}
+        biometricRequired={biometricAvailable && Boolean(store.settings.biometricLock)}
         dict={dict}
         onClose={() => setQrShareProfile(null)}
       />
@@ -660,6 +746,15 @@ export function App() {
         dict={dict}
         onClose={() => setQrImportOpen(false)}
         onImport={handleSaveProfile}
+      />
+
+      <BackupDialog
+        open={backupDialogOpen}
+        profiles={store.profiles}
+        biometricRequired={biometricAvailable && Boolean(store.settings.biometricLock)}
+        dict={dict}
+        onClose={() => setBackupDialogOpen(false)}
+        onRestoreProfiles={handleRestoreProfiles}
       />
     </div>
   );

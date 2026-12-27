@@ -54,6 +54,7 @@ class MainActivity : TauriActivity() {
 
     VpnBridge.attachActivity(this)
     SmsConsentBridge.attachActivity(this)
+    SecurityBridge.attachActivity(this)
     maybeHandleQuickSettingsConnect(intent)
   }
 
@@ -76,6 +77,7 @@ class MainActivity : TauriActivity() {
     super.onResume()
     VpnBridge.attachActivity(this)
     SmsConsentBridge.attachActivity(this)
+    SecurityBridge.attachActivity(this)
   }
 
   override fun onDestroy() {

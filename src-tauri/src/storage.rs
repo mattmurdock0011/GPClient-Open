@@ -251,7 +251,7 @@ impl StorageManager {
         }
     }
 
-    // Mobile sandboxed FBE-encrypted private app vault
+    // Mobile hardware-backed AndroidKeyStore AES-256-GCM vault (transparent migration from FBE JSON)
     #[cfg(any(target_os = "android", target_os = "ios"))]
     fn mobile_vault_path(&self) -> PathBuf {
         self.config_dir.join("vault.json")
@@ -259,17 +259,27 @@ impl StorageManager {
 
     #[cfg(any(target_os = "android", target_os = "ios"))]
     fn load_mobile_vault(&self) -> HashMap<String, String> {
-        fs::read_to_string(self.mobile_vault_path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        let Ok(raw) = fs::read_to_string(self.mobile_vault_path()) else {
+            return HashMap::new();
+        };
+        #[cfg(target_os = "android")]
+        let decoded = crate::backend::gpst_android::jni_decrypt_vault(&raw).unwrap_or(raw);
+        #[cfg(not(target_os = "android"))]
+        let decoded = raw;
+        serde_json::from_str(&decoded).unwrap_or_default()
     }
 
     #[cfg(any(target_os = "android", target_os = "ios"))]
     fn save_mobile_vault(&self, map: &HashMap<String, String>) -> Result<(), String> {
         fs::create_dir_all(&self.config_dir).map_err(|e| e.to_string())?;
         let json = serde_json::to_string(map).map_err(|e| e.to_string())?;
-        fs::write(self.mobile_vault_path(), json).map_err(|e| e.to_string())
+        #[cfg(target_os = "android")]
+        let payload = crate::backend::gpst_android::jni_encrypt_vault(&json)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(json);
+        #[cfg(not(target_os = "android"))]
+        let payload = json;
+        fs::write(self.mobile_vault_path(), payload).map_err(|e| e.to_string())
     }
 
     #[cfg(any(target_os = "android", target_os = "ios"))]

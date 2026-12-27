@@ -103,6 +103,14 @@ pub struct AppSettings {
     pub reconnect_timeout: u32,     // --reconnect-timeout
     pub mtu: Option<u32>,           // --mtu
     pub dpd_interval: Option<u32>,  // --force-dpd
+    #[serde(default = "default_split_mode")]
+    pub split_tunnel_mode: String,  // "all" | "exclude" | "include"
+    #[serde(default)]
+    pub split_tunnel_apps: Vec<String>,
+    #[serde(default)]
+    pub trusted_wifi_ssids: Vec<String>,
+    #[serde(default = "default_wifi_action")]
+    pub trusted_wifi_action: String, // "none" | "disconnect" | "auto_connect_untrusted"
 
     // Host Profile (HIP)
     pub hip_enabled: bool,
@@ -117,6 +125,8 @@ pub struct AppSettings {
     pub remember_session_cookies: bool,
     #[serde(default = "default_true")]
     pub auto_read_sms_otp: bool,
+    #[serde(default)]
+    pub biometric_lock: bool,
     pub use_system_browser: bool,
     pub browser: String,            // "auto" | "edge" | "chrome" | "firefox" | "safari"
     pub client_cert_enabled: bool,
@@ -167,6 +177,10 @@ impl Default for AppSettings {
             reconnect_timeout: 300,
             mtu: None,
             dpd_interval: None,
+            split_tunnel_mode: default_split_mode(),
+            split_tunnel_apps: Vec::new(),
+            trusted_wifi_ssids: Vec::new(),
+            trusted_wifi_action: default_wifi_action(),
 
             hip_enabled: false,
             hip_generation_mode: "auto".to_string(),
@@ -178,6 +192,7 @@ impl Default for AppSettings {
             remember_passwords: true,
             remember_session_cookies: true,
             auto_read_sms_otp: true,
+            biometric_lock: false,
             use_system_browser: false,
             browser: "auto".to_string(),
             client_cert_enabled: false,
@@ -211,6 +226,7 @@ pub enum VpnState {
     WaitingForSms,
     VerifyingSms,
     WaitingForGatewaySelection,
+    WaitingForSaml,
     Connected,
     Disconnecting,
     Error,
@@ -238,6 +254,16 @@ pub struct VpnStatusSnapshot {
     pub pending_cert_server: Option<String>,
     pub pending_cert_pin: Option<String>,
     pub pending_gateways: Vec<GatewayOption>,
+    #[serde(default)]
+    pub pending_saml_url: Option<String>,
+    #[serde(default)]
+    pub rx_bytes: u64,
+    #[serde(default)]
+    pub tx_bytes: u64,
+    #[serde(default)]
+    pub rx_bps: u64,
+    #[serde(default)]
+    pub tx_bps: u64,
 }
 
 impl Default for VpnStatusSnapshot {
@@ -254,6 +280,11 @@ impl Default for VpnStatusSnapshot {
             pending_cert_server: None,
             pending_cert_pin: None,
             pending_gateways: Vec::new(),
+            pending_saml_url: None,
+            rx_bytes: 0,
+            tx_bytes: 0,
+            rx_bps: 0,
+            tx_bps: 0,
         }
     }
 }
@@ -299,10 +330,42 @@ pub struct UpdateCheckResult {
     pub release_url: String,
     pub published_at: Option<String>,
     pub release_notes: String,
+    #[serde(default)]
+    pub asset_name: Option<String>,
+    #[serde(default)]
+    pub asset_download_url: Option<String>,
+    #[serde(default)]
+    pub asset_size_bytes: Option<u64>,
+    #[serde(default)]
+    pub asset_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledAppInfo {
+    pub package_name: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProgressEvent {
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: u8,
+    pub stage: String, // "downloading" | "verifying" | "launching" | "done"
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_split_mode() -> String {
+    "all".to_string()
+}
+
+fn default_wifi_action() -> String {
+    "none".to_string()
 }
 
 fn default_host_id() -> String {

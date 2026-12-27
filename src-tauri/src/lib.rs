@@ -13,7 +13,6 @@ use tauri::{Emitter, Manager};
 use tauri::WindowEvent;
 
 use backend::PlatformBackend;
-#[cfg(desktop)]
 use backend::VpnBackend;
 use commands::AppState;
 use models::VpnState;
@@ -63,12 +62,22 @@ pub fn run() {
                         VpnState::WaitingForSms
                             | VpnState::WaitingForCertApproval
                             | VpnState::WaitingForGatewaySelection
+                            | VpnState::WaitingForSaml
                     ) {
                         if let Some(win) = handle_state.get_webview_window("main") {
                             let _ = win.unminimize();
                             let _ = win.show();
                             let _ = win.set_focus();
                         }
+                    }
+
+                    #[cfg(desktop)]
+                    if snapshot.state == VpnState::WaitingForSaml {
+                        if let Some(url_str) = snapshot.pending_saml_url.clone() {
+                            open_desktop_saml_window(handle_state.clone(), url_str);
+                        }
+                    } else if let Some(saml_win) = handle_state.get_webview_window("gp-saml-login") {
+                        let _ = saml_win.close();
                     }
 
                     #[cfg(target_os = "android")]
@@ -98,6 +107,7 @@ pub fn run() {
                             | VpnState::WaitingForSms
                             | VpnState::VerifyingSms
                             | VpnState::WaitingForGatewaySelection
+                            | VpnState::WaitingForSaml
                             | VpnState::WaitingForCertApproval => (1, snapshot.active_server.clone()),
                             _ => (0, String::new()),
                         };
@@ -140,6 +150,50 @@ pub fn run() {
                 };
                 let _ = handle_hip.emit("vpn://store", next_store);
             }));
+
+            // Trusted Wi-Fi automation background monitor (polls only when rule is active)
+            let handle_wifi = app.handle().clone();
+            std::thread::spawn(move || {
+                let mut last_auto_triggered_ssid: Option<String> = None;
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(12));
+                    let Some(st) = handle_wifi.try_state::<AppState>() else {
+                        continue;
+                    };
+                    let (action, trusted_ssids) = {
+                        let store = st.store.lock().unwrap();
+                        (
+                            store.settings.trusted_wifi_action.clone(),
+                            store.settings.trusted_wifi_ssids.clone(),
+                        )
+                    };
+                    if action == "none" || trusted_ssids.is_empty() {
+                        last_auto_triggered_ssid = None;
+                        continue;
+                    }
+                    let Some(ssid) = commands::detect_current_wifi_ssid() else {
+                        continue;
+                    };
+                    let is_trusted = trusted_ssids
+                        .iter()
+                        .any(|t| t.trim().eq_ignore_ascii_case(&ssid));
+                    let cur_state = st.backend.status().state;
+
+                    if action == "disconnect" && is_trusted && cur_state == VpnState::Connected {
+                        let _ = st.backend.disconnect();
+                    } else if action == "auto_connect_untrusted"
+                        && !is_trusted
+                        && cur_state == VpnState::Disconnected
+                    {
+                        if last_auto_triggered_ssid.as_deref() != Some(ssid.as_str()) {
+                            last_auto_triggered_ssid = Some(ssid);
+                            let _ = handle_wifi.emit("vpn://quick-connect", true);
+                        }
+                    } else if is_trusted {
+                        last_auto_triggered_ssid = None;
+                    }
+                }
+            });
 
             #[cfg(desktop)]
             {
@@ -240,6 +294,7 @@ pub fn run() {
             commands::connect_vpn,
             commands::disconnect_vpn,
             commands::submit_sms_code,
+            commands::submit_saml_cookie,
             commands::select_gateway,
             commands::respond_cert_approval,
             commands::get_logs,
@@ -247,11 +302,49 @@ pub fn run() {
             commands::preview_hip_report,
             commands::refresh_environment,
             commands::check_for_updates,
+            commands::download_and_launch_update,
             commands::get_profile_password_for_export,
+            commands::list_installed_apps,
+            commands::check_biometric_available,
+            commands::authenticate_biometric,
+            commands::get_current_wifi_ssid,
             commands::launch_openconnect_setup,
             commands::reveal_log_file,
             commands::quit_app,
         ])
         .run(tauri::generate_context!())
         .expect("error while running GPClient Open");
+}
+
+#[cfg(desktop)]
+fn open_desktop_saml_window(app: tauri::AppHandle, url_str: String) {
+    if let Some(existing) = app.get_webview_window("gp-saml-login") {
+        let _ = existing.set_focus();
+        return;
+    }
+    let Ok(parsed_url) = tauri::Url::parse(&url_str) else {
+        return;
+    };
+    let app_for_nav = app.clone();
+    let _ = tauri::WebviewWindowBuilder::new(
+        &app,
+        "gp-saml-login",
+        tauri::WebviewUrl::External(parsed_url),
+    )
+    .title("GPClient Open — SSO / SAML")
+    .inner_size(520.0, 680.0)
+    .center()
+    .on_navigation(move |nav_url| {
+        if let Some((user, cookie)) = backend::gp_auth::parse_saml_callback_url(nav_url.as_str()) {
+            if let Some(st) = app_for_nav.try_state::<AppState>() {
+                let _ = st.backend.submit_saml(&cookie, user.as_deref());
+            }
+            if let Some(w) = app_for_nav.get_webview_window("gp-saml-login") {
+                let _ = w.close();
+            }
+            return false;
+        }
+        true
+    })
+    .build();
 }

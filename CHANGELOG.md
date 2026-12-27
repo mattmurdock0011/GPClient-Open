@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.1.0 (2026-12-27)
+
+### Added
+- **Android Per-App Split Tunneling:** Choose *All Apps*, *Exclude Selected*, or *Only Selected* Android apps under *Settings → Connection* (Play Store–compliant launcher `<queries>` enumeration; always keeps tunnel transport outside TUN).
+- **Android Hardware Vault (`AndroidKeyStore`) & Biometric Lock:** Encrypted mobile credential vault using hardware-backed `AndroidKeyStore` AES-256-GCM keys (`SecurityBridge.kt`, transparent migration from earlier versions) plus optional `BiometricPrompt` lock on startup and password export.
+- **Android Pure-Rust UDP ESP (RFC 4303) & Cisco AnyConnect (CSTP):** Added RFC 4303 AES-128/256-CBC + HMAC-SHA1/SHA256-96 UDP ESP tunnel on Android (`esp_proto.rs`) with automatic GPST TLS fallback if UDP/4501 is blocked, plus built-in pure-Rust Cisco AnyConnect CSTP (`cstp_proto.rs`) tunnel support.
+- **GlobalProtect SAML / SSO Login:** Parses `saml-auth-method` / `saml-request` in `prelogin.esp`, opens a dedicated Tauri SSO window on Desktop intercepting `globalprotectcallback:` / `prelogin-cookie`, and provides an inline SSO browser + cookie completion card on Mobile.
+- **Live Traffic Telemetry (`↓ Download / ↑ Upload`):** Real-time byte totals and throughput (`KB/s`, `MB/s`) on both Android (packet-pump counters) and Desktop (Win32 `GetIpAddrTable`/`GetIfEntry`, Linux `/sys/class/net`, macOS `netstat`).
+- **Trusted Wi-Fi Automation:** Configure trusted Wi-Fi SSIDs under *Settings → Connection* to automatically disconnect on office/home Wi-Fi or auto-connect on untrusted Wi-Fi networks.
+- **Multi-Profile Encrypted Backup (`.gpclient`):** Export and restore all VPN profiles (and optionally saved passwords) in a single passphrase-protected PBKDF2-SHA256 (200k iterations) + AES-256-GCM `.gpclient` file.
+- **Desktop In-App Installer Updater:** One-click download with live progress, SHA-256 integrity verification, and automatic installer launch directly from *Settings → About*.
+
 ## v1.0.4 (2026-12-27)
 
 ### Added

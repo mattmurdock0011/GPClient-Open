@@ -1,3 +1,5 @@
+pub mod cstp_proto;
+pub mod esp_proto;
 pub mod gp_auth;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -35,6 +37,7 @@ pub trait VpnBackend: Send + Sync {
         settings: &AppSettings,
     ) -> Result<(), String>;
     fn submit_sms(&self, code: &str) -> Result<(), String>;
+    fn submit_saml(&self, prelogin_cookie: &str, username: Option<&str>) -> Result<(), String>;
     fn select_gateway(&self, gateway_name: &str) -> Result<(), String>;
     fn respond_cert(&self, accept: bool) -> Result<(), String>;
     fn disconnect(&self) -> Result<(), String>;

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.0.4)"
+        description: "Release tag (e.g. v1.1.0)"
         required: true
-        default: "v1.0.4"
+        default: "v1.1.0"
 
 permissions:
   contents: write
@@ -42,12 +42,13 @@ jobs:
           Cross-platform open-source **Desktop & Android** VPN client built with **Rust (Edition 2024) + Tauri v2**.
 
           ### What's New / Neler Yeni
-          - **Real GlobalProtect HIP Submission (Desktop + Android):** Automatically answers `hipreportcheck.esp` and submits GlobalProtect `hipreport.esp` posture XML natively in Rust, updating *Last Submitted Report* live.
-          - **Android Quick Settings Tile & Notification Disconnect:** Manage VPN directly from Android Quick Settings or tap **Disconnect / Bağlantıyı Kes** right in the persistent notification shade.
-          - **Wi-Fi ↔ Cellular Roaming Resilience:** Android `ConnectivityManager.NetworkCallback` detects physical network transitions and seamlessly re-establishes the GPST TLS stream reusing the active session cookie and TUN interface.
-          - **PC ↔ Phone QR Code Profile Transfer:** Share profiles between desktop and mobile via QR code with optional **AES-256-GCM 4-digit PIN password encryption**, camera scan, gallery image decode, or link paste.
-          - **Play Store–Safe SMS OTP Auto-Fill:** Google Play Services **SMS User Consent API** captures incoming 2FA SMS codes with zero SMS permissions and pre-fills the verification box for one-tap confirmation.
-          - **Live Auto-Update Check & Windows Setup Helper:** Built-in GitHub Releases version check in *Settings → About* plus one-click OpenConnect install & live environment rescan on Windows.
+          - **Android Per-App Split Tunneling:** Route all apps, exclude specific apps, or tunnel only selected apps via Android `VpnService`.
+          - **Android Hardware Vault (`AndroidKeyStore` AES-256-GCM) & Biometric Lock:** Hardware-backed credential encryption plus optional fingerprint/face/screen-lock protection on launch and password exports.
+          - **Android Pure-Rust UDP ESP (RFC 4303) & Cisco AnyConnect (CSTP):** Fast UDP ESP with automatic GPST TLS fallback, plus native rootless Cisco AnyConnect CSTP on Android.
+          - **GlobalProtect SAML / SSO Login:** Dedicated Desktop SSO WebView capturing `globalprotectcallback:` / `prelogin-cookie`, plus mobile SSO handoff.
+          - **Live Traffic Telemetry (`↓ Download / ↑ Upload`):** Real-time data transfer & throughput counters on Desktop and Android.
+          - **Trusted Wi-Fi Automation & Encrypted `.gpclient` Vault Backup:** Auto-disconnect on trusted Wi-Fi or auto-connect on untrusted networks, plus passphrase-encrypted multi-profile `.gpclient` backup/restore.
+          - **Desktop In-App Updater:** One-click SHA-256-verified installer download and launch directly from *Settings → About*.
 
           See [`CHANGELOG.md`](https://github.com/mattmurdock0011/GPClient-Open/blob/main/CHANGELOG.md) for full details.
           EOF

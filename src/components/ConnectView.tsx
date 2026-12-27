@@ -41,6 +41,8 @@ interface ConnectViewProps {
   onConnect: (profileId: string, oneTimePassword?: string) => Promise<void>;
   onDisconnect: () => Promise<void>;
   onSubmitSms: (code: string) => Promise<void>;
+  onSubmitSaml: (cookie: string) => Promise<void>;
+  onOpenExternalUrl: (url: string) => Promise<void>;
   onSelectGateway: (gatewayName: string) => Promise<void>;
   onRespondCert: (accept: boolean, savePin: boolean, pin?: string | null) => Promise<void>;
   onOpenLogs: () => void;
@@ -55,6 +57,21 @@ function formatDuration(epochMs: number | null, nowMs: number): string {
   const m = String(Math.floor((totalSec % 3600) / 60)).padStart(2, "0");
   const s = String(totalSec % 60).padStart(2, "0");
   return `${h}:${m}:${s}`;
+}
+
+function formatBytes(bytes: number | undefined): string {
+  const b = bytes ?? 0;
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatRate(bps: number | undefined): string {
+  const b = bps ?? 0;
+  if (b < 1024) return `${b} B/s`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB/s`;
+  return `${(b / (1024 * 1024)).toFixed(1)} MB/s`;
 }
 
 export function ConnectView({
@@ -76,6 +93,8 @@ export function ConnectView({
   onConnect,
   onDisconnect,
   onSubmitSms,
+  onSubmitSaml,
+  onOpenExternalUrl,
   onSelectGateway,
   onRespondCert,
   onOpenLogs,
@@ -87,6 +106,7 @@ export function ConnectView({
   const [showQuickPassword, setShowQuickPassword] = useState(false);
   const [smsCode, setSmsCode] = useState("");
   const [smsAutoFilled, setSmsAutoFilled] = useState(false);
+  const [samlCookie, setSamlCookie] = useState("");
   const [selectedGateway, setSelectedGateway] = useState("");
   const [saveCertPin, setSaveCertPin] = useState(true);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -140,6 +160,7 @@ export function ConnectView({
     status.state === "waiting_for_sms" ||
     status.state === "verifying_sms" ||
     status.state === "waiting_for_gateway_selection" ||
+    status.state === "waiting_for_saml" ||
     status.state === "waiting_for_cert_approval";
 
   const statusGlyphKind: "connected" | "warning" | "error" | "idle" =
@@ -274,8 +295,69 @@ export function ConnectView({
                   {formatDuration(status.connectedAtEpochMs, nowMs)}
                 </span>
               </div>
+              <div className="telemetry-item">
+                <span className="telemetry-label">↓ {dict.connect.downloaded}</span>
+                <span className="telemetry-value">
+                  {formatBytes(status.rxBytes)}
+                  {(status.rxBps ?? 0) > 0 ? ` (${formatRate(status.rxBps)})` : ""}
+                </span>
+              </div>
+              <div className="telemetry-item">
+                <span className="telemetry-label">↑ {dict.connect.uploaded}</span>
+                <span className="telemetry-value">
+                  {formatBytes(status.txBytes)}
+                  {(status.txBps ?? 0) > 0 ? ` (${formatRate(status.txBps)})` : ""}
+                </span>
+              </div>
             </div>
           )}
+        </section>
+      )}
+
+      {status.state === "waiting_for_saml" && (
+        <section className="sms-panel" aria-label={dict.connect.samlTitle}>
+          <h2 className="sms-title">{dict.connect.samlTitle}</h2>
+          <p className="setting-desc">{dict.connect.samlDesc}</p>
+          {status.pendingSamlUrl && (
+            <div className="banner-actions">
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => void onOpenExternalUrl(status.pendingSamlUrl!)}
+              >
+                {dict.connect.samlOpenBrowserBtn}
+              </button>
+            </div>
+          )}
+          <form
+            className="sms-form"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!samlCookie.trim()) return;
+              setActionError(null);
+              try {
+                await onSubmitSaml(samlCookie.trim());
+                setSamlCookie("");
+              } catch (err) {
+                setActionError(String(err));
+              }
+            }}
+          >
+            <input
+              id="saml-cookie-input"
+              type="text"
+              aria-label={dict.connect.samlTitle}
+              className="text-input mono"
+              style={{ flex: "1 1 220px" }}
+              value={samlCookie}
+              onChange={(e) => setSamlCookie(e.target.value)}
+              placeholder={dict.connect.samlCookiePlaceholder}
+              spellCheck={false}
+            />
+            <button type="submit" className="btn btn-primary btn-lg" disabled={!samlCookie.trim()}>
+              {dict.connect.samlSubmitBtn}
+            </button>
+          </form>
         </section>
       )}
 

@@ -91,11 +91,13 @@ struct SessionRuntime {
     native_auth_active: bool,
     native_sms_tx: Option<mpsc::Sender<Option<String>>>,
     native_gw_tx: Option<mpsc::Sender<Option<String>>>,
+    native_saml_tx: Option<mpsc::Sender<Option<(Option<String>, String)>>>,
 
     // Native HIP submission context (cleared on tunnel exit)
     active_gp_hip_ctx: Option<(String, String, GpClientIdentity, bool)>,
     requested_hip_md5: Option<String>,
     hip_submitted: bool,
+    telemetry_running: bool,
 }
 
 impl Default for SessionRuntime {
@@ -133,9 +135,11 @@ impl Default for SessionRuntime {
             native_auth_active: false,
             native_sms_tx: None,
             native_gw_tx: None,
+            native_saml_tx: None,
             active_gp_hip_ctx: None,
             requested_hip_md5: None,
             hip_submitted: false,
+            telemetry_running: false,
         }
     }
 }
@@ -584,13 +588,7 @@ impl OpenConnectDesktopBackend {
                 },
                 active_profile_id: Some(profile.id.clone()),
                 active_server: profile.server.clone(),
-                assigned_ip: String::new(),
-                tunnel_protocol: String::new(),
-                connected_at_epoch_ms: None,
-                pending_sms_prompt: None,
-                pending_cert_server: None,
-                pending_cert_pin: None,
-                pending_gateways: Vec::new(),
+                ..VpnStatusSnapshot::default()
             };
         }
 
@@ -1034,6 +1032,7 @@ impl OpenConnectDesktopBackend {
                 self.persist_discovered_gateways_if_needed();
                 self.emit_state(snap);
                 self.maybe_submit_hip_report(&ip);
+                self.start_desktop_telemetry_loop(ip);
                 return;
             }
         }
@@ -1181,12 +1180,18 @@ impl OpenConnectDesktopBackend {
             rt.active_gp_hip_ctx = None;
             rt.requested_hip_md5 = None;
             rt.hip_submitted = false;
+            rt.telemetry_running = false;
             rt.process = None;
             rt.status.connected_at_epoch_ms = None;
             rt.status.pending_sms_prompt = None;
+            rt.status.pending_saml_url = None;
             rt.status.pending_cert_server = None;
             rt.status.pending_cert_pin = None;
             rt.status.pending_gateways.clear();
+            rt.status.rx_bytes = 0;
+            rt.status.tx_bytes = 0;
+            rt.status.rx_bps = 0;
+            rt.status.tx_bps = 0;
 
             if rt.user_requested_disconnect || rt.status.state == VpnState::Disconnecting {
                 if rt.status.state != VpnState::Error {
@@ -1216,10 +1221,12 @@ impl OpenConnectDesktopBackend {
             rt.native_auth_active = false;
             rt.native_sms_tx = None;
             rt.native_gw_tx = None;
+            rt.native_saml_tx = None;
             rt.sms_prompt_active = false;
             rt.gateway_prompt_active = false;
             rt.pending_password.clear();
             rt.session_password.clear();
+            rt.status.pending_saml_url = None;
             if rt.user_requested_disconnect {
                 rt.status.state = VpnState::Disconnected;
                 rt.status.message = "Bağlantı iptal edildi.".to_string();
@@ -1289,6 +1296,83 @@ impl OpenConnectDesktopBackend {
             .or_else(|| gateways.first().cloned())
     }
 
+    fn wait_for_native_saml(&self, login_url: &str) -> Option<(Option<String>, String)> {
+        let (tx, rx) = mpsc::channel::<Option<(Option<String>, String)>>();
+        let snap = {
+            let mut rt = self.runtime.lock().unwrap();
+            if rt.user_requested_disconnect {
+                return None;
+            }
+            rt.native_saml_tx = Some(tx);
+            rt.status.state = VpnState::WaitingForSaml;
+            rt.status.message = "Kurumsal SSO (SAML) girişi bekleniyor...".to_string();
+            rt.status.pending_saml_url = Some(login_url.to_string());
+            rt.status.clone()
+        };
+        self.emit_log("INFO", "[GPClient Open] SAML / SSO oturum penceresi açılıyor...".to_string());
+        self.emit_state(snap);
+        rx.recv().ok().flatten()
+    }
+
+    fn start_desktop_telemetry_loop(self: &Arc<Self>, assigned_ip: String) {
+        {
+            let mut rt = self.runtime.lock().unwrap();
+            if rt.telemetry_running {
+                return;
+            }
+            rt.telemetry_running = true;
+        }
+        let backend = Arc::clone(self);
+        std::thread::spawn(move || {
+            let mut baseline: Option<(u64, u64)> = None;
+            let mut prev: Option<(u64, u64, Instant)> = None;
+
+            loop {
+                std::thread::sleep(Duration::from_secs(2));
+                {
+                    let rt = backend.runtime.lock().unwrap();
+                    if rt.status.state != VpnState::Connected || !rt.telemetry_running {
+                        break;
+                    }
+                }
+
+                if let Some((raw_rx, raw_tx)) = read_desktop_vpn_counters(&assigned_ip) {
+                    let (base_rx, base_tx) = *baseline.get_or_insert((raw_rx, raw_tx));
+                    let total_rx = raw_rx.saturating_sub(base_rx);
+                    let total_tx = raw_tx.saturating_sub(base_tx);
+                    let now = Instant::now();
+                    let (rx_bps, tx_bps) = if let Some((prx, ptx, pts)) = prev {
+                        let ms = pts.elapsed().as_millis().max(1) as u64;
+                        (
+                            total_rx.saturating_sub(prx).saturating_mul(1000) / ms,
+                            total_tx.saturating_sub(ptx).saturating_mul(1000) / ms,
+                        )
+                    } else {
+                        (0, 0)
+                    };
+                    prev = Some((total_rx, total_tx, now));
+
+                    let snap_opt = {
+                        let mut rt = backend.runtime.lock().unwrap();
+                        if rt.status.state == VpnState::Connected {
+                            rt.status.rx_bytes = total_rx;
+                            rt.status.tx_bytes = total_tx;
+                            rt.status.rx_bps = rx_bps;
+                            rt.status.tx_bps = tx_bps;
+                            Some(rt.status.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(snap) = snap_opt {
+                        backend.emit_state(snap);
+                    }
+                }
+            }
+            backend.runtime.lock().unwrap().telemetry_running = false;
+        });
+    }
+
     fn start_tunnel_with_cookie(
         self: &Arc<Self>,
         portal_profile: &VpnProfile,
@@ -1340,13 +1424,7 @@ impl OpenConnectDesktopBackend {
                 message: format!("{} ({}) tüneli kuruluyor...", gateway.name, gateway.host),
                 active_profile_id: Some(portal_profile.id.clone()),
                 active_server: gateway.host.clone(),
-                assigned_ip: String::new(),
-                tunnel_protocol: String::new(),
-                connected_at_epoch_ms: None,
-                pending_sms_prompt: None,
-                pending_cert_server: None,
-                pending_cert_pin: None,
-                pending_gateways: Vec::new(),
+                ..VpnStatusSnapshot::default()
             };
         }
 
@@ -1463,10 +1541,16 @@ impl OpenConnectDesktopBackend {
                             Some(Err("Ek doğrulama istendi; lütfen tekrar deneyin.".to_string()))
                         }
                         Ok(GpHttpOutcome::FallbackToOpenConnect(r)) => Some(Err(r)),
+                        Ok(GpHttpOutcome::SamlRequired(_)) => {
+                            Some(Err("Gateway ek SAML doğrulaması istedi.".to_string()))
+                        }
                         Err(e) => Some(Err(e)),
                     }
                 }
                 Ok(GpHttpOutcome::FallbackToOpenConnect(r)) => Some(Err(r)),
+                Ok(GpHttpOutcome::SamlRequired(_)) => {
+                    Some(Err("Gateway SAML doğrulaması istedi.".to_string()))
+                }
                 Err(e) => Some(Err(e)),
             }
         };
@@ -1602,6 +1686,35 @@ impl OpenConnectDesktopBackend {
                     }
                     return;
                 }
+                Ok(GpHttpOutcome::SamlRequired(saml)) => {
+                    if let Some(url) = saml.login_url {
+                        if let Some((saml_user, prelogin_cookie)) = self.wait_for_native_saml(&url) {
+                            let eff_user = saml_user.unwrap_or_else(|| username.clone());
+                            if let Ok(GpHttpOutcome::Ready(jnlp_cookie)) = gp_auth::gateway_login(
+                                &client,
+                                &chosen,
+                                &eff_user,
+                                GatewayLoginAuth::PreloginCookie { cookie: &prelogin_cookie },
+                                sel_type,
+                                None,
+                                &identity,
+                            ) {
+                                if let Err(err) = self.start_tunnel_with_cookie(
+                                    &portal_profile,
+                                    &chosen,
+                                    jnlp_cookie,
+                                    &settings,
+                                    &identity,
+                                ) {
+                                    self.fail_native_auth(err);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    self.fail_native_auth("SAML gateway doğrulaması tamamlanamadı.".to_string());
+                    return;
+                }
                 Ok(GpHttpOutcome::MfaChallenge { .. }) => {}
                 Err(err) => {
                     self.emit_log(
@@ -1627,8 +1740,22 @@ impl OpenConnectDesktopBackend {
             ),
         );
 
-        let region = match gp_auth::prelogin(&client, &portal_profile.server, false, &identity) {
-            Ok(GpHttpOutcome::Ready(r)) => r,
+        let (region, saml_cookie_opt) = match gp_auth::prelogin(&client, &portal_profile.server, false, &identity) {
+            Ok(GpHttpOutcome::Ready(r)) => (r, None),
+            Ok(GpHttpOutcome::SamlRequired(saml)) => {
+                if let Some(url) = saml.login_url {
+                    let Some((saml_user, prelogin_cookie)) = self.wait_for_native_saml(&url) else {
+                        self.fail_native_auth("SAML girişi iptal edildi.".to_string());
+                        return;
+                    };
+                    (saml.region, Some((saml_user, prelogin_cookie)))
+                } else {
+                    self.emit_log("INFO", "[GPClient Open] SAML POST yanıtı OpenConnect'e aktarılıyor.".to_string());
+                    self.runtime.lock().unwrap().native_auth_active = false;
+                    let _ = self.start_process_internal(&portal_profile, password, &settings, force_portal_discovery, false, None, None);
+                    return;
+                }
+            }
             Ok(GpHttpOutcome::FallbackToOpenConnect(reason)) => {
                 self.emit_log("INFO", format!("[GPClient Open] {reason}"));
                 self.runtime.lock().unwrap().native_auth_active = false;
@@ -1645,7 +1772,7 @@ impl OpenConnectDesktopBackend {
                 }
                 return;
             }
-            Ok(GpHttpOutcome::MfaChallenge { .. }) => "Any".to_string(),
+            Ok(GpHttpOutcome::MfaChallenge { .. }) => ("Any".to_string(), None),
             Err(err) => {
                 self.fail_native_auth(err);
                 return;
@@ -1656,15 +1783,29 @@ impl OpenConnectDesktopBackend {
             return;
         }
 
-        let policy = match gp_auth::portal_getconfig(
-            &client,
-            &portal_profile.server,
-            &username,
-            &password,
-            "",
-            &region,
-            &identity,
-        ) {
+        let policy_res = if let Some((saml_user, prelogin_cookie)) = saml_cookie_opt {
+            let eff_user = saml_user.unwrap_or_else(|| username.clone());
+            gp_auth::portal_getconfig_with_prelogin_cookie(
+                &client,
+                &portal_profile.server,
+                &eff_user,
+                &prelogin_cookie,
+                &region,
+                &identity,
+            )
+        } else {
+            gp_auth::portal_getconfig(
+                &client,
+                &portal_profile.server,
+                &username,
+                &password,
+                "",
+                &region,
+                &identity,
+            )
+        };
+
+        let policy = match policy_res {
             Ok(GpHttpOutcome::Ready(p)) => p,
             Ok(GpHttpOutcome::MfaChallenge { message, input_str }) => {
                 let Some(otp) = self.wait_for_native_sms(&message) else {
@@ -1681,7 +1822,7 @@ impl OpenConnectDesktopBackend {
                     &identity,
                 ) {
                     Ok(GpHttpOutcome::Ready(p)) => p,
-                    Ok(GpHttpOutcome::MfaChallenge { .. }) => {
+                    Ok(GpHttpOutcome::MfaChallenge { .. }) | Ok(GpHttpOutcome::SamlRequired(_)) => {
                         self.fail_native_auth("Portal ikinci doğrulama istedi; lütfen tekrar deneyin.".to_string());
                         return;
                     }
@@ -1696,6 +1837,10 @@ impl OpenConnectDesktopBackend {
                         return;
                     }
                 }
+            }
+            Ok(GpHttpOutcome::SamlRequired(_)) => {
+                self.fail_native_auth("Portal ek SAML doğrulaması istedi.".to_string());
+                return;
             }
             Ok(GpHttpOutcome::FallbackToOpenConnect(r)) => {
                 self.emit_log("INFO", format!("[GPClient Open] {r}"));
@@ -1830,7 +1975,9 @@ impl OpenConnectDesktopBackend {
                         "[GPClient Open] Gateway override çerezine rağmen ek doğrulama istedi; standart gateway girişine geçiliyor.".to_string(),
                     );
                 }
-                Ok(GpHttpOutcome::FallbackToOpenConnect(_)) | Err(_) => {
+                Ok(GpHttpOutcome::FallbackToOpenConnect(_))
+                | Ok(GpHttpOutcome::SamlRequired(_))
+                | Err(_) => {
                     self.emit_log(
                         "WARN",
                         "[GPClient Open] Portal override çerezi gateway tarafından kabul edilmedi; standart gateway girişine geçiliyor.".to_string(),
@@ -1911,6 +2058,7 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
                 rt.native_auth_active = true;
                 rt.native_sms_tx = None;
                 rt.native_gw_tx = None;
+                rt.native_saml_tx = None;
                 rt.user_requested_disconnect = false;
                 rt.pre_launch_cached_gateways.clear();
                 rt.original_portal_profile = Some(profile.clone());
@@ -1921,13 +2069,7 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
                     message: format!("{} sunucusuna bağlanılıyor...", profile.server),
                     active_profile_id: Some(profile.id.clone()),
                     active_server: profile.server.clone(),
-                    assigned_ip: String::new(),
-                    tunnel_protocol: String::new(),
-                    connected_at_epoch_ms: None,
-                    pending_sms_prompt: None,
-                    pending_cert_server: None,
-                    pending_cert_pin: None,
-                    pending_gateways: Vec::new(),
+                    ..VpnStatusSnapshot::default()
                 };
                 rt.status.clone()
             };
@@ -1974,6 +2116,26 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
         }
         if let Some(proc) = proc_opt {
             proc.send_line(trimmed)?;
+        }
+        Ok(())
+    }
+
+    fn submit_saml(&self, prelogin_cookie: &str, username: Option<&str>) -> Result<(), String> {
+        let trimmed = prelogin_cookie.trim();
+        if trimmed.is_empty() {
+            return Err("SAML oturum çerezi boş olamaz.".to_string());
+        }
+        let (tx_opt, snap) = {
+            let mut rt = self.runtime.lock().unwrap();
+            rt.status.state = VpnState::Connecting;
+            rt.status.message = "SAML oturumu doğrulanıyor...".to_string();
+            rt.status.pending_saml_url = None;
+            (rt.native_saml_tx.take(), rt.status.clone())
+        };
+        self.emit_log("INFO", "[GPClient Open] SAML oturum çerezi alındı, devam ediliyor.".to_string());
+        self.emit_state(snap);
+        if let Some(tx) = tx_opt {
+            let _ = tx.send(Some((username.map(|s| s.to_string()), trimmed.to_string())));
         }
         Ok(())
     }
@@ -2107,7 +2269,7 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
     }
 
     fn disconnect(&self) -> Result<(), String> {
-        let (sms_tx, gw_tx, proc_opt, snap_opt) = {
+        let (sms_tx, gw_tx, saml_tx, proc_opt, snap_opt) = {
             let mut rt = self.runtime.lock().unwrap();
             rt.pending_password.clear();
             rt.session_password.clear();
@@ -2115,22 +2277,26 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
             rt.gateway_prompt_active = false;
             rt.sms_prompt_active = false;
             rt.native_auth_active = false;
+            rt.telemetry_running = false;
             rt.user_requested_disconnect = true;
             let sms_tx = rt.native_sms_tx.take();
             let gw_tx = rt.native_gw_tx.take();
+            let saml_tx = rt.native_saml_tx.take();
             let proc = rt.process.clone();
             if proc.as_ref().map(|p| p.is_running()).unwrap_or(false) {
                 rt.status.state = VpnState::Disconnecting;
                 rt.status.message = "Bağlantı güvenli şekilde kapatılıyor...".to_string();
                 rt.status.pending_sms_prompt = None;
+                rt.status.pending_saml_url = None;
                 rt.status.pending_gateways.clear();
-                (sms_tx, gw_tx, proc, Some(rt.status.clone()))
+                (sms_tx, gw_tx, saml_tx, proc, Some(rt.status.clone()))
             } else {
                 rt.status.state = VpnState::Disconnected;
                 rt.status.message = "Bağlı değil.".to_string();
                 rt.status.pending_sms_prompt = None;
+                rt.status.pending_saml_url = None;
                 rt.status.pending_gateways.clear();
-                (sms_tx, gw_tx, None, Some(rt.status.clone()))
+                (sms_tx, gw_tx, saml_tx, None, Some(rt.status.clone()))
             }
         };
 
@@ -2138,6 +2304,9 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
             let _ = tx.send(None);
         }
         if let Some(tx) = gw_tx {
+            let _ = tx.send(None);
+        }
+        if let Some(tx) = saml_tx {
             let _ = tx.send(None);
         }
 
@@ -2266,6 +2435,94 @@ fn is_non_prompt_colon_line(line: &str) -> bool {
         || lower.contains("gateway servers available")
         || lower.contains("https://")
         || lower.contains("pin-sha256:")
+}
+
+/// Reads cumulative `(rx_bytes, tx_bytes)` for the active VPN adapter matching `assigned_ip`.
+fn read_desktop_vpn_counters(assigned_ip: &str) -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    {
+        use std::net::Ipv4Addr;
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            GetIfEntry, GetIpAddrTable, MIB_IFROW, MIB_IPADDRROW_XP, MIB_IPADDRTABLE,
+        };
+
+        let target_ip: Ipv4Addr = assigned_ip.trim().parse().ok()?;
+        let target_dw = u32::from_ne_bytes(target_ip.octets());
+
+        let mut size: u32 = 0;
+        unsafe {
+            GetIpAddrTable(std::ptr::null_mut(), &mut size, 0);
+        }
+        if size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let rc = unsafe { GetIpAddrTable(buf.as_mut_ptr() as *mut MIB_IPADDRTABLE, &mut size, 0) };
+        if rc != 0 {
+            return None;
+        }
+
+        let table = unsafe { &*(buf.as_ptr() as *const MIB_IPADDRTABLE) };
+        let count = table.dwNumEntries as usize;
+        let rows_ptr = table.table.as_ptr() as *const MIB_IPADDRROW_XP;
+        let mut if_index: Option<u32> = None;
+        for i in 0..count {
+            let row = unsafe { &*rows_ptr.add(i) };
+            if row.dwAddr == target_dw {
+                if_index = Some(row.dwIndex);
+                break;
+            }
+        }
+        let idx = if_index?;
+        let mut if_row: MIB_IFROW = unsafe { std::mem::zeroed() };
+        if_row.dwIndex = idx;
+        if unsafe { GetIfEntry(&mut if_row) } == 0 {
+            return Some((if_row.dwInOctets as u64, if_row.dwOutOctets as u64));
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let _ = assigned_ip;
+        let entries = std::fs::read_dir("/sys/class/net").ok()?;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("tun") || name.starts_with("gpd") {
+                let rx = std::fs::read_to_string(entry.path().join("statistics/rx_bytes"))
+                    .ok()?
+                    .trim()
+                    .parse::<u64>()
+                    .ok()?;
+                let tx = std::fs::read_to_string(entry.path().join("statistics/tx_bytes"))
+                    .ok()?
+                    .trim()
+                    .parse::<u64>()
+                    .ok()?;
+                return Some((rx, tx));
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = assigned_ip;
+        let out = std::process::Command::new("netstat")
+            .args(["-ibn"])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 10 && cols[0].starts_with("utun") && cols[3] == assigned_ip {
+                let rx = cols[6].parse::<u64>().ok()?;
+                let tx = cols[9].parse::<u64>().ok()?;
+                return Some((rx, tx));
+            }
+        }
+        None
+    }
 }
 
 #[cfg(test)]
