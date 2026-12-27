@@ -1,13 +1,57 @@
 package org.gpclientopen.desktop
 
 import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.Color
 import android.os.Bundle
+import android.view.View
+import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 
 class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
-    enableEdgeToEdge()
+    val isNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+      Configuration.UI_MODE_NIGHT_YES
+    val barBg = if (isNight) Color.parseColor("#181818") else Color.parseColor("#F1F2F5")
+
+    enableEdgeToEdge(
+      statusBarStyle = if (isNight) {
+        SystemBarStyle.dark(barBg)
+      } else {
+        SystemBarStyle.light(barBg, Color.parseColor("#181818"))
+      },
+      navigationBarStyle = if (isNight) {
+        SystemBarStyle.dark(barBg)
+      } else {
+        SystemBarStyle.light(barBg, Color.parseColor("#181818"))
+      }
+    )
+
     super.onCreate(savedInstanceState)
+
+    window.decorView.setBackgroundColor(barBg)
+    WindowInsetsControllerCompat(window, window.decorView).apply {
+      isAppearanceLightStatusBars = !isNight
+      isAppearanceLightNavigationBars = !isNight
+    }
+
+    // Apply exact Android system bar, display cutout, and IME keyboard insets
+    // so WebView content never collides with the status bar clock or gesture pill.
+    val contentView = findViewById<View>(android.R.id.content)
+    ViewCompat.setOnApplyWindowInsetsListener(contentView) { view, insets ->
+      val safe = insets.getInsets(
+        WindowInsetsCompat.Type.systemBars() or
+          WindowInsetsCompat.Type.displayCutout() or
+          WindowInsetsCompat.Type.ime()
+      )
+      view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+      WindowInsetsCompat.CONSUMED
+    }
+    ViewCompat.requestApplyInsets(contentView)
+
     VpnBridge.attachActivity(this)
   }
 

@@ -3,6 +3,9 @@ export const tr = {
   appSubtitle: "Çoklu Protokol OpenConnect & GlobalProtect İstemcisi",
   nav: {
     connect: "VPN Bağlantıları",
+    vpnShort: "VPN",
+    logs: "Günlük",
+    settings: "Ayarlar",
     general: "Genel",
     connection: "Bağlantı",
     hip: "Cihaz Profili (HIP)",
@@ -15,6 +18,7 @@ export const tr = {
   common: {
     on: "Açık",
     off: "Kapalı",
+    back: "Geri",
     save: "Kaydet",
     cancel: "İptal",
     close: "Kapat",
@@ -230,6 +234,7 @@ export const tr = {
       logFileTitle: "Günlük Dosyası Konumu",
       engineGroup: "VPN Motoru",
       enginePathTitle: "OpenConnect Yürütülebilir Dosyası",
+      androidEngineTitle: "Yerleşik Android VPN Motoru",
       engineStatusReady: "Hazır",
       engineStatusMissing: "Bulunamadı",
       maintenanceGroup: "Bakım ve Kurtarma",

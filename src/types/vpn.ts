@@ -149,6 +149,8 @@ export interface HipPreviewReport {
 
 export type RouteId =
   | "connect"
+  | "logs"
+  | "settings"
   | "settings/general"
   | "settings/connection"
   | "settings/hip"

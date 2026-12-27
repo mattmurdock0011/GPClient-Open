@@ -22,14 +22,14 @@ export function SwitchRow({
   onChange,
 }: SwitchRowProps) {
   return (
-    <div className="setting-row">
+    <div className="setting-row setting-row-inline">
       <div className="setting-copy">
         <label htmlFor={id} className="setting-title">
           {title}
         </label>
         <span className="setting-desc">{description}</span>
       </div>
-      <div className="setting-control">
+      <div className="setting-control setting-control-inline">
         <label className="switch-wrap" htmlFor={id}>
           <span className="switch-state-label">{checked ? onLabel : offLabel}</span>
           <input

@@ -3,6 +3,9 @@ export const en = {
   appSubtitle: "Multi-Protocol OpenConnect & GlobalProtect Client",
   nav: {
     connect: "VPN Connections",
+    vpnShort: "VPN",
+    logs: "Logs",
+    settings: "Settings",
     general: "General",
     connection: "Connection",
     hip: "Host Profile (HIP)",
@@ -15,6 +18,7 @@ export const en = {
   common: {
     on: "On",
     off: "Off",
+    back: "Back",
     save: "Save",
     cancel: "Cancel",
     close: "Close",
@@ -230,6 +234,7 @@ export const en = {
       logFileTitle: "Log File Location",
       engineGroup: "VPN Engine",
       enginePathTitle: "OpenConnect Executable",
+      androidEngineTitle: "Built-in Android VPN Engine",
       engineStatusReady: "Ready",
       engineStatusMissing: "Not Found",
       maintenanceGroup: "Maintenance & Recovery",

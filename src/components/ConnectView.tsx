@@ -180,53 +180,55 @@ export function ConnectView({
         </div>
       )}
 
-      {/* Unified Live Status & Telemetry Card */}
-      <section className={statusBarClass} aria-live="polite">
-        <div className="status-top-row">
-          <div className="status-lead">
-            <span className={`status-glyph ${statusGlyphKind}`} aria-hidden="true">
-              <IconStatusGlyph state={statusGlyphKind} size={20} />
-            </span>
-            <div>
-              <h1 className="status-title">{dict.status[status.state]}</h1>
-              <p className="status-subtitle">
-                {status.message ||
-                  (selectedProfile
-                    ? `${selectedProfile.name} (${selectedProfile.server})`
-                    : dict.connect.emptyTitle)}
-              </p>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            className={`${primaryButtonClass} status-primary-cta`}
-            disabled={status.state === "disconnecting" || (!selectedProfile && !isBusyOrConnected)}
-            onClick={handlePrimaryAction}
-          >
-            {primaryButtonLabel}
-          </button>
-        </div>
-
-        {status.state === "connected" && (
-          <div className="telemetry-inline" aria-label="Tunnel telemetry">
-            <div className="telemetry-item">
-              <span className="telemetry-label">{dict.connect.assignedIp}</span>
-              <span className="telemetry-value">{status.assignedIp || "—"}</span>
-            </div>
-            <div className="telemetry-item">
-              <span className="telemetry-label">{dict.connect.tunnelMode}</span>
-              <span className="telemetry-value">{status.tunnelProtocol || "TLS / ESP"}</span>
-            </div>
-            <div className="telemetry-item">
-              <span className="telemetry-label">{dict.connect.duration}</span>
-              <span className="telemetry-value">
-                {formatDuration(status.connectedAtEpochMs, nowMs)}
+      {/* Unified Live Status & Telemetry Card (hidden when no profiles exist to avoid duplicate empty CTAs) */}
+      {profiles.length > 0 && (
+        <section className={statusBarClass} aria-live="polite">
+          <div className="status-top-row">
+            <div className="status-lead">
+              <span className={`status-glyph ${statusGlyphKind}`} aria-hidden="true">
+                <IconStatusGlyph state={statusGlyphKind} size={20} />
               </span>
+              <div>
+                <h1 className="status-title">{dict.status[status.state]}</h1>
+                <p className="status-subtitle">
+                  {status.message ||
+                    (selectedProfile
+                      ? `${selectedProfile.name} (${selectedProfile.server})`
+                      : dict.connect.emptyTitle)}
+                </p>
+              </div>
             </div>
+
+            <button
+              type="button"
+              className={`${primaryButtonClass} status-primary-cta`}
+              disabled={status.state === "disconnecting" || (!selectedProfile && !isBusyOrConnected)}
+              onClick={handlePrimaryAction}
+            >
+              {primaryButtonLabel}
+            </button>
           </div>
-        )}
-      </section>
+
+          {status.state === "connected" && (
+            <div className="telemetry-inline" aria-label="Tunnel telemetry">
+              <div className="telemetry-item">
+                <span className="telemetry-label">{dict.connect.assignedIp}</span>
+                <span className="telemetry-value">{status.assignedIp || "—"}</span>
+              </div>
+              <div className="telemetry-item">
+                <span className="telemetry-label">{dict.connect.tunnelMode}</span>
+                <span className="telemetry-value">{status.tunnelProtocol || "TLS / ESP"}</span>
+              </div>
+              <div className="telemetry-item">
+                <span className="telemetry-label">{dict.connect.duration}</span>
+                <span className="telemetry-value">
+                  {formatDuration(status.connectedAtEpochMs, nowMs)}
+                </span>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
 
       {actionError && (
         <div className="notice-banner error" role="alert">
@@ -386,20 +388,22 @@ export function ConnectView({
 
       {/* Multi-Server Profile List */}
       <section className="section-block">
-        <div className="profiles-header">
-          <h2 className="section-heading">
-            {dict.connect.title} ({profiles.length})
-          </h2>
-          <div className="setting-control">
-            <button type="button" className="btn" onClick={onOpenLogs}>
-              {dict.connect.quickLogs} ({logs.length})
-            </button>
-            <button type="button" className="btn" onClick={onAddProfile}>
-              <IconPlus size={14} />
-              <span>{dict.connect.addProfile}</span>
-            </button>
+        {profiles.length > 0 && (
+          <div className="profiles-header">
+            <h2 className="section-heading">
+              {dict.connect.title} ({profiles.length})
+            </h2>
+            <div className="setting-control setting-control-inline">
+              <button type="button" className="btn desktop-only" onClick={onOpenLogs}>
+                {dict.connect.quickLogs} ({logs.length})
+              </button>
+              <button type="button" className="btn" onClick={onAddProfile}>
+                <IconPlus size={14} />
+                <span>{dict.connect.addProfile}</span>
+              </button>
+            </div>
           </div>
-        </div>
+        )}
 
         {profiles.length > 3 && (
           <div className="field">
@@ -418,13 +422,13 @@ export function ConnectView({
         )}
 
         {profiles.length === 0 ? (
-          <div className="setting-group">
+          <div className="setting-group empty-hero-card">
             <div className="setting-row setting-row-stack">
-              <span className="setting-title">{dict.connect.emptyTitle}</span>
-              <span className="setting-desc">{dict.connect.emptyDesc}</span>
-              <div>
-                <button type="button" className="btn btn-primary" onClick={onAddProfile}>
-                  <IconPlus size={14} />
+              <h1 className="status-title">{dict.connect.emptyTitle}</h1>
+              <p className="setting-desc" style={{ margin: 0 }}>{dict.connect.emptyDesc}</p>
+              <div className="empty-hero-actions">
+                <button type="button" className="btn btn-primary btn-lg" onClick={onAddProfile}>
+                  <IconPlus size={16} />
                   <span>{dict.connect.addProfile}</span>
                 </button>
               </div>

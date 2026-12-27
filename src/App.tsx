@@ -18,6 +18,8 @@ import { ProfileDialog } from "./components/ProfileDialog";
 import { LogsDialog } from "./components/LogsDialog";
 import {
   BrandMark,
+  IconArrowLeft,
+  IconChevronRight,
   IconConnect,
   IconGeneral,
   IconGlobe,
@@ -26,10 +28,22 @@ import {
   IconKey,
   IconLock,
   IconPulse,
+  IconStatusGlyph,
 } from "./components/Icons";
+
+type SettingsSectionId =
+  | "settings/general"
+  | "settings/connection"
+  | "settings/hip"
+  | "settings/auth"
+  | "settings/tls"
+  | "settings/diagnostics"
+  | "settings/about";
 
 const VALID_ROUTES: RouteId[] = [
   "connect",
+  "logs",
+  "settings",
   "settings/general",
   "settings/connection",
   "settings/hip",
@@ -68,13 +82,14 @@ export function App() {
   });
   const [envInfo, setEnvInfo] = useState<EnvironmentInfo | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [logsCopied, setLogsCopied] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [profileDialogOpen, setProfileDialogOpen] = useState(false);
   const [editingProfile, setEditingProfile] = useState<VpnProfile | null>(null);
   const [logsDialogOpen, setLogsDialogOpen] = useState(false);
 
-  // Hash navigation listener (real browser Back/Forward + deep links)
+  // Hash navigation listener (real browser & Android Back gesture support)
   useEffect(() => {
     const onHash = () => setRoute(parseRouteFromHash());
     window.addEventListener("hashchange", onHash);
@@ -99,7 +114,6 @@ export function App() {
         unsub = await vpnApi.subscribeEvents(
           (nextStatus) => {
             setStatus(nextStatus);
-            // Bring user to Connect view automatically if SMS or Cert prompt arrives while in Settings
             if (
               nextStatus.state === "waiting_for_sms" ||
               nextStatus.state === "waiting_for_cert_approval" ||
@@ -209,20 +223,101 @@ export function App() {
 
   const handleConnect = async (profileId: string, oneTimePassword?: string) => {
     await vpnApi.connectVpn(profileId, oneTimePassword);
-    // Refresh store in case password was saved to OS keychain
     const [refreshed] = await vpnApi.getInitialState();
     setStore(refreshed);
   };
 
-  const navSettings: { id: Exclude<RouteId, "connect">; label: string; icon: React.ReactNode }[] = [
-    { id: "settings/general", label: dict.nav.general, icon: <IconGeneral className="nav-icon" /> },
-    { id: "settings/connection", label: dict.nav.connection, icon: <IconGlobe className="nav-icon" /> },
-    { id: "settings/hip", label: dict.nav.hip, icon: <IconHip className="nav-icon" /> },
-    { id: "settings/auth", label: dict.nav.auth, icon: <IconKey className="nav-icon" /> },
-    { id: "settings/tls", label: dict.nav.tls, icon: <IconLock className="nav-icon" /> },
-    { id: "settings/diagnostics", label: dict.nav.diagnostics, icon: <IconPulse className="nav-icon" /> },
-    { id: "settings/about", label: dict.nav.about, icon: <IconInfo className="nav-icon" /> },
-  ];
+  const navSettings: {
+    id: SettingsSectionId;
+    label: string;
+    subtitle: string;
+    icon: React.ReactNode;
+  }[] = useMemo(() => {
+    const s = store?.settings;
+    const themeName =
+      s?.theme === "light"
+        ? dict.settings.general.themeLight
+        : s?.theme === "dark"
+        ? dict.settings.general.themeDark
+        : dict.settings.general.themeSystem;
+    const langName = s?.language === "en" ? "English" : "Türkçe";
+    const gwName =
+      s?.gatewaySelection === "manual" ? dict.common.manual : dict.common.automatic;
+
+    return [
+      {
+        id: "settings/general",
+        label: dict.nav.general,
+        subtitle: `${themeName} • ${langName}`,
+        icon: <IconGeneral className="nav-icon" />,
+      },
+      {
+        id: "settings/connection",
+        label: dict.nav.connection,
+        subtitle: `${dict.settings.connection.gatewaySelectionTitle}: ${gwName}`,
+        icon: <IconGlobe className="nav-icon" />,
+      },
+      {
+        id: "settings/hip",
+        label: dict.nav.hip,
+        subtitle: s?.hipEnabled ? dict.common.on : dict.common.off,
+        icon: <IconHip className="nav-icon" />,
+      },
+      {
+        id: "settings/auth",
+        label: dict.nav.auth,
+        subtitle: s?.rememberPasswords ? dict.connect.savedKeychainBadge : dict.common.off,
+        icon: <IconKey className="nav-icon" />,
+      },
+      {
+        id: "settings/tls",
+        label: dict.nav.tls,
+        subtitle: s?.ignoreCertErrors
+          ? dict.settings.tls.ignoreCertTitle
+          : dict.settings.tls.validationGroup,
+        icon: <IconLock className="nav-icon" />,
+      },
+      {
+        id: "settings/diagnostics",
+        label: dict.nav.diagnostics,
+        subtitle: `${dict.settings.diagnostics.logLevelTitle}: ${(s?.logLevel ?? "info").toUpperCase()}`,
+        icon: <IconPulse className="nav-icon" />,
+      },
+      {
+        id: "settings/about",
+        label: dict.nav.about,
+        subtitle: `v${envInfo?.appVersion || "1.0.3"}`,
+        icon: <IconInfo className="nav-icon" />,
+      },
+    ];
+  }, [store?.settings, dict, envInfo?.appVersion]);
+
+  const statusGlyphKind: "connected" | "warning" | "error" | "idle" =
+    status.state === "connected"
+      ? "connected"
+      : status.state === "error"
+      ? "error"
+      : status.state === "disconnected"
+      ? "idle"
+      : "warning";
+
+  const isSettingsSubroute = route.startsWith("settings/");
+  const activeSettingsItem = navSettings.find((n) => n.id === route);
+
+  const formattedLogs =
+    logs.length === 0
+      ? dict.settings.diagnostics.logsEmpty
+      : logs.map((l) => `[${l.timestamp}] [${l.level}] ${l.message}`).join("\n");
+
+  const handleCopyLogs = async () => {
+    try {
+      await navigator.clipboard.writeText(formattedLogs);
+      setLogsCopied(true);
+      window.setTimeout(() => setLogsCopied(false), 1600);
+    } catch {
+      // Clipboard may be unavailable
+    }
+  };
 
   if (loadError) {
     return (
@@ -248,6 +343,7 @@ export function App() {
 
   return (
     <div className="app-shell">
+      {/* Desktop Left-Rail Sidebar (> 720px) */}
       <aside className="sidebar" aria-label="Navigation">
         <div className="sidebar-brand">
           <BrandMark size={26} />
@@ -283,6 +379,40 @@ export function App() {
         </nav>
       </aside>
 
+      {/* Mobile Native Material 3 Top App Bar (<= 720px) */}
+      <header className="mobile-topbar">
+        {isSettingsSubroute ? (
+          <div className="mobile-topbar-lead">
+            <a
+              href="#/settings"
+              className="mobile-back-btn"
+              aria-label={dict.common.back}
+            >
+              <IconArrowLeft size={20} />
+            </a>
+            <span className="mobile-topbar-title">
+              {activeSettingsItem?.label ?? dict.nav.settings}
+            </span>
+          </div>
+        ) : (
+          <div className="mobile-topbar-lead">
+            {route === "connect" && <BrandMark size={26} />}
+            <span className="mobile-topbar-title">
+              {route === "connect"
+                ? dict.appName
+                : route === "logs"
+                ? dict.nav.logs
+                : dict.nav.settings}
+            </span>
+          </div>
+        )}
+
+        <div className={`mobile-status-chip ${statusGlyphKind}`}>
+          <IconStatusGlyph state={statusGlyphKind} size={14} />
+          <span>{dict.status[status.state]}</span>
+        </div>
+      </header>
+
       <main className="main-viewport">
         {route === "connect" ? (
           <ConnectView
@@ -311,6 +441,48 @@ export function App() {
             }
             onOpenLogs={() => setLogsDialogOpen(true)}
           />
+        ) : route === "logs" ? (
+          <div className="content-container mobile-logs-container">
+            <div className="profiles-header">
+              <h1 className="section-heading">
+                {envInfo?.os === "android"
+                  ? dict.settings.diagnostics.appLogsTitle
+                  : dict.settings.diagnostics.logsModalTitle}{" "}
+                ({logs.length})
+              </h1>
+              <div className="setting-control setting-control-inline">
+                <button type="button" className="btn" onClick={handleCopyLogs}>
+                  {logsCopied ? dict.common.copied : dict.common.copy}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    void vpnApi.clearLogs();
+                    setLogs([]);
+                  }}
+                >
+                  {dict.common.clear}
+                </button>
+              </div>
+            </div>
+            <pre className="log-viewer log-viewer-full">{formattedLogs}</pre>
+          </div>
+        ) : route === "settings" ? (
+          <div className="content-container">
+            <div className="setting-group mobile-settings-index">
+              {navSettings.map((item) => (
+                <a key={item.id} href={`#/${item.id}`} className="mobile-settings-row">
+                  <span className="mobile-settings-icon">{item.icon}</span>
+                  <span className="setting-copy">
+                    <span className="setting-title">{item.label}</span>
+                    <span className="setting-desc">{item.subtitle}</span>
+                  </span>
+                  <IconChevronRight className="mobile-settings-chevron" />
+                </a>
+              ))}
+            </div>
+          </div>
         ) : (
           <SettingsView
             section={route}
@@ -325,6 +497,44 @@ export function App() {
           />
         )}
       </main>
+
+      {/* Mobile Native Material 3 Bottom Navigation Bar (<= 720px) */}
+      <nav className="mobile-bottom-nav" aria-label="Mobile navigation">
+        <a
+          href="#/connect"
+          className={`mobile-nav-tab ${route === "connect" ? "active" : ""}`}
+          aria-current={route === "connect" ? "page" : undefined}
+        >
+          <span className="mobile-nav-pill">
+            <IconConnect size={19} />
+          </span>
+          <span className="mobile-nav-label">{dict.nav.vpnShort}</span>
+        </a>
+
+        <a
+          href="#/logs"
+          className={`mobile-nav-tab ${route === "logs" ? "active" : ""}`}
+          aria-current={route === "logs" ? "page" : undefined}
+        >
+          <span className="mobile-nav-pill">
+            <IconPulse size={19} />
+          </span>
+          <span className="mobile-nav-label">{dict.nav.logs}</span>
+        </a>
+
+        <a
+          href="#/settings"
+          className={`mobile-nav-tab ${
+            route === "settings" || isSettingsSubroute ? "active" : ""
+          }`}
+          aria-current={route === "settings" || isSettingsSubroute ? "page" : undefined}
+        >
+          <span className="mobile-nav-pill">
+            <IconGeneral size={19} />
+          </span>
+          <span className="mobile-nav-label">{dict.nav.settings}</span>
+        </a>
+      </nav>
 
       <ProfileDialog
         open={profileDialogOpen}
