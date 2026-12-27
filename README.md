@@ -64,7 +64,9 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 
 ### Authentication, 2FA & Security
 - **Built-In RFC 6238 TOTP Authenticator, QR Scanner & Live Code Widget:** Scan corporate Okta / Microsoft / Google Authenticator `otpauth://` QR codes from camera or gallery (or paste Base32 secrets) into the OS Keychain / hardware `AndroidKeyStore`. Auto-submits 6-digit TOTP codes during login on Desktop & Android and shows a click-to-copy live code with a 30-second countdown.
-- **Native GlobalProtect Single-SMS & SAML/SSO:** Speaks official `PAN GlobalProtect` portal/gateway flows natively in Rust (`gp_auth.rs`) with persistent `host-id` and `portal-userauthcookie` handoff for single-SMS first-time logins, plus built-in SAML/SSO support (dedicated Desktop SSO WebView capturing `globalprotectcallback:` / `prelogin-cookie`, plus mobile SSO handoff).
+- **Native GlobalProtect Single-SMS & Embedded SAML/SSO (Desktop + Android):** Speaks official `PAN GlobalProtect` portal/gateway flows natively in Rust (`gp_auth.rs`) with persistent `host-id` and `portal-userauthcookie` handoff for single-SMS first-time logins, plus embedded `https://`-only SAML/SSO login windows on both Desktop (Tauri WebView) and Android (`FLAG_SECURE` `SamlAuthActivity` with automatic cookie wipe on close).
+- **One-Click Live TLS Certificate Pin Inspector (`Fetch Pin`) & Per-Profile mTLS (`.p12` / `.pfx`):** Inspect any VPN server's TLS certificate live to extract its OpenConnect-exact X.509 SPKI `pin-sha256:` fingerprint, Subject/Issuer CN, and expiry date (even behind private corporate CAs or proxies), and attach per-profile `.p12`/`.pfx` client certificates with vault-encrypted passphrases.
+- **Enterprise Managed Deployment (`managed-profiles.json`) & CLI / Deep-Link Control:** Deploy read-only corporate profiles and locked security policies (`ignoreCertErrors: false`, `allowDesktopHooks: false`, mandatory pins) via GPO, Intune, or MDM, and script Desktop connections with `--connect "Profile"`, `--disconnect`, or `gpclient://connect?profile=...`.
 - **Real GlobalProtect HIP Submission (Desktop + Android):** Computes RFC 1321 MD5 host posture hashes and answers `hipreportcheck.esp` / submits `hipreport.esp` XML natively in Rust.
 - **OS Keychain, Hardware Vault & Biometric Lock:** Desktop uses Windows Credential Manager, macOS Keychain, and Linux Secret Service (`keyring`); Android encrypts credentials with hardware-backed `AndroidKeyStore` AES-256-GCM keys and supports optional `BiometricPrompt` lock.
 - **Play Store–Safe Android SMS OTP Auto-Fill:** Uses Google Play Services **SMS User Consent API** with **zero SMS runtime permissions** to pre-fill 4–8 digit OTP codes.
@@ -129,7 +131,8 @@ GPClient-Open/
 │   │   ├── GpVpnService.kt            # VpnService, Split Tunneling, Kill Switch, Always-On, notification Disconnect & roaming
 │   │   ├── GpQuickSettingsTileService.kt # Android Quick Settings Tile
 │   │   ├── SecurityBridge.kt          # Hardware AndroidKeyStore AES-256-GCM vault & BiometricPrompt
-│   │   ├── VpnBridge.kt               # Kotlin <-> Rust JNI bridge (TUN, apps, Wi-Fi SSID, tile state, locale, roaming)
+│   │   ├── VpnBridge.kt               # Kotlin <-> Rust JNI bridge (TUN, apps, Wi-Fi SSID, tile state, locale, roaming, SAML)
+│   │   ├── SamlAuthActivity.kt        # Embedded FLAG_SECURE Android SAML/SSO WebView with automatic cookie wipe
 │   │   └── SmsConsentBridge.kt        # Google Play Services SMS User Consent OTP bridge
 │   └── src/
 │       ├── backend/
@@ -150,6 +153,7 @@ GPClient-Open/
 │       ├── totp.rs                    # Pure-Rust RFC 6238 TOTP (HMAC-SHA1 + Base32 / otpauth://)
 │       ├── desktop_os.rs              # Desktop OS autostart, global shortcut, clipboard & native toast notifications
 │       ├── diagnostics.rs             # Network/DNS/IPv6 leak test & sanitized diagnostics report builder
+│       ├── managed_policy.rs          # Read-only IT managed-profiles.json policy engine & CLI/deep-link parser
 │       ├── storage.rs                 # Config store, profile cloning & OS Keyring / AndroidKeyStore vault
 │       ├── commands.rs                # Tauri v2 IPC commands (TOTP live code, gateway RTT probe, updates, biometrics, Wi-Fi)
 │       └── lib.rs                     # Tauri builder, SAML WebView, Trusted Wi-Fi monitor & dynamic tray integration
@@ -182,7 +186,7 @@ npm run tauri build
 # Typecheck & bundle frontend
 npm run build
 
-# Run Rust checks & all 41 unit tests
+# Run Rust checks & all 44 unit tests
 cd src-tauri
 cargo check --all-targets
 cargo test --lib

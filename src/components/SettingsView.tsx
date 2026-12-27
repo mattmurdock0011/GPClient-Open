@@ -1501,7 +1501,7 @@ export function SettingsView({
               <div className="about-title-row">
                 <h1 className="about-title">{dict.appName}</h1>
                 <span className="about-version">
-                  v{envInfo?.appVersion || "1.7.0"}
+                  v{envInfo?.appVersion || "1.8.0"}
                 </span>
                 <span className="tag saved">{dict.settings.about.openSourceBadge}</span>
               </div>

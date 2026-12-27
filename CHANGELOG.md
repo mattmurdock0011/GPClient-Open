@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.8.0 (2026-12-27) — Android Embedded SAML WebView, Live TLS Pin Inspector & Enterprise Policy
+
+### Added
+- **Embedded Android SAML / SSO WebView (`SamlAuthActivity.kt`):** Launches an isolated, `FLAG_SECURE`-protected Android WebView automatically on `WaitingForSaml` states, restricts navigation strictly to `https://` and `globalprotectcallback:`, captures `prelogin-cookie` directly via JNI without clipboard copy, and wipes all cookies, cache, history, and WebStorage in `onDestroy()`.
+- **One-Click Live TLS Certificate Pin Inspector (`Fetch Pin`) & Per-Profile mTLS (`.p12` / `.pfx`):** Added a pure-Rust read-only `rustls` certificate inspector (`inspect_server_certificate`) extracting live X.509 SPKI `pin-sha256:`, Subject/Issuer CN, and validity dates (through direct or proxied connections), plus per-profile `.p12`/`.pfx` client certificates with encrypted vault passphrases fed safely over PTY (never via CLI flags).
+- **Enterprise Managed Policy (`managed-profiles.json`) & Desktop CLI / Deep-Link Control:** Added read-only IT policy loading (`%ProgramData%\GPClientOpen\managed-profiles.json`, `/Library/Application Support/GPClientOpen/managed-profiles.json`, `/etc/gpclient-open/managed-profiles.json`) with `Managed` badge protection and locked security overrides (`ignoreCertErrors`, `allowDesktopHooks`, `proxyUrl`, `hipEnabled`), plus `--connect`, `--disconnect`, and `gpclient://connect?profile=...` automation.
+
 ## v1.7.0 (2026-12-27) — iOS Foundation, Corporate Proxy, Expiry Alerts & Desktop Hooks
 
 ### Added

@@ -11,7 +11,8 @@ use crate::diagnostics;
 use crate::models::{
     AppSettings, EnvironmentInfo, GatewayLatencyResult, GatewayOption, HipPreviewReport,
     InstalledAppInfo, LogEntry, NetworkDiagnosticsResult, PersistedStore, SaveProfileInput,
-    TotpCodeSnapshot, UpdateCheckResult, UpdateProgressEvent, VpnProfile, VpnStatusSnapshot,
+    ServerCertInspection, TotpCodeSnapshot, UpdateCheckResult, UpdateProgressEvent, VpnProfile,
+    VpnStatusSnapshot,
 };
 use crate::storage::StorageManager;
 use tauri::Emitter;
@@ -123,6 +124,37 @@ pub fn duplicate_profile(
 }
 
 #[tauri::command]
+pub async fn inspect_server_certificate(
+    state: State<'_, AppState>,
+    server: String,
+) -> Result<ServerCertInspection, String> {
+    let proxy_url = {
+        let store = state.store.lock().unwrap();
+        let p = store.settings.proxy_url.trim().to_string();
+        if p.is_empty() { None } else { Some(p) }
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        gp_auth::inspect_server_certificate(&server, proxy_url.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Certificate inspection task failed: {e}"))?
+}
+
+#[tauri::command]
+pub fn clear_profile_cert_password(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<PersistedStore, String> {
+    let mut store = state.store.lock().unwrap();
+    let _ = state.storage.delete_client_cert_password(&profile_id);
+    if let Some(p) = store.profiles.iter_mut().find(|p| p.id == profile_id) {
+        p.has_client_cert_password = false;
+    }
+    state.storage.save_store(&store)?;
+    Ok(store.clone())
+}
+
+#[tauri::command]
 pub fn get_profile_totp_code(
     state: State<'_, AppState>,
     profile_id: String,
@@ -227,22 +259,26 @@ pub fn update_settings(
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
     let mut store = state.store.lock().unwrap();
-    store.settings = settings.clone();
+    store.settings = settings;
+    if let Some(policy) = crate::managed_policy::load_managed_policy(state.storage.config_dir()) {
+        crate::managed_policy::apply_managed_policy(&mut store, &policy);
+    }
+    let effective = store.settings.clone();
     state.storage.save_store(&store)?;
     drop(store);
     #[cfg(desktop)]
     {
-        let _ = crate::desktop_os::sync_autostart(&settings.at_login);
+        let _ = crate::desktop_os::sync_autostart(&effective.at_login);
         crate::desktop_os::sync_global_shortcut(
             &app,
-            settings.global_shortcut_enabled,
-            &settings.global_shortcut,
+            effective.global_shortcut_enabled,
+            &effective.global_shortcut,
         );
         crate::refresh_desktop_tray(&app);
     }
     #[cfg(not(desktop))]
     let _ = app;
-    Ok(settings)
+    Ok(effective)
 }
 
 #[tauri::command]

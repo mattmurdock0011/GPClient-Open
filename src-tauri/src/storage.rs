@@ -66,18 +66,25 @@ impl StorageManager {
                 for p in &mut parsed.profiles {
                     p.has_saved_password = self.has_password(&p.id);
                     p.has_totp_secret = self.has_totp_secret(&p.id);
+                    p.has_client_cert_password = self.has_client_cert_password(&p.id);
+                }
+                if let Some(policy) = crate::managed_policy::load_managed_policy(&self.config_dir) {
+                    crate::managed_policy::apply_managed_policy(&mut parsed, &policy);
                 }
                 return parsed;
             }
         }
 
         // Clean first-run empty profile list; users add their own VPN servers via the UI.
-        let store = PersistedStore {
+        let mut store = PersistedStore {
             active_profile_id: None,
             profiles: Vec::new(),
             settings: AppSettings::default(),
             session_history: Vec::new(),
         };
+        if let Some(policy) = crate::managed_policy::load_managed_policy(&self.config_dir) {
+            crate::managed_policy::apply_managed_policy(&mut store, &policy);
+        }
         let _ = self.save_store(&store);
         store
     }
@@ -125,9 +132,19 @@ impl StorageManager {
             }
         }
 
+        if let Some(cert_pw) = input.client_cert_password {
+            if cert_pw.is_empty() {
+                let _ = self.delete_client_cert_password(&id);
+            } else {
+                self.set_client_cert_password(&id, &cert_pw)?;
+            }
+        }
+
         let has_saved = self.has_password(&id);
         let has_totp = self.has_totp_secret(&id);
+        let has_cert_pw = self.has_client_cert_password(&id);
         let existing_profile = store.profiles.iter().find(|p| p.id == id);
+        let is_managed = existing_profile.map(|p| p.managed).unwrap_or(false);
         let existing_last = existing_profile.and_then(|p| p.last_connected_at.clone());
         let pinned = input
             .pinned
@@ -181,12 +198,19 @@ impl StorageManager {
             custom_dns: clean_vec(input.custom_dns),
             post_connect_hook: input.post_connect_hook.trim().to_string(),
             post_disconnect_hook: input.post_disconnect_hook.trim().to_string(),
+            client_cert_path: input.client_cert_path.trim().to_string(),
+            has_client_cert_password: has_cert_pw,
+            managed: is_managed,
         };
 
         if let Some(pos) = store.profiles.iter().position(|p| p.id == id) {
             store.profiles[pos] = profile.clone();
         } else {
             store.profiles.push(profile.clone());
+        }
+
+        if let Some(policy) = crate::managed_policy::load_managed_policy(&self.config_dir) {
+            crate::managed_policy::apply_managed_policy(store, &policy);
         }
 
         if store.active_profile_id.is_none() {
@@ -198,9 +222,17 @@ impl StorageManager {
     }
 
     pub fn delete_profile(&self, store: &mut PersistedStore, profile_id: &str) -> Result<(), String> {
+        if store
+            .profiles
+            .iter()
+            .any(|p| p.id == profile_id && p.managed)
+        {
+            return Err("Managed corporate VPN profiles cannot be deleted.".to_string());
+        }
         let _ = self.delete_password(profile_id);
         let _ = self.delete_portal_cookie(profile_id);
         let _ = self.delete_totp_secret(profile_id);
+        let _ = self.delete_client_cert_password(profile_id);
         store.profiles.retain(|p| p.id != profile_id);
         if store.active_profile_id.as_deref() == Some(profile_id) {
             store.active_profile_id = store.profiles.first().map(|p| p.id.clone());
@@ -249,6 +281,12 @@ impl StorageManager {
                 has_totp_secret = true;
             }
         }
+        let mut has_client_cert_password = false;
+        if let Some(cpw) = self.get_client_cert_password(profile_id) {
+            if self.set_client_cert_password(&new_id, &cpw).is_ok() {
+                has_client_cert_password = true;
+            }
+        }
 
         let cloned = VpnProfile {
             id: new_id.clone(),
@@ -272,6 +310,9 @@ impl StorageManager {
             custom_dns: src.custom_dns,
             post_connect_hook: src.post_connect_hook,
             post_disconnect_hook: src.post_disconnect_hook,
+            client_cert_path: src.client_cert_path,
+            has_client_cert_password,
+            managed: false,
         };
 
         store.profiles.push(cloned.clone());
@@ -397,6 +438,35 @@ impl StorageManager {
         }
     }
 
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn set_client_cert_password(&self, profile_id: &str, password: &str) -> Result<(), String> {
+        let key = format!("{profile_id}:cert_pass");
+        let entry = Entry::new(KEYRING_SERVICE, &key).map_err(|e| e.to_string())?;
+        entry.set_password(password).map_err(|e| e.to_string())
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn get_client_cert_password(&self, profile_id: &str) -> Option<String> {
+        let key = format!("{profile_id}:cert_pass");
+        let entry = Entry::new(KEYRING_SERVICE, &key).ok()?;
+        entry.get_password().ok().filter(|s| !s.is_empty())
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn has_client_cert_password(&self, profile_id: &str) -> bool {
+        self.get_client_cert_password(profile_id).is_some()
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn delete_client_cert_password(&self, profile_id: &str) -> Result<(), String> {
+        let key = format!("{profile_id}:cert_pass");
+        let entry = Entry::new(KEYRING_SERVICE, &key).map_err(|e| e.to_string())?;
+        match entry.delete_credential() {
+            Ok(_) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     // Mobile hardware-backed AndroidKeyStore AES-256-GCM vault (transparent migration from FBE JSON)
     #[cfg(any(target_os = "android", target_os = "ios"))]
     fn mobile_vault_path(&self) -> PathBuf {
@@ -508,6 +578,33 @@ impl StorageManager {
     pub fn delete_totp_secret(&self, profile_id: &str) -> Result<(), String> {
         let mut map = self.load_mobile_vault();
         map.remove(&format!("{profile_id}:totp_secret"));
+        self.save_mobile_vault(&map)
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn set_client_cert_password(&self, profile_id: &str, password: &str) -> Result<(), String> {
+        let mut map = self.load_mobile_vault();
+        map.insert(format!("{profile_id}:cert_pass"), password.to_string());
+        self.save_mobile_vault(&map)
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn get_client_cert_password(&self, profile_id: &str) -> Option<String> {
+        self.load_mobile_vault()
+            .get(&format!("{profile_id}:cert_pass"))
+            .cloned()
+            .filter(|s| !s.is_empty())
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn has_client_cert_password(&self, profile_id: &str) -> bool {
+        self.get_client_cert_password(profile_id).is_some()
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn delete_client_cert_password(&self, profile_id: &str) -> Result<(), String> {
+        let mut map = self.load_mobile_vault();
+        map.remove(&format!("{profile_id}:cert_pass"));
         self.save_mobile_vault(&map)
     }
 

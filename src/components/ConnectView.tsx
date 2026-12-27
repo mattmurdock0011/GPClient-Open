@@ -930,6 +930,9 @@ export function ConnectView({
                   >
                     <span className="profile-name-line">
                       <span className="profile-name">{prof.name}</span>
+                      {prof.managed && (
+                        <span className="tag env-client">{dict.connect.managedBadge}</span>
+                      )}
                       {prof.environment && envLabel(prof.environment) && (
                         <span className={`tag env-${prof.environment}`}>
                           {envLabel(prof.environment)}
@@ -993,16 +996,18 @@ export function ConnectView({
                     >
                       <IconEdit />
                     </button>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-icon"
-                      aria-label={`${dict.common.delete} ${prof.name}`}
-                      title={dict.common.delete}
-                      disabled={isBusyOrConnected}
-                      onClick={() => onDeleteProfile(prof)}
-                    >
-                      <IconTrash />
-                    </button>
+                    {!prof.managed && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-icon"
+                        aria-label={`${dict.common.delete} ${prof.name}`}
+                        title={dict.common.delete}
+                        disabled={isBusyOrConnected}
+                        onClick={() => onDeleteProfile(prof)}
+                      >
+                        <IconTrash />
+                      </button>
+                    )}
                   </div>
                 </div>
               );

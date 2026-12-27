@@ -41,6 +41,12 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".SamlAuthActivity"
+            android:exported="false"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize"
+            android:theme="@style/Theme.gpclient_open" />
+
         <service
             android:name=".GpVpnService"
             android:permission="android.permission.BIND_VPN_SERVICE"

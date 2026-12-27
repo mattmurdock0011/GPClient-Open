@@ -10,6 +10,7 @@ import type {
   NetworkDiagnosticsResult,
   PersistedStore,
   SaveProfileInput,
+  ServerCertInspection,
   TotpCodeSnapshot,
   UpdateCheckResult,
   UpdateProgressEvent,
@@ -221,7 +222,7 @@ export const vpnApi = {
       {
         os: "windows",
         arch: "x86_64",
-        appVersion: "1.7.0",
+        appVersion: "1.8.0",
         openconnectPath: "C:\\Program Files\\OpenConnect\\openconnect.exe",
         openconnectAvailable: true,
         openconnectVersion: "OpenConnect version v9.12 (Browser Preview)",
@@ -332,6 +333,32 @@ export const vpnApi = {
     const step = Math.floor(sec / 30);
     const code = String(((step * 7919 + profileId.length * 104729) % 900000) + 100000);
     return { code, secondsRemaining: 30 - (sec % 30) };
+  },
+
+  async inspectServerCertificate(server: string): Promise<ServerCertInspection> {
+    if (isTauriRuntime()) {
+      return invokeTauri("inspect_server_certificate", { server });
+    }
+    const clean = server.trim().replace(/^https?:\/\//i, "").split("/")[0] || "vpn.example.com";
+    return {
+      host: clean,
+      port: 443,
+      pinSha256: "pin-sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0=",
+      certSha256Hex: "9F:86:D0:81:88:4C:7D:65",
+      subjectCn: clean,
+      issuerCn: "Corporate Internal Root CA",
+      notBefore: "2026-01-01",
+      notAfter: "2028-12-31",
+    };
+  },
+
+  async clearProfileCertPassword(profileId: string): Promise<PersistedStore> {
+    if (isTauriRuntime()) {
+      return invokeTauri("clear_profile_cert_password", { profileId });
+    }
+    const p = previewStore.profiles.find((x) => x.id === profileId);
+    if (p) p.hasClientCertPassword = false;
+    return structuredClone(previewStore);
   },
 
   async probeGatewaysLatency(gateways: GatewayOption[]): Promise<GatewayLatencyResult[]> {
@@ -525,7 +552,7 @@ export const vpnApi = {
       osName: "windows",
       hostName: "DESKTOP-LOCAL",
       architecture: "x86_64",
-      xmlPreview: `<?xml version="1.0" encoding="UTF-8"?>\n<hip-report name="hip-report">\n  <host-info>\n    <os>windows</os>\n    <arch>x86_64</arch>\n    <client-version>GPClient Open 1.7.0</client-version>\n  </host-info>\n</hip-report>`,
+      xmlPreview: `<?xml version="1.0" encoding="UTF-8"?>\n<hip-report name="hip-report">\n  <host-info>\n    <os>windows</os>\n    <arch>x86_64</arch>\n    <client-version>GPClient Open 1.8.0</client-version>\n  </host-info>\n</hip-report>`,
     };
   },
 
@@ -542,7 +569,7 @@ export const vpnApi = {
     return {
       os: "windows",
       arch: "x86_64",
-      appVersion: "1.7.0",
+      appVersion: "1.8.0",
       openconnectPath: "C:\\Program Files\\OpenConnect\\openconnect.exe",
       openconnectAvailable: true,
       openconnectVersion: "OpenConnect version v9.12 (Browser Preview)",
@@ -558,8 +585,8 @@ export const vpnApi = {
     }
     return {
       updateAvailable: false,
-      currentVersion: "1.7.0",
-      latestVersion: "1.7.0",
+      currentVersion: "1.8.0",
+      latestVersion: "1.8.0",
       releaseUrl: "https://github.com/mattmurdock0011/GPClient-Open/releases/latest",
       publishedAt: null,
       releaseNotes: "",
@@ -663,7 +690,7 @@ export const vpnApi = {
     if (isTauriRuntime()) {
       return invokeTauri("export_sanitized_diagnostics");
     }
-    return "=== GPClient Open Sanitized Diagnostics Report ===\nApp Version: 1.7.0\nPlatform: windows/x86_64\nLogs scrubbed: 0 sensitive tokens.\n";
+    return "=== GPClient Open Sanitized Diagnostics Report ===\nApp Version: 1.8.0\nPlatform: windows/x86_64\nLogs scrubbed: 0 sensitive tokens.\n";
   },
 
   async getProfilePasswordForExport(profileId: string): Promise<string | null> {

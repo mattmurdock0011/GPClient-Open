@@ -7,7 +7,7 @@ use roxmltree::Document;
 use urlencoding::{decode, encode};
 
 use crate::backend::esp_proto::{decode_hex, parse_hex_u32, EspEncAlgo, EspHmacAlgo, EspParams};
-use crate::models::{AppSettings, GatewayOption};
+use crate::models::{AppSettings, GatewayOption, ServerCertInspection};
 
 const DEFAULT_GP_CLIENT_VERSION: &str = "6.3.3-1121";
 const CAS_EMBEDDED_DATA_B64: &str = "eyJjYXNfZW1iZWRkZWRfYnJvd3NlciI6InllcyJ9";
@@ -302,6 +302,217 @@ fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+/// Parses Subject CN, Issuer CN, NotBefore, and NotAfter from an X.509 DER certificate.
+pub fn parse_x509_metadata(cert_der: &[u8]) -> (String, String, String, String) {
+    let parse_inner = || -> Option<(String, String, String, String)> {
+        let (cert_tag, _, cert_val, _) = parse_der_element(cert_der)?;
+        if cert_tag != 0x30 {
+            return None;
+        }
+        let (tbs_tag, _, mut cursor, _) = parse_der_element(cert_val)?;
+        if tbs_tag != 0x30 {
+            return None;
+        }
+        // Optional [0] EXPLICIT version
+        if let Some((t, _, _, rest)) = parse_der_element(cursor) {
+            if t == 0xA0 {
+                cursor = rest;
+            }
+        }
+        // 1. serialNumber, 2. signature
+        let (_, _, _, c1) = parse_der_element(cursor)?;
+        let (_, _, _, c2) = parse_der_element(c1)?;
+        // 3. issuer
+        let (_, _, issuer_val, c3) = parse_der_element(c2)?;
+        // 4. validity
+        let (_, _, validity_val, c4) = parse_der_element(c3)?;
+        // 5. subject
+        let (_, _, subject_val, _) = parse_der_element(c4)?;
+
+        let issuer_cn = extract_dn_common_name(issuer_val).unwrap_or_default();
+        let subject_cn = extract_dn_common_name(subject_val).unwrap_or_default();
+
+        let (nb_tag, _, nb_val, val_rest) = parse_der_element(validity_val)?;
+        let (na_tag, _, na_val, _) = parse_der_element(val_rest)?;
+        let not_before = format_asn1_time(nb_tag, nb_val);
+        let not_after = format_asn1_time(na_tag, na_val);
+
+        Some((subject_cn, issuer_cn, not_before, not_after))
+    };
+    parse_inner().unwrap_or_default()
+}
+
+fn extract_dn_common_name(mut dn_bytes: &[u8]) -> Option<String> {
+    // OID 2.5.4.3 (id-at-commonName) = 55 04 03
+    const CN_OID: [u8; 3] = [0x55, 0x04, 0x03];
+    let mut fallback = None;
+    while !dn_bytes.is_empty() {
+        let (_, _, set_val, rest) = parse_der_element(dn_bytes)?;
+        dn_bytes = rest;
+        let mut set_cur = set_val;
+        while !set_cur.is_empty() {
+            let (_, _, seq_val, set_rest) = parse_der_element(set_cur)?;
+            set_cur = set_rest;
+            if let Some((oid_tag, _, oid_val, attr_rest)) = parse_der_element(seq_val) {
+                if let Some((_, _, str_val, _)) = parse_der_element(attr_rest) {
+                    let text = String::from_utf8_lossy(str_val).trim().to_string();
+                    if oid_tag == 0x06 && oid_val == CN_OID && !text.is_empty() {
+                        return Some(text);
+                    }
+                    if fallback.is_none() && !text.is_empty() {
+                        fallback = Some(text);
+                    }
+                }
+            }
+        }
+    }
+    fallback
+}
+
+fn format_asn1_time(tag: u8, bytes: &[u8]) -> String {
+    let s = String::from_utf8_lossy(bytes);
+    if tag == 0x17 && s.len() >= 6 {
+        // UTCTime: YYMMDDHHMMSSZ
+        let yy: u32 = s[0..2].parse().unwrap_or(0);
+        let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+        return format!("{year}-{}-{}", &s[2..4], &s[4..6]);
+    }
+    if tag == 0x18 && s.len() >= 8 {
+        // GeneralizedTime: YYYYMMDDHHMMSSZ
+        return format!("{}-{}-{}", &s[0..4], &s[4..6], &s[6..8]);
+    }
+    s.trim().to_string()
+}
+
+#[derive(Debug)]
+struct CaptureLeafCertVerifier {
+    captured: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for CaptureLeafCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        *self.captured.lock().unwrap() = Some(end_entity.as_ref().to_vec());
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    #[allow(deprecated)]
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Connects read-only to a VPN server's TLS endpoint (direct or via configured corporate proxy),
+/// captures its leaf X.509 certificate, and returns its OpenConnect-exact `pin-sha256:` SPKI pin
+/// alongside Subject CN, Issuer CN, and validity dates.
+#[allow(deprecated)]
+pub fn inspect_server_certificate(
+    server: &str,
+    proxy_url: Option<&str>,
+) -> Result<ServerCertInspection, String> {
+    use sha2::{Digest, Sha256};
+
+    let bare = server
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    let host_port = bare.split('/').next().unwrap_or(bare);
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) => (
+            h.trim(),
+            p.trim()
+                .parse::<u16>()
+                .map_err(|_| "Invalid server port.".to_string())?,
+        ),
+        None => (host_port.trim(), 443u16),
+    };
+    if host.is_empty() {
+        return Err("Please enter a server hostname first.".to_string());
+    }
+
+    let mut tcp = connect_tcp_stream(host, port, proxy_url, Duration::from_secs(10))?;
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(8)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(8)));
+
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(None::<Vec<u8>>));
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let tls_cfg = std::sync::Arc::new(
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("TLS config error: {e}"))?
+            .dangerous()
+            .with_custom_certificate_verifier(std::sync::Arc::new(CaptureLeafCertVerifier {
+                captured: std::sync::Arc::clone(&captured),
+            }))
+            .with_no_client_auth(),
+    );
+
+    let sni = rustls::pki_types::ServerName::try_from(host.to_string())
+        .map_err(|_| "Invalid server hostname for TLS SNI.".to_string())?;
+    let mut conn = rustls::ClientConnection::new(tls_cfg, sni)
+        .map_err(|e| format!("TLS handshake init failed: {e}"))?;
+
+    while conn.is_handshaking() {
+        conn.complete_io(&mut tcp)
+            .map_err(|e| format!("TLS handshake failed: {e}"))?;
+    }
+
+    let cert_der = captured
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| "Server did not present a TLS certificate.".to_string())?;
+
+    let pin_sha256 = compute_spki_pin_sha256(&cert_der).unwrap_or_else(|| {
+        let digest = Sha256::digest(&cert_der);
+        format!("pin-sha256:{}", base64_encode_std(&digest))
+    });
+    let cert_sha256_hex = Sha256::digest(&cert_der)
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(":");
+    let (subject_cn, issuer_cn, not_before, not_after) = parse_x509_metadata(&cert_der);
+
+    Ok(ServerCertInspection {
+        host: host.to_string(),
+        port,
+        pin_sha256,
+        cert_sha256_hex,
+        subject_cn,
+        issuer_cn,
+        not_before,
+        not_after,
+    })
 }
 
 /// Computes OpenConnect-compatible `pin-sha256:<base64(SHA-256(SPKI))>` from an X.509 DER certificate.
@@ -2467,5 +2678,40 @@ thisForm.inputStr.value = "5ef64e83000119ed";"#;
         assert!(validate_proxy_url("ftp://evil.com:21").is_err());
         assert!(validate_proxy_url("http://proxy:8080; calc.exe").is_err());
         assert!(validate_proxy_url("http://").is_err());
+    }
+
+    #[test]
+    fn parses_x509_subject_issuer_and_validity_dates() {
+        fn der(tag: u8, val: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag, val.len() as u8];
+            out.extend_from_slice(val);
+            out
+        }
+        fn dn_cn(cn: &str) -> Vec<u8> {
+            let oid = der(0x06, &[0x55, 0x04, 0x03]);
+            let val = der(0x0C, cn.as_bytes());
+            let mut atv = Vec::new();
+            atv.extend_from_slice(&oid);
+            atv.extend_from_slice(&val);
+            der(0x30, &der(0x31, &der(0x30, &atv)))
+        }
+        let mut validity = Vec::new();
+        validity.extend_from_slice(&der(0x17, b"260101000000Z"));
+        validity.extend_from_slice(&der(0x17, b"281231235959Z"));
+        let mut tbs = Vec::new();
+        tbs.extend_from_slice(&der(0x02, &[0x01])); // serial
+        tbs.extend_from_slice(&der(0x30, &[])); // sig alg
+        tbs.extend_from_slice(&dn_cn("Corp Root CA")); // issuer
+        tbs.extend_from_slice(&der(0x30, &validity)); // validity
+        tbs.extend_from_slice(&dn_cn("vpn.corp.local")); // subject
+        tbs.extend_from_slice(&der(0x30, &[0x03, 0x02, 0x00, 0xAA])); // spki
+        let cert = der(0x30, &der(0x30, &tbs));
+
+        let (sub, iss, nb, na) = parse_x509_metadata(&cert);
+        assert_eq!(sub, "vpn.corp.local");
+        assert_eq!(iss, "Corp Root CA");
+        assert_eq!(nb, "2026-01-01");
+        assert_eq!(na, "2028-12-31");
+        assert!(compute_spki_pin_sha256(&cert).unwrap().starts_with("pin-sha256:"));
     }
 }

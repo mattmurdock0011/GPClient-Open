@@ -285,6 +285,14 @@ export function App() {
     }
   };
 
+  const handleClearCertPassword = async (id: string) => {
+    const updated = await vpnApi.clearProfileCertPassword(id);
+    setStore(updated);
+    if (editingProfile?.id === id) {
+      setEditingProfile({ ...editingProfile, hasClientCertPassword: false });
+    }
+  };
+
   const handleClearGatewayCache = async (id: string) => {
     const updated = await vpnApi.clearProfileGatewayCache(id);
     setStore(updated);
@@ -325,6 +333,8 @@ export function App() {
       customDns: profile.customDns ?? [],
       postConnectHook: profile.postConnectHook ?? "",
       postDisconnectHook: profile.postDisconnectHook ?? "",
+      clientCertPath: profile.clientCertPath ?? "",
+      clientCertPassword: null,
     });
     setStore(updated);
   };
@@ -476,7 +486,7 @@ export function App() {
       {
         id: "settings/about",
         label: dict.nav.about,
-        subtitle: `v${envInfo?.appVersion || "1.7.0"}`,
+        subtitle: `v${envInfo?.appVersion || "1.8.0"}`,
         icon: <IconInfo className="nav-icon" />,
       },
     ];
@@ -804,6 +814,7 @@ export function App() {
         onDuplicate={handleDuplicateProfile}
         onClearPassword={handleClearPassword}
         onClearTotp={handleClearTotp}
+        onClearCertPassword={handleClearCertPassword}
         onClearGatewayCache={handleClearGatewayCache}
       />
 

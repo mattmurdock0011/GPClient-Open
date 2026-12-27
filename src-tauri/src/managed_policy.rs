@@ -1,0 +1,344 @@
+//! Enterprise IT managed deployment (`managed-profiles.json`) and Desktop CLI / deep-link parser.
+//!
+//! Administrators can deploy a read-only `managed-profiles.json` via GPO, Intune, Jamf, or MDM to:
+//! - Pre-provision corporate VPN profiles with mandatory certificate pins (`pin-sha256:...`)
+//! - Lock sensitive security settings (`ignoreCertErrors: false`, `allowDesktopHooks: false`, proxy URL, HIP)
+//! - Prevent end-users from deleting managed profiles or weakening pinned endpoints.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use urlencoding::decode;
+
+use crate::models::{PersistedStore, VpnProfile, VpnProtocol};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedLockedSettings {
+    #[serde(default)]
+    pub ignore_cert_errors: Option<bool>,
+    #[serde(default)]
+    pub allow_desktop_hooks: Option<bool>,
+    #[serde(default)]
+    pub force_tcp_transport: Option<bool>,
+    #[serde(default)]
+    pub hip_enabled: Option<bool>,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub session_expiry_warn_minutes: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedProfileSpec {
+    pub id: String,
+    pub name: String,
+    pub server: String,
+    #[serde(default)]
+    pub protocol: VpnProtocol,
+    #[serde(default)]
+    pub use_direct_gateway: bool,
+    #[serde(default)]
+    pub auth_group: String,
+    #[serde(default)]
+    pub server_cert_pin: String,
+    #[serde(default)]
+    pub environment: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub custom_include_routes: Vec<String>,
+    #[serde(default)]
+    pub custom_exclude_routes: Vec<String>,
+    #[serde(default)]
+    pub custom_dns: Vec<String>,
+    #[serde(default)]
+    pub client_cert_path: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedPolicy {
+    #[serde(default)]
+    pub locked_settings: ManagedLockedSettings,
+    #[serde(default)]
+    pub profiles: Vec<ManagedProfileSpec>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliLaunchAction {
+    ConnectByQuery(String),
+    Disconnect,
+    ImportUri(String),
+}
+
+/// Returns candidate read-only admin policy file locations in precedence order.
+pub fn managed_policy_candidates(config_dir: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+
+    #[cfg(windows)]
+    {
+        if let Ok(pd) = std::env::var("ProgramData") {
+            paths.push(PathBuf::from(pd).join("GPClientOpen").join("managed-profiles.json"));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        paths.push(PathBuf::from(
+            "/Library/Application Support/GPClientOpen/managed-profiles.json",
+        ));
+    }
+
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios"))))]
+    {
+        paths.push(PathBuf::from("/etc/gpclient-open/managed-profiles.json"));
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            paths.push(parent.join("managed-profiles.json"));
+        }
+    }
+
+    paths.push(config_dir.join("managed-profiles.json"));
+    paths
+}
+
+pub fn load_managed_policy(config_dir: &Path) -> Option<ManagedPolicy> {
+    for candidate in managed_policy_candidates(config_dir) {
+        if let Ok(raw) = fs::read_to_string(&candidate) {
+            if let Ok(policy) = serde_json::from_str::<ManagedPolicy>(&raw) {
+                return Some(policy);
+            }
+        }
+    }
+    None
+}
+
+/// Applies admin-locked settings and upserts managed corporate profiles while preserving user credentials.
+pub fn apply_managed_policy(store: &mut PersistedStore, policy: &ManagedPolicy) {
+    let lock = &policy.locked_settings;
+    if let Some(v) = lock.ignore_cert_errors {
+        store.settings.ignore_cert_errors = v;
+    }
+    if let Some(v) = lock.allow_desktop_hooks {
+        store.settings.allow_desktop_hooks = v;
+    }
+    if let Some(v) = lock.force_tcp_transport {
+        store.settings.force_tcp_transport = v;
+    }
+    if let Some(v) = lock.hip_enabled {
+        store.settings.hip_enabled = v;
+    }
+    if let Some(ref v) = lock.proxy_url {
+        store.settings.proxy_url = v.trim().to_string();
+    }
+    if let Some(v) = lock.session_expiry_warn_minutes {
+        store.settings.session_expiry_warn_minutes = v;
+    }
+
+    for spec in &policy.profiles {
+        let id = spec.id.trim();
+        let name = spec.name.trim();
+        let server = spec.server.trim();
+        if id.is_empty() || name.is_empty() || server.is_empty() {
+            continue;
+        }
+
+        if let Some(existing) = store.profiles.iter_mut().find(|p| p.id == id) {
+            existing.name = name.to_string();
+            existing.server = server.to_string();
+            existing.protocol = spec.protocol.clone();
+            existing.use_direct_gateway = spec.use_direct_gateway;
+            existing.auth_group = spec.auth_group.trim().to_string();
+            existing.server_cert_pin = spec.server_cert_pin.trim().to_string();
+            if !spec.environment.trim().is_empty() {
+                existing.environment = spec.environment.trim().to_ascii_lowercase();
+            }
+            if !spec.notes.trim().is_empty() {
+                existing.notes = spec.notes.trim().to_string();
+            }
+            if !spec.custom_include_routes.is_empty() {
+                existing.custom_include_routes = spec.custom_include_routes.clone();
+            }
+            if !spec.custom_exclude_routes.is_empty() {
+                existing.custom_exclude_routes = spec.custom_exclude_routes.clone();
+            }
+            if !spec.custom_dns.is_empty() {
+                existing.custom_dns = spec.custom_dns.clone();
+            }
+            if !spec.client_cert_path.trim().is_empty() {
+                existing.client_cert_path = spec.client_cert_path.trim().to_string();
+            }
+            existing.managed = true;
+        } else {
+            store.profiles.push(VpnProfile {
+                id: id.to_string(),
+                name: name.to_string(),
+                server: server.to_string(),
+                protocol: spec.protocol.clone(),
+                use_direct_gateway: spec.use_direct_gateway,
+                auth_group: spec.auth_group.trim().to_string(),
+                username: String::new(),
+                has_saved_password: false,
+                has_totp_secret: false,
+                pinned: false,
+                environment: spec.environment.trim().to_ascii_lowercase(),
+                server_cert_pin: spec.server_cert_pin.trim().to_string(),
+                notes: spec.notes.trim().to_string(),
+                last_connected_at: None,
+                cached_gateways: Vec::new(),
+                preferred_gateway: None,
+                custom_include_routes: spec.custom_include_routes.clone(),
+                custom_exclude_routes: spec.custom_exclude_routes.clone(),
+                custom_dns: spec.custom_dns.clone(),
+                post_connect_hook: String::new(),
+                post_disconnect_hook: String::new(),
+                client_cert_path: spec.client_cert_path.trim().to_string(),
+                has_client_cert_password: false,
+                managed: true,
+            });
+        }
+    }
+
+    if store.active_profile_id.is_none() {
+        store.active_profile_id = store.profiles.first().map(|p| p.id.clone());
+    }
+}
+
+/// Parses Desktop CLI arguments (`--connect <profile>`, `--disconnect`) and `gpclient://` deep-links.
+#[allow(dead_code)]
+pub fn parse_cli_launch_action(args: &[String]) -> Option<CliLaunchAction> {
+    let mut i = 1; // skip argv[0]
+    while i < args.len() {
+        let arg = args[i].trim();
+        if arg == "--disconnect" {
+            return Some(CliLaunchAction::Disconnect);
+        }
+        if let Some(val) = arg.strip_prefix("--connect=") {
+            let target = val.trim();
+            if !target.is_empty() {
+                return Some(CliLaunchAction::ConnectByQuery(target.to_string()));
+            }
+        }
+        if arg == "--connect" && i + 1 < args.len() {
+            let target = args[i + 1].trim();
+            if !target.is_empty() {
+                return Some(CliLaunchAction::ConnectByQuery(target.to_string()));
+            }
+        }
+        let lower = arg.to_ascii_lowercase();
+        if lower.starts_with("gpclient://disconnect") {
+            return Some(CliLaunchAction::Disconnect);
+        }
+        if lower.starts_with("gpclient://import") {
+            return Some(CliLaunchAction::ImportUri(arg.to_string()));
+        }
+        if lower.starts_with("gpclient://connect") {
+            if let Some((_, query)) = arg.split_once('?') {
+                for pair in query.split('&') {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        let key = k.trim().to_ascii_lowercase();
+                        if key == "profile" || key == "server" || key == "id" {
+                            let decoded = decode(v.trim())
+                                .map(|s| s.into_owned())
+                                .unwrap_or_else(|_| v.trim().to_string());
+                            if !decoded.is_empty() {
+                                return Some(CliLaunchAction::ConnectByQuery(decoded));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::AppSettings;
+
+    #[test]
+    fn merges_managed_profiles_and_enforces_locked_security_policy() {
+        let mut store = PersistedStore {
+            active_profile_id: None,
+            profiles: Vec::new(),
+            settings: AppSettings {
+                ignore_cert_errors: true,
+                allow_desktop_hooks: true,
+                ..AppSettings::default()
+            },
+            session_history: Vec::new(),
+        };
+
+        let policy: ManagedPolicy = serde_json::from_str(
+            r#"{
+                "lockedSettings": {
+                    "ignoreCertErrors": false,
+                    "allowDesktopHooks": false,
+                    "proxyUrl": "http://proxy.corp.local:8080"
+                },
+                "profiles": [
+                    {
+                        "id": "corp-gp-hq",
+                        "name": "HQ GlobalProtect",
+                        "server": "vpn.corp.example",
+                        "protocol": "gp",
+                        "serverCertPin": "pin-sha256:TESTPIN==",
+                        "environment": "production"
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        apply_managed_policy(&mut store, &policy);
+        assert!(!store.settings.ignore_cert_errors);
+        assert!(!store.settings.allow_desktop_hooks);
+        assert_eq!(store.settings.proxy_url, "http://proxy.corp.local:8080");
+        assert_eq!(store.profiles.len(), 1);
+        assert!(store.profiles[0].managed);
+        assert_eq!(store.profiles[0].server_cert_pin, "pin-sha256:TESTPIN==");
+
+        // User saves their username; re-applying policy must preserve it while keeping server pinned
+        store.profiles[0].username = "alice".to_string();
+        store.profiles[0].server_cert_pin = "".to_string();
+        apply_managed_policy(&mut store, &policy);
+        assert_eq!(store.profiles[0].username, "alice");
+        assert_eq!(store.profiles[0].server_cert_pin, "pin-sha256:TESTPIN==");
+    }
+
+    #[test]
+    fn parses_cli_and_deeplink_actions() {
+        let a1 = vec!["gpclient-open".into(), "--connect".into(), "HQ GlobalProtect".into()];
+        assert_eq!(
+            parse_cli_launch_action(&a1),
+            Some(CliLaunchAction::ConnectByQuery("HQ GlobalProtect".into()))
+        );
+
+        let a2 = vec![
+            "gpclient-open".into(),
+            "gpclient://connect?profile=HQ%20GlobalProtect".into(),
+        ];
+        assert_eq!(
+            parse_cli_launch_action(&a2),
+            Some(CliLaunchAction::ConnectByQuery("HQ GlobalProtect".into()))
+        );
+
+        let a3 = vec!["gpclient-open".into(), "--disconnect".into()];
+        assert_eq!(parse_cli_launch_action(&a3), Some(CliLaunchAction::Disconnect));
+
+        let a4 = vec!["gpclient-open".into(), "gpclient://import?v=1&d=abc".into()];
+        assert_eq!(
+            parse_cli_launch_action(&a4),
+            Some(CliLaunchAction::ImportUri("gpclient://import?v=1&d=abc".into()))
+        );
+    }
+}

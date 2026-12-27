@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.7.0)"
+        description: "Release tag (e.g. v1.8.0)"
         required: true
-        default: "v1.7.0"
+        default: "v1.8.0"
 
 permissions:
   contents: write
@@ -41,11 +41,10 @@ jobs:
 
           Cross-platform open-source **Desktop & Android** VPN client built with **Rust (Edition 2024) + Tauri v2**.
 
-          ### What's New (iOS Foundation, Corporate Proxy, Session Expiry Alerts & Desktop Hooks)
-          - **iOS (iPhone / iPad) Network Extension & Rust FFI Foundation:** Added Swift `NEPacketTunnelProvider`, `NETunnelProviderManager`, shared iOS Keychain + Face ID/Touch ID vault, C-ABI FFI (`ios_ffi.rs`), `scripts/sync-ios-project.mjs`, and [`docs/IOS_BUILD_GUIDE.md`](https://github.com/mattmurdock0011/GPClient-Open/blob/main/docs/IOS_BUILD_GUIDE.md).
-          - **Corporate HTTP / HTTPS / SOCKS5 Proxy Support (`--proxy`):** Strictly validated corporate proxy routing across Desktop OpenConnect and all 7 rootless Android VPN engines (pure-Rust HTTP `CONNECT` + RFC 1928/1929 SOCKS5), with automatic credential scrubbing in logs.
-          - **Session Expiry Monitor & One-Click Refresh:** Native Desktop expiry alert (configurable 5–30 min before timeout) plus a live countdown banner and one-click **Refresh Session** button inside the active VPN card.
-          - **Opt-In Desktop Automation Hooks (Post-Connect / Post-Disconnect):** Run per-profile local scripts/commands (e.g. `net use`, SSH tunnels) on connect/disconnect — disabled globally by default, 30s timeout, scrubbed output, and never imported via QR codes.
+          ### What's New (Android SAML WebView, Live TLS Pin Inspector & Enterprise Policy)
+          - **Embedded Android SAML / SSO WebView (`SamlAuthActivity`):** One-tap corporate Okta / Microsoft Entra ID SSO inside a `FLAG_SECURE`, `https://`-locked Android WebView that captures `globalprotectcallback:` directly via JNI and wipes all cookies/cache on exit.
+          - **One-Click Live TLS Pin Inspector (`Fetch Pin`) & Per-Profile mTLS (`.p12` / `.pfx`):** Inspect any gateway's TLS certificate live to pin its X.509 SPKI `pin-sha256:` fingerprint (displaying Subject CN, Issuer CN, and expiry) without disabling TLS verification globally, plus per-profile client certificates with vault-encrypted passphrases.
+          - **Enterprise Managed Deployment (`managed-profiles.json`) & CLI / Deep-Link Control:** Deploy read-only corporate profiles and locked security overrides (`ignoreCertErrors: false`, `allowDesktopHooks: false`) via GPO/Intune/MDM, and script Desktop sessions via `--connect`, `--disconnect`, or `gpclient://connect?profile=...`.
 
           See [`CHANGELOG.md`](https://github.com/mattmurdock0011/GPClient-Open/blob/main/CHANGELOG.md) for full details.
           EOF

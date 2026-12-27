@@ -10,6 +10,7 @@ import {
   PROTOCOL_OPTIONS,
   type ProfileEnvironment,
   type SaveProfileInput,
+  type ServerCertInspection,
   type TotpCodeSnapshot,
   type VpnProfile,
   type VpnProtocol,
@@ -38,6 +39,7 @@ interface ProfileDialogProps {
   onDuplicate?: (profileId: string) => Promise<void>;
   onClearPassword: (profileId: string) => Promise<void>;
   onClearTotp: (profileId: string) => Promise<void>;
+  onClearCertPassword?: (profileId: string) => Promise<void>;
   onClearGatewayCache: (profileId: string) => Promise<void>;
 }
 
@@ -53,6 +55,7 @@ export function ProfileDialog({
   onDuplicate,
   onClearPassword,
   onClearTotp,
+  onClearCertPassword,
   onClearGatewayCache,
 }: ProfileDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -87,6 +90,10 @@ export function ProfileDialog({
   const [customDns, setCustomDns] = useState("");
   const [postConnectHook, setPostConnectHook] = useState("");
   const [postDisconnectHook, setPostDisconnectHook] = useState("");
+  const [clientCertPath, setClientCertPath] = useState("");
+  const [clientCertPassword, setClientCertPassword] = useState("");
+  const [fetchingPin, setFetchingPin] = useState(false);
+  const [certInspection, setCertInspection] = useState<ServerCertInspection | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -164,6 +171,9 @@ export function ProfileDialog({
       stopTotpCamera();
       setPassword("");
       setTotpSecret("");
+      setClientCertPassword("");
+      setCertInspection(null);
+      setFetchingPin(false);
       setShowPassword(false);
       if (editing) {
         setName(editing.name);
@@ -180,6 +190,7 @@ export function ProfileDialog({
         setCustomDns((editing.customDns ?? []).join(", "));
         setPostConnectHook(editing.postConnectHook ?? "");
         setPostDisconnectHook(editing.postDisconnectHook ?? "");
+        setClientCertPath(editing.clientCertPath ?? "");
         setAdvancedOpen(false);
       } else {
         setName("");
@@ -196,6 +207,7 @@ export function ProfileDialog({
         setCustomDns("");
         setPostConnectHook("");
         setPostDisconnectHook("");
+        setClientCertPath("");
         setAdvancedOpen(false);
       }
       if (!dlg.open) dlg.showModal();
@@ -342,6 +354,12 @@ export function ProfileDialog({
         customDns: parseList(customDns),
         postConnectHook: postConnectHook.trim(),
         postDisconnectHook: postDisconnectHook.trim(),
+        clientCertPath: clientCertPath.trim(),
+        clientCertPassword: editing
+          ? clientCertPassword.length > 0
+            ? clientCertPassword
+            : null
+          : clientCertPassword || null,
       });
       onClose();
     } catch (err) {
@@ -379,6 +397,12 @@ export function ProfileDialog({
           {error && (
             <div className="notice-banner error" role="alert">
               {error}
+            </div>
+          )}
+
+          {editing?.managed && (
+            <div className="notice-banner" role="status">
+              {t.managedProfileNotice}
             </div>
           )}
 
@@ -744,7 +768,29 @@ export function ProfileDialog({
               </div>
 
               <div className="field">
-                <label htmlFor="prof-pin">{t.certPinLabel}</label>
+                <div className="field-label-row">
+                  <label htmlFor="prof-pin">{t.certPinLabel}</label>
+                  <button
+                    type="button"
+                    className="link-action"
+                    disabled={fetchingPin || !server.trim()}
+                    onClick={async () => {
+                      setFetchingPin(true);
+                      setError(null);
+                      try {
+                        const info = await vpnApi.inspectServerCertificate(server.trim());
+                        setServerCertPin(info.pinSha256);
+                        setCertInspection(info);
+                      } catch (err) {
+                        setError(String(err));
+                      } finally {
+                        setFetchingPin(false);
+                      }
+                    }}
+                  >
+                    {fetchingPin ? t.fetchingPinLabel : t.fetchPinBtn}
+                  </button>
+                </div>
                 <input
                   id="prof-pin"
                   type="text"
@@ -754,7 +800,74 @@ export function ProfileDialog({
                   placeholder={t.certPinPlaceholder}
                   spellCheck={false}
                 />
+                {certInspection && (
+                  <span className="field-help">
+                    {t.certInspectSummary
+                      .replace("{cn}", certInspection.subjectCn || certInspection.host)
+                      .replace("{issuer}", certInspection.issuerCn || "—")
+                      .replace("{expires}", certInspection.notAfter || "—")}
+                  </span>
+                )}
               </div>
+
+              <div className="field">
+                <div className="field-label-row">
+                  <label htmlFor="prof-client-cert">{t.clientCertLabel}</label>
+                  {!isAndroid && (
+                    <button
+                      type="button"
+                      className="link-action"
+                      onClick={async () => {
+                        const chosen = await vpnApi.pickFile([
+                          { name: "Certificates", extensions: ["p12", "pfx", "pem", "crt"] },
+                        ]);
+                        if (chosen) setClientCertPath(chosen);
+                      }}
+                    >
+                      {dict.common.browse}
+                    </button>
+                  )}
+                </div>
+                <input
+                  id="prof-client-cert"
+                  type="text"
+                  className="text-input mono"
+                  value={clientCertPath}
+                  onChange={(e) => setClientCertPath(e.target.value)}
+                  placeholder={t.clientCertPlaceholder}
+                  spellCheck={false}
+                />
+              </div>
+
+              {clientCertPath.trim().length > 0 && (
+                <div className="field">
+                  <div className="field-label-row">
+                    <label htmlFor="prof-client-cert-pass">{t.clientCertPassLabel}</label>
+                    {editing?.hasClientCertPassword && onClearCertPassword && (
+                      <button
+                        type="button"
+                        className="link-action"
+                        onClick={() => void onClearCertPassword(editing.id)}
+                      >
+                        {t.clearSavedPassword}
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    id="prof-client-cert-pass"
+                    type="password"
+                    className="text-input"
+                    value={clientCertPassword}
+                    onChange={(e) => setClientCertPassword(e.target.value)}
+                    placeholder={
+                      editing?.hasClientCertPassword
+                        ? t.passwordPlaceholderSaved
+                        : t.clientCertPassPlaceholder
+                    }
+                    autoComplete="off"
+                  />
+                </div>
+              )}
 
               <div className="field">
                 <label htmlFor="prof-inc-routes">{t.customIncludeRoutesLabel}</label>

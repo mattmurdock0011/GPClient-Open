@@ -75,6 +75,12 @@ pub struct VpnProfile {
     pub post_connect_hook: String,
     #[serde(default)]
     pub post_disconnect_hook: String,
+    #[serde(default)]
+    pub client_cert_path: String,
+    #[serde(default)]
+    pub has_client_cert_password: bool,
+    #[serde(default)]
+    pub managed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,6 +114,11 @@ pub struct SaveProfileInput {
     pub post_connect_hook: String,
     #[serde(default)]
     pub post_disconnect_hook: String,
+    #[serde(default)]
+    pub client_cert_path: String,
+    /// Some("") clears cert passphrase, Some("pass") updates it, None keeps existing
+    #[serde(default)]
+    pub client_cert_password: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -351,6 +362,19 @@ pub struct GatewayLatencyResult {
 pub struct TotpCodeSnapshot {
     pub code: String,
     pub seconds_remaining: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerCertInspection {
+    pub host: String,
+    pub port: u16,
+    pub pin_sha256: String,
+    pub cert_sha256_hex: String,
+    pub subject_cn: String,
+    pub issuer_cn: String,
+    pub not_before: String,
+    pub not_after: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

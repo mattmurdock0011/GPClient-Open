@@ -3,6 +3,7 @@ mod commands;
 #[cfg(desktop)]
 mod desktop_os;
 mod diagnostics;
+mod managed_policy;
 mod models;
 mod storage;
 mod totp;
@@ -90,6 +91,8 @@ pub fn run() {
             let handle_session = app.handle().clone();
             #[cfg(desktop)]
             let prev_vpn_state = Mutex::new(VpnState::Disconnected);
+            #[cfg(target_os = "android")]
+            let saml_activity_launched = std::sync::atomic::AtomicBool::new(false);
 
             backend.set_callbacks(
                 Arc::new(move |snapshot| {
@@ -187,6 +190,16 @@ pub fn run() {
                             }
                         } else {
                             backend::gpst_android::jni_stop_sms_consent();
+                        }
+
+                        if snapshot.state == VpnState::WaitingForSaml {
+                            if !saml_activity_launched.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                                if let Some(url_str) = snapshot.pending_saml_url.as_deref() {
+                                    let _ = backend::gpst_android::jni_launch_saml_auth(url_str);
+                                }
+                            }
+                        } else {
+                            saml_activity_launched.store(false, std::sync::atomic::Ordering::SeqCst);
                         }
 
                         let (tile_code, tile_sub) = match snapshot.state {
@@ -431,7 +444,50 @@ pub fn run() {
                 let _ = tray_builder.build(app)?;
                 refresh_desktop_tray(app.handle());
 
-                if initial_settings.auto_connect_on_launch {
+                let cli_args: Vec<String> = std::env::args().collect();
+                if let Some(action) = managed_policy::parse_cli_launch_action(&cli_args) {
+                    let handle_cli = app.handle().clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(1200));
+                        let Some(st) = handle_cli.try_state::<AppState>() else {
+                            return;
+                        };
+                        match action {
+                            managed_policy::CliLaunchAction::ConnectByQuery(query) => {
+                                let q_low = query.trim().to_ascii_lowercase();
+                                let (prof_opt, sets) = {
+                                    let mut store = st.store.lock().unwrap();
+                                    let found = store
+                                        .profiles
+                                        .iter()
+                                        .find(|p| {
+                                            p.id.eq_ignore_ascii_case(&query)
+                                                || p.name.eq_ignore_ascii_case(&query)
+                                                || p.server.eq_ignore_ascii_case(&query)
+                                                || p.name.to_ascii_lowercase().contains(&q_low)
+                                        })
+                                        .cloned();
+                                    if let Some(ref p) = found {
+                                        store.active_profile_id = Some(p.id.clone());
+                                        let _ = st.storage.save_store(&store);
+                                    }
+                                    (found, store.settings.clone())
+                                };
+                                if let Some(profile) = prof_opt {
+                                    if let Some(pw) = st.storage.get_password(&profile.id) {
+                                        let _ = st.backend.connect(&profile, pw, &sets);
+                                    }
+                                }
+                            }
+                            managed_policy::CliLaunchAction::Disconnect => {
+                                let _ = st.backend.disconnect();
+                            }
+                            managed_policy::CliLaunchAction::ImportUri(uri) => {
+                                let _ = handle_cli.emit("vpn://import-uri", uri);
+                            }
+                        }
+                    });
+                } else if initial_settings.auto_connect_on_launch {
                     let handle_autoconnect = app.handle().clone();
                     std::thread::spawn(move || {
                         std::thread::sleep(std::time::Duration::from_millis(1200));
@@ -495,6 +551,8 @@ pub fn run() {
             commands::toggle_profile_pin,
             commands::duplicate_profile,
             commands::get_profile_totp_code,
+            commands::inspect_server_certificate,
+            commands::clear_profile_cert_password,
             commands::probe_gateways_latency,
             commands::clear_profile_password,
             commands::clear_profile_totp,

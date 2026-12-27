@@ -36,6 +36,17 @@ export interface TotpCodeSnapshot {
   secondsRemaining: number;
 }
 
+export interface ServerCertInspection {
+  host: string;
+  port: number;
+  pinSha256: string;
+  certSha256Hex: string;
+  subjectCn: string;
+  issuerCn: string;
+  notBefore: string;
+  notAfter: string;
+}
+
 export type LanguageCode = "en" | "de" | "es" | "fr" | "tr";
 export type ThemeMode = "light" | "system" | "dark";
 export type ProfileEnvironment = "" | "production" | "staging" | "client" | "personal";
@@ -62,6 +73,9 @@ export interface VpnProfile {
   customDns?: string[];
   postConnectHook?: string;
   postDisconnectHook?: string;
+  clientCertPath?: string;
+  hasClientCertPassword?: boolean;
+  managed?: boolean;
 }
 
 export interface SaveProfileInput {
@@ -83,6 +97,8 @@ export interface SaveProfileInput {
   customDns?: string[];
   postConnectHook?: string;
   postDisconnectHook?: string;
+  clientCertPath?: string;
+  clientCertPassword?: string | null;
 }
 
 export interface AppSettings {

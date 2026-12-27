@@ -5224,6 +5224,86 @@ pub fn jni_update_tile_state(state_code: i32, subtitle: &str) {
     std::mem::forget(context_obj);
 }
 
+/// Launches the embedded FLAG_SECURE Android SAML WebView Activity (`SamlAuthActivity`).
+pub fn jni_launch_saml_auth(login_url: &str) -> bool {
+    if !login_url.trim().to_ascii_lowercase().starts_with("https://") {
+        return false;
+    }
+    let ctx = ndk_context::android_context();
+    let Ok(vm) = (unsafe { JavaVM::from_raw(ctx.vm().cast()) }) else {
+        return false;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return false;
+    };
+    let context_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
+    let launched = (|| -> Option<bool> {
+        let cls = jni_load_bridge_class(&mut env, &context_obj, "org.gpclientopen.desktop.VpnBridge")?;
+        let j_url = env.new_string(login_url.trim()).ok()?;
+        env.call_static_method(
+            cls,
+            "launchSamlAuth",
+            "(Landroid/content/Context;Ljava/lang/String;)Z",
+            &[JValue::Object(&context_obj), JValue::Object(&j_url)],
+        )
+        .ok()?
+        .z()
+        .ok()
+    })()
+    .unwrap_or(false);
+    std::mem::forget(context_obj);
+    launched
+}
+
+/// JNI callback invoked by `SamlAuthActivity` when `globalprotectcallback:` or `<prelogin-cookie>` is captured.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_gpclientopen_desktop_VpnBridge_nativeOnSamlCallback(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    payload: JString<'_>,
+    username: JString<'_>,
+) {
+    let raw = env
+        .get_string(&payload)
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let user_raw = env
+        .get_string(&username)
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+
+    let (cookie, parsed_user) = if trimmed.to_ascii_lowercase().starts_with("globalprotectcallback:") {
+        if let Some((u, c)) = gp_auth::parse_saml_callback_url(trimmed) {
+            (c, u)
+        } else {
+            return;
+        }
+    } else {
+        let u = if user_raw.trim().is_empty() {
+            None
+        } else {
+            Some(user_raw.trim().to_string())
+        };
+        (trimmed.to_string(), u)
+    };
+
+    let handle_opt = SMS_OTP_APP_HANDLE.lock().unwrap().clone();
+    if let Some(app_handle) = handle_opt {
+        if let Some(st) = app_handle.try_state::<crate::commands::AppState>() {
+            st.backend.emit_external_log(
+                "INFO",
+                "[GPClient Open] Captured SAML SSO session token from embedded Android WebView."
+                    .to_string(),
+            );
+            let _ = st.backend.submit_saml(&cookie, parsed_user.as_deref());
+        }
+    }
+}
+
 /// Called from Android Notification "Disconnect" button, Quick Settings Tile, or VpnService.onRevoke().
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_gpclientopen_desktop_VpnBridge_nativeRequestDisconnect(

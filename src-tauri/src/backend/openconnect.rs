@@ -31,6 +31,9 @@ static SAFE_TOKEN_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"^[^\r\n"'`;&|<>]+$"#).unwrap());
 static PASSWORD_PROMPT_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)Password\s*:\s*$").unwrap());
+static CERT_PASSPHRASE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:PKCS#?12|PEM|certificate|key)\s+pass\s*phrase|pass\s*phrase\s*:\s*$").unwrap()
+});
 static GENERIC_OTP_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:Response|Answer|Code|PIN|Verification|Challenge)\s*:\s*$").unwrap()
 });
@@ -71,6 +74,7 @@ struct SessionRuntime {
     // Kept in memory only during active handshake (cleared on Connected/Error/Disconnect)
     pending_password: String,
     session_password: String,
+    pending_cert_password: String,
     password_sent: bool,
     password_sent_at: Option<Instant>,
     sms_prompt_active: bool,
@@ -122,6 +126,7 @@ impl Default for SessionRuntime {
             saw_gateway_missing: false,
             pending_password: String::new(),
             session_password: String::new(),
+            pending_cert_password: String::new(),
             password_sent: false,
             password_sent_at: None,
             sms_prompt_active: false,
@@ -278,9 +283,16 @@ impl OpenConnectDesktopBackend {
         {
             args.push(format!("--local-hostname={}", settings.custom_hostname.trim()));
         }
-        if settings.client_cert_enabled && is_safe_file_arg(&settings.client_cert_path) {
+        let effective_cert = if is_safe_file_arg(&profile.client_cert_path) {
+            Some(profile.client_cert_path.trim())
+        } else if settings.client_cert_enabled && is_safe_file_arg(&settings.client_cert_path) {
+            Some(settings.client_cert_path.trim())
+        } else {
+            None
+        };
+        if let Some(cert_path) = effective_cert {
             args.push("--certificate".to_string());
-            args.push(settings.client_cert_path.trim().to_string());
+            args.push(cert_path.to_string());
         }
         if settings.hip_enabled
             && settings.hip_generation_mode == "custom_script"
@@ -365,9 +377,16 @@ impl OpenConnectDesktopBackend {
         {
             args.push(format!("--local-hostname={}", settings.custom_hostname.trim()));
         }
-        if settings.client_cert_enabled && is_safe_file_arg(&settings.client_cert_path) {
+        let effective_cert = if is_safe_file_arg(&portal_profile.client_cert_path) {
+            Some(portal_profile.client_cert_path.trim())
+        } else if settings.client_cert_enabled && is_safe_file_arg(&settings.client_cert_path) {
+            Some(settings.client_cert_path.trim())
+        } else {
+            None
+        };
+        if let Some(cert_path) = effective_cert {
             args.push("--certificate".to_string());
-            args.push(settings.client_cert_path.trim().to_string());
+            args.push(cert_path.to_string());
         }
         if settings.hip_enabled
             && settings.hip_generation_mode == "custom_script"
@@ -660,6 +679,10 @@ impl OpenConnectDesktopBackend {
 
             rt.pending_password = password.clone();
             rt.session_password = password;
+            rt.pending_cert_password = self
+                .storage
+                .get_client_cert_password(&profile.id)
+                .unwrap_or_default();
             rt.password_sent = false;
             rt.password_sent_at = None;
             rt.sms_prompt_active = false;
@@ -977,6 +1000,33 @@ impl OpenConnectDesktopBackend {
                 }
             }
             return;
+        }
+
+        // 3b. Per-profile PKCS#12 / PEM client certificate passphrase prompt (never passed via CLI args)
+        if CERT_PASSPHRASE_REGEX.is_match(line) {
+            let cert_send = {
+                let mut rt = self.runtime.lock().unwrap();
+                if !rt.pending_cert_password.is_empty() && !rt.user_requested_disconnect {
+                    if is_partial {
+                        rt.line_buffer.clear();
+                    }
+                    let cpw = std::mem::take(&mut rt.pending_cert_password);
+                    Some((cpw, rt.process.clone()))
+                } else {
+                    None
+                }
+            };
+            if let Some((cpw, Some(proc))) = cert_send {
+                self.emit_log(
+                    "INFO",
+                    "[GPClient Open] Unlocking client certificate with saved passphrase.".to_string(),
+                );
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(80));
+                    let _ = proc.send_line(&cpw);
+                });
+                return;
+            }
         }
 
         // 4. Password prompt (Portal first, and Gateway second if gateway also asks after portal selection)
@@ -1442,6 +1492,7 @@ impl OpenConnectDesktopBackend {
 
             rt.pending_password.clear();
             rt.session_password.clear();
+            rt.pending_cert_password.clear();
             rt.sms_prompt_active = false;
             rt.cert_prompt_active = false;
             rt.gateway_prompt_active = false;
@@ -3589,6 +3640,9 @@ mod tests {
             custom_dns: Vec::new(),
             post_connect_hook: String::new(),
             post_disconnect_hook: String::new(),
+            client_cert_path: String::new(),
+            has_client_cert_password: false,
+            managed: false,
         };
         let mut settings = AppSettings::default();
         settings.reported_os = "win".into();
@@ -3627,6 +3681,9 @@ mod tests {
             custom_dns: Vec::new(),
             post_connect_hook: String::new(),
             post_disconnect_hook: String::new(),
+            client_cert_path: String::new(),
+            has_client_cert_password: false,
+            managed: false,
         };
         let settings = AppSettings::default();
         assert!(OpenConnectDesktopBackend::build_cli_args(&profile, &settings).is_err());
@@ -3667,6 +3724,9 @@ mod tests {
             custom_dns: Vec::new(),
             post_connect_hook: String::new(),
             post_disconnect_hook: String::new(),
+            client_cert_path: String::new(),
+            has_client_cert_password: false,
+            managed: false,
         };
 
         let usable = usable_cached_gateways(&portal);
@@ -3740,6 +3800,9 @@ mod tests {
             custom_dns: vec!["10.0.0.53".into(), "1.1.1.1".into()],
             post_connect_hook: String::new(),
             post_disconnect_hook: String::new(),
+            client_cert_path: String::new(),
+            has_client_cert_password: false,
+            managed: false,
         };
 
         let win_cmd = build_custom_vpnc_wrapper_content(
@@ -3848,9 +3911,14 @@ mod tests {
             custom_dns: Vec::new(),
             post_connect_hook: String::new(),
             post_disconnect_hook: String::new(),
+            client_cert_path: r"C:\Certs\corp-user.p12".to_string(),
+            has_client_cert_password: true,
+            managed: false,
         };
         let args = OpenConnectDesktopBackend::build_cli_args(&profile, &settings).unwrap();
         assert!(args.iter().any(|a| a == "--proxy=socks5://127.0.0.1:1080"));
+        assert!(args.iter().any(|a| a == "--certificate"));
+        assert!(args.iter().any(|a| a == r"C:\Certs\corp-user.p12"));
 
         settings.proxy_url = "http://proxy:8080; calc.exe".to_string();
         assert!(OpenConnectDesktopBackend::build_cli_args(&profile, &settings).is_err());

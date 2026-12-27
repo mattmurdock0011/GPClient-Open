@@ -54,6 +54,9 @@ object VpnBridge {
     @JvmStatic
     external fun nativeOnNetworkChanged(isAvailable: Boolean, transport: String)
 
+    @JvmStatic
+    external fun nativeOnSamlCallback(payload: String, username: String)
+
     fun attachActivity(activity: Activity) {
         activityRef = WeakReference(activity)
     }
@@ -105,6 +108,35 @@ object VpnBridge {
                 Log.w(TAG, "nativeOnNetworkChanged warning: ${e.message}")
             }
         }.start()
+    }
+
+    fun deliverSamlCallback(payload: String, username: String) {
+        Thread {
+            try {
+                nativeOnSamlCallback(payload, username)
+            } catch (e: Throwable) {
+                Log.w(TAG, "nativeOnSamlCallback warning: ${e.message}")
+            }
+        }.start()
+    }
+
+    @JvmStatic
+    fun launchSamlAuth(context: Context, loginUrl: String): Boolean {
+        val trimmed = loginUrl.trim()
+        if (!trimmed.lowercase().startsWith("https://")) {
+            return false
+        }
+        return try {
+            val intent = Intent(context.applicationContext, SamlAuthActivity::class.java).apply {
+                putExtra(SamlAuthActivity.EXTRA_LOGIN_URL, trimmed)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.applicationContext.startActivity(intent)
+            true
+        } catch (e: Throwable) {
+            Log.w(TAG, "launchSamlAuth failed: ${e.message}")
+            false
+        }
     }
 
     fun onActivityResult(requestCode: Int, resultCode: Int) {
