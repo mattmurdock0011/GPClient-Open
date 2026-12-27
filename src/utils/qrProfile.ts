@@ -26,6 +26,9 @@ interface QrPayloadV1 {
   u?: string;
   cp?: string;
   nt?: string;
+  inc?: string[];
+  exc?: string[];
+  dns?: string[];
   enc?: EncryptedPasswordBlob;
 }
 
@@ -129,6 +132,9 @@ export async function encodeProfileToQrUri(
   if (profile.username.trim()) payload.u = profile.username.trim();
   if (profile.serverCertPin.trim()) payload.cp = profile.serverCertPin.trim();
   if (profile.notes.trim()) payload.nt = profile.notes.trim();
+  if (profile.customIncludeRoutes?.length) payload.inc = profile.customIncludeRoutes;
+  if (profile.customExcludeRoutes?.length) payload.exc = profile.customExcludeRoutes;
+  if (profile.customDns?.length) payload.dns = profile.customDns;
 
   if (passwordToEncrypt && passwordToEncrypt.password) {
     payload.enc = await encryptPasswordWithPin(
@@ -182,6 +188,9 @@ export function parseProfileFromQrUri(rawInput: string): ParsedQrProfile {
       username: typeof data.u === "string" ? data.u.trim() : "",
       serverCertPin: typeof data.cp === "string" ? data.cp.trim() : "",
       notes: typeof data.nt === "string" ? data.nt.trim() : "",
+      customIncludeRoutes: Array.isArray(data.inc) ? data.inc.filter((x): x is string => typeof x === "string") : [],
+      customExcludeRoutes: Array.isArray(data.exc) ? data.exc.filter((x): x is string => typeof x === "string") : [],
+      customDns: Array.isArray(data.dns) ? data.dns.filter((x): x is string => typeof x === "string") : [],
     },
     encryptedPassword,
   };

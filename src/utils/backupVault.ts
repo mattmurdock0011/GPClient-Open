@@ -20,6 +20,9 @@ export interface BackupProfileItem {
   password?: string;
   serverCertPin: string;
   notes: string;
+  customIncludeRoutes?: string[];
+  customExcludeRoutes?: string[];
+  customDns?: string[];
 }
 
 interface EncryptedVaultEnvelope {
@@ -98,6 +101,9 @@ export async function createEncryptedBackupFile(
       password: passwordsById[p.id] ?? undefined,
       serverCertPin: p.serverCertPin,
       notes: p.notes,
+      customIncludeRoutes: p.customIncludeRoutes ?? [],
+      customExcludeRoutes: p.customExcludeRoutes ?? [],
+      customDns: p.customDns ?? [],
     })),
   };
 
@@ -177,5 +183,14 @@ export async function decryptBackupFile(
       password: typeof p.password === "string" ? p.password : "",
       serverCertPin: typeof p.serverCertPin === "string" ? p.serverCertPin : "",
       notes: typeof p.notes === "string" ? p.notes : "",
+      customIncludeRoutes: Array.isArray(p.customIncludeRoutes)
+        ? p.customIncludeRoutes.filter((x): x is string => typeof x === "string")
+        : [],
+      customExcludeRoutes: Array.isArray(p.customExcludeRoutes)
+        ? p.customExcludeRoutes.filter((x): x is string => typeof x === "string")
+        : [],
+      customDns: Array.isArray(p.customDns)
+        ? p.customDns.filter((x): x is string => typeof x === "string")
+        : [],
     }));
 }

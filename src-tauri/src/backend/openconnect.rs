@@ -1,8 +1,8 @@
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::mpsc;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{Local, Utc};
 use regex::Regex;
@@ -98,6 +98,8 @@ struct SessionRuntime {
     requested_hip_md5: Option<String>,
     hip_submitted: bool,
     telemetry_running: bool,
+    last_wake_detected_at: Option<Instant>,
+    last_wake_reconnect_at: Option<Instant>,
 }
 
 impl Default for SessionRuntime {
@@ -140,6 +142,8 @@ impl Default for SessionRuntime {
             requested_hip_md5: None,
             hip_submitted: false,
             telemetry_running: false,
+            last_wake_detected_at: None,
+            last_wake_reconnect_at: None,
         }
     }
 }
@@ -186,7 +190,16 @@ impl OpenConnectDesktopBackend {
         self.runtime.lock().unwrap().logs.clear();
     }
 
+    #[cfg(test)]
     pub fn build_cli_args(profile: &VpnProfile, settings: &AppSettings) -> Result<Vec<String>, String> {
+        Self::build_cli_args_with_script(profile, settings, None)
+    }
+
+    pub fn build_cli_args_with_script(
+        profile: &VpnProfile,
+        settings: &AppSettings,
+        script_override: Option<&str>,
+    ) -> Result<Vec<String>, String> {
         let server = profile.server.trim();
         let username = profile.username.trim();
         let cert_pin = profile.server_cert_pin.trim();
@@ -265,6 +278,9 @@ impl OpenConnectDesktopBackend {
             args.push("--csd-wrapper".to_string());
             args.push(settings.hip_script_path.trim().to_string());
         }
+        if let Some(script_path) = script_override.filter(|s| !s.trim().is_empty()) {
+            args.push(format!("--script={script_path}"));
+        }
 
         match settings.log_level.as_str() {
             "debug" => args.push("-v".to_string()),
@@ -276,11 +292,12 @@ impl OpenConnectDesktopBackend {
         Ok(args)
     }
 
-    pub fn build_cookie_tunnel_args(
+    pub fn build_cookie_tunnel_args_with_script(
         gateway_host: &str,
         portal_profile: &VpnProfile,
         settings: &AppSettings,
         identity: &GpClientIdentity,
+        script_override: Option<&str>,
     ) -> Result<Vec<String>, String> {
         let gw = gateway_host.trim();
         if gw.is_empty() || !SAFE_SERVER_REGEX.is_match(gw) {
@@ -345,6 +362,9 @@ impl OpenConnectDesktopBackend {
             args.push("--csd-wrapper".to_string());
             args.push(settings.hip_script_path.trim().to_string());
         }
+        if let Some(script_path) = script_override.filter(|s| !s.trim().is_empty()) {
+            args.push(format!("--script={script_path}"));
+        }
 
         match settings.log_level.as_str() {
             "debug" => args.push("-v".to_string()),
@@ -354,6 +374,49 @@ impl OpenConnectDesktopBackend {
 
         args.push(gw.to_string());
         Ok(args)
+    }
+
+    fn maybe_prepare_custom_vpnc_script(
+        &self,
+        profile: &VpnProfile,
+        settings: &AppSettings,
+    ) -> Option<String> {
+        if profile.custom_include_routes.is_empty()
+            && profile.custom_exclude_routes.is_empty()
+            && profile.custom_dns.is_empty()
+        {
+            return None;
+        }
+        let base_script = resolve_default_vpnc_script(&settings.openconnect_path)?;
+        let content = build_custom_vpnc_wrapper_content(profile, &base_script, cfg!(windows))?;
+        let scripts_dir = self.storage.config_dir().join("scripts");
+        if std::fs::create_dir_all(&scripts_dir).is_err() {
+            return None;
+        }
+        let filename = if cfg!(windows) {
+            "gpclient_vpnc_wrapper.cmd"
+        } else {
+            "gpclient_vpnc_wrapper.sh"
+        };
+        let dest = scripts_dir.join(filename);
+        if std::fs::write(&dest, content).is_err() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o700));
+        }
+        self.emit_log(
+            "INFO",
+            format!(
+                "[GPClient Open] Profil özel ağ kuralları aktif (dahil: {}, hariç: {}, DNS: {}).",
+                profile.custom_include_routes.len(),
+                profile.custom_exclude_routes.len(),
+                profile.custom_dns.len()
+            ),
+        );
+        Some(dest.to_string_lossy().to_string())
     }
 
     fn emit_log(&self, level: &str, message: String) {
@@ -532,7 +595,12 @@ impl OpenConnectDesktopBackend {
             return Err(format!("openconnect.exe bulunamadı: {oc_path}"));
         }
 
-        let args = OpenConnectDesktopBackend::build_cli_args(profile, settings)?;
+        let script_override = self.maybe_prepare_custom_vpnc_script(profile, settings);
+        let args = OpenConnectDesktopBackend::build_cli_args_with_script(
+            profile,
+            settings,
+            script_override.as_deref(),
+        )?;
 
         {
             let mut rt = self.runtime.lock().unwrap();
@@ -1167,6 +1235,67 @@ impl OpenConnectDesktopBackend {
             return;
         }
 
+        let wake_recovery = {
+            let mut rt = self.runtime.lock().unwrap();
+            let auto_wake = rt
+                .active_settings
+                .as_ref()
+                .map(|s| s.auto_reconnect_on_wake)
+                .unwrap_or(true);
+            let recent_wake = rt
+                .last_wake_detected_at
+                .map(|t| t.elapsed() < Duration::from_secs(45))
+                .unwrap_or(false);
+            let cooldown_ok = rt
+                .last_wake_reconnect_at
+                .map(|t| t.elapsed() > Duration::from_secs(60))
+                .unwrap_or(true);
+
+            if !rt.user_requested_disconnect
+                && rt.status.state == VpnState::Connected
+                && auto_wake
+                && recent_wake
+                && cooldown_ok
+            {
+                let prof = rt
+                    .original_portal_profile
+                    .clone()
+                    .or_else(|| rt.active_profile.clone());
+                let sets = rt.active_settings.clone().unwrap_or_default();
+                if let Some(p) = prof {
+                    if let Some(pw) = self.storage.get_password(&p.id) {
+                        rt.last_wake_reconnect_at = Some(Instant::now());
+                        rt.process = None;
+                        rt.telemetry_running = false;
+                        rt.status.state = VpnState::Connecting;
+                        rt.status.message = "Uyku sonrası VPN bağlantısı yenileniyor...".to_string();
+                        rt.status.latency_ms = None;
+                        Some((p, pw, sets, rt.status.clone()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some((prof, pw, sets, snap)) = wake_recovery {
+            self.emit_log(
+                "INFO",
+                "[GPClient Open] Sistem uykusundan sonra düşen tünel otomatik olarak yeniden kuruluyor...".to_string(),
+            );
+            self.emit_state(snap);
+            let backend = Arc::clone(self);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1500));
+                let _ = backend.connect(&prof, pw, &sets);
+            });
+            return;
+        }
+
         self.emit_log("INFO", format!("[GPClient Open] Oturum sonlandı (kod: {exit_code})."));
         let snap = {
             let mut rt = self.runtime.lock().unwrap();
@@ -1192,6 +1321,7 @@ impl OpenConnectDesktopBackend {
             rt.status.tx_bytes = 0;
             rt.status.rx_bps = 0;
             rt.status.tx_bps = 0;
+            rt.status.latency_ms = None;
 
             if rt.user_requested_disconnect || rt.status.state == VpnState::Disconnecting {
                 if rt.status.state != VpnState::Error {
@@ -1326,39 +1456,159 @@ impl OpenConnectDesktopBackend {
         std::thread::spawn(move || {
             let mut baseline: Option<(u64, u64)> = None;
             let mut prev: Option<(u64, u64, Instant)> = None;
+            let mut last_wall = SystemTime::now();
+            let mut last_mono = Instant::now();
+            let mut tick_count: u32 = 0;
 
             loop {
                 std::thread::sleep(Duration::from_secs(2));
-                {
+                let (active_server, auto_wake_enabled, proc_running) = {
                     let rt = backend.runtime.lock().unwrap();
                     if rt.status.state != VpnState::Connected || !rt.telemetry_running {
                         break;
                     }
+                    (
+                        rt.status.active_server.clone(),
+                        rt.active_settings
+                            .as_ref()
+                            .map(|s| s.auto_reconnect_on_wake)
+                            .unwrap_or(true),
+                        rt.process.as_ref().map(|p| p.is_running()).unwrap_or(false),
+                    )
+                };
+
+                // Detect system sleep / suspend via wall-clock or monotonic jump (> 15s for a 2s sleep)
+                let now_wall = SystemTime::now();
+                let wall_jump = now_wall.duration_since(last_wall).unwrap_or_default();
+                let mono_jump = last_mono.elapsed();
+                last_wall = now_wall;
+                last_mono = Instant::now();
+
+                let woke_from_sleep =
+                    wall_jump >= Duration::from_secs(15) || mono_jump >= Duration::from_secs(15);
+                if woke_from_sleep {
+                    let secs = wall_jump.max(mono_jump).as_secs();
+                    backend.runtime.lock().unwrap().last_wake_detected_at = Some(Instant::now());
+                    backend.emit_log(
+                        "INFO",
+                        format!(
+                            "[GPClient Open] Sistem uykudan uyandı (~{secs} sn); VPN tünel sağlığı denetleniyor..."
+                        ),
+                    );
+                    if auto_wake_enabled {
+                        // Give NIC / Wi-Fi a short moment to come back up, then check gateway reachability
+                        let host_clean = extract_bare_host(&active_server);
+                        let mut reachable = false;
+                        for _ in 0..4 {
+                            std::thread::sleep(Duration::from_secs(2));
+                            if let Some(rtt) =
+                                probe_tcp_rtt(&host_clean, 443, Duration::from_millis(1500))
+                            {
+                                let ms = rtt.as_millis().max(1) as u32;
+                                let snap_opt = {
+                                    let mut rt = backend.runtime.lock().unwrap();
+                                    if rt.status.state == VpnState::Connected {
+                                        rt.status.latency_ms = Some(ms);
+                                        Some(rt.status.clone())
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(snap) = snap_opt {
+                                    backend.emit_state(snap);
+                                }
+                                reachable = true;
+                                break;
+                            }
+                        }
+
+                        // If the tunnel process died or gateway timed out across sleep (>120s), trigger clean auto-recovery
+                        let should_recover = (!proc_running || (!reachable && secs >= 60)) && {
+                            let rt = backend.runtime.lock().unwrap();
+                            rt.status.state == VpnState::Connected
+                                && !rt.user_requested_disconnect
+                                && rt
+                                    .last_wake_reconnect_at
+                                    .map(|t| t.elapsed() > Duration::from_secs(60))
+                                    .unwrap_or(true)
+                        };
+                        if should_recover {
+                            let rec_opt = {
+                                let mut rt = backend.runtime.lock().unwrap();
+                                let prof = rt
+                                    .original_portal_profile
+                                    .clone()
+                                    .or_else(|| rt.active_profile.clone());
+                                let sets = rt.active_settings.clone().unwrap_or_default();
+                                if let Some(p) = prof {
+                                    backend.storage.get_password(&p.id).map(|pw| {
+                                        rt.last_wake_reconnect_at = Some(Instant::now());
+                                        (p, pw, sets)
+                                    })
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some((prof, pw, sets)) = rec_opt {
+                                backend.emit_log(
+                                    "INFO",
+                                    "[GPClient Open] Uyku sonrası VPN oturumu otomatik olarak yenileniyor..."
+                                        .to_string(),
+                                );
+                                let _ = backend.disconnect();
+                                std::thread::sleep(Duration::from_millis(700));
+                                let _ = backend.connect(&prof, pw, &sets);
+                                break;
+                            }
+                        }
+                    }
+                    last_wall = SystemTime::now();
+                    last_mono = Instant::now();
                 }
 
-                if let Some((raw_rx, raw_tx)) = read_desktop_vpn_counters(&assigned_ip) {
-                    let (base_rx, base_tx) = *baseline.get_or_insert((raw_rx, raw_tx));
-                    let total_rx = raw_rx.saturating_sub(base_rx);
-                    let total_tx = raw_tx.saturating_sub(base_tx);
-                    let now = Instant::now();
-                    let (rx_bps, tx_bps) = if let Some((prx, ptx, pts)) = prev {
-                        let ms = pts.elapsed().as_millis().max(1) as u64;
-                        (
-                            total_rx.saturating_sub(prx).saturating_mul(1000) / ms,
-                            total_tx.saturating_sub(ptx).saturating_mul(1000) / ms,
-                        )
+                // Live gateway RTT latency probe immediately (tick 0) and every ~10 seconds
+                let mut updated_latency: Option<Option<u32>> = None;
+                if tick_count == 0 || tick_count % 5 == 0 {
+                    let host_clean = extract_bare_host(&active_server);
+                    if !host_clean.is_empty() {
+                        let ms = probe_tcp_rtt(&host_clean, 443, Duration::from_millis(1200))
+                            .map(|d| d.as_millis().max(1) as u32);
+                        updated_latency = Some(ms);
+                    }
+                }
+                tick_count = tick_count.wrapping_add(1);
+
+                let counters = read_desktop_vpn_counters(&assigned_ip);
+                if counters.is_some() || updated_latency.is_some() {
+                    let (mut total_rx, mut total_tx, mut rx_bps, mut tx_bps) = (0u64, 0u64, 0u64, 0u64);
+                    let has_counters = if let Some((raw_rx, raw_tx)) = counters {
+                        let (base_rx, base_tx) = *baseline.get_or_insert((raw_rx, raw_tx));
+                        total_rx = raw_rx.saturating_sub(base_rx);
+                        total_tx = raw_tx.saturating_sub(base_tx);
+                        let now = Instant::now();
+                        if let Some((prx, ptx, pts)) = prev {
+                            let ms = pts.elapsed().as_millis().max(1) as u64;
+                            rx_bps = total_rx.saturating_sub(prx).saturating_mul(1000) / ms;
+                            tx_bps = total_tx.saturating_sub(ptx).saturating_mul(1000) / ms;
+                        }
+                        prev = Some((total_rx, total_tx, now));
+                        true
                     } else {
-                        (0, 0)
+                        false
                     };
-                    prev = Some((total_rx, total_tx, now));
 
                     let snap_opt = {
                         let mut rt = backend.runtime.lock().unwrap();
                         if rt.status.state == VpnState::Connected {
-                            rt.status.rx_bytes = total_rx;
-                            rt.status.tx_bytes = total_tx;
-                            rt.status.rx_bps = rx_bps;
-                            rt.status.tx_bps = tx_bps;
+                            if has_counters {
+                                rt.status.rx_bytes = total_rx;
+                                rt.status.tx_bytes = total_tx;
+                                rt.status.rx_bps = rx_bps;
+                                rt.status.tx_bps = tx_bps;
+                            }
+                            if let Some(lat) = updated_latency {
+                                rt.status.latency_ms = lat;
+                            }
                             Some(rt.status.clone())
                         } else {
                             None
@@ -1386,8 +1636,14 @@ impl OpenConnectDesktopBackend {
             return Err(format!("openconnect.exe bulunamadı: {oc_path}"));
         }
 
-        let args =
-            OpenConnectDesktopBackend::build_cookie_tunnel_args(&gateway.host, portal_profile, settings, identity)?;
+        let script_override = self.maybe_prepare_custom_vpnc_script(portal_profile, settings);
+        let args = OpenConnectDesktopBackend::build_cookie_tunnel_args_with_script(
+            &gateway.host,
+            portal_profile,
+            settings,
+            identity,
+            script_override.as_deref(),
+        )?;
 
         {
             let mut rt = self.runtime.lock().unwrap();
@@ -2283,19 +2539,17 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
             let gw_tx = rt.native_gw_tx.take();
             let saml_tx = rt.native_saml_tx.take();
             let proc = rt.process.clone();
+            rt.status.pending_sms_prompt = None;
+            rt.status.pending_saml_url = None;
+            rt.status.pending_gateways.clear();
+            rt.status.latency_ms = None;
             if proc.as_ref().map(|p| p.is_running()).unwrap_or(false) {
                 rt.status.state = VpnState::Disconnecting;
                 rt.status.message = "Bağlantı güvenli şekilde kapatılıyor...".to_string();
-                rt.status.pending_sms_prompt = None;
-                rt.status.pending_saml_url = None;
-                rt.status.pending_gateways.clear();
                 (sms_tx, gw_tx, saml_tx, proc, Some(rt.status.clone()))
             } else {
                 rt.status.state = VpnState::Disconnected;
                 rt.status.message = "Bağlı değil.".to_string();
-                rt.status.pending_sms_prompt = None;
-                rt.status.pending_saml_url = None;
-                rt.status.pending_gateways.clear();
                 (sms_tx, gw_tx, saml_tx, None, Some(rt.status.clone()))
             }
         };
@@ -2401,6 +2655,178 @@ fn pick_fastest_gateway(gateways: &[GatewayOption]) -> GatewayOption {
     }
 
     best.clone()
+}
+
+fn extract_bare_host(server: &str) -> String {
+    let bare = server
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    bare.split('/').next().unwrap_or(bare).rsplit_once(':').map(|(h, _)| h).unwrap_or(bare).to_string()
+}
+
+pub fn parse_valid_ipv4_cidr(raw: &str) -> Option<(Ipv4Addr, u8, Ipv4Addr)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (ip_str, prefix) = match trimmed.split_once('/') {
+        Some((ip, p)) => (ip.trim(), p.trim().parse::<u8>().ok()?),
+        None => (trimmed, 32u8),
+    };
+    if prefix > 32 {
+        return None;
+    }
+    let ip: Ipv4Addr = ip_str.parse().ok()?;
+    let mask_u32 = if prefix == 0 {
+        0u32
+    } else {
+        !0u32 << (32 - prefix)
+    };
+    Some((ip, prefix, Ipv4Addr::from(mask_u32)))
+}
+
+pub fn parse_valid_ipv4(raw: &str) -> Option<Ipv4Addr> {
+    raw.trim().parse::<Ipv4Addr>().ok()
+}
+
+fn resolve_default_vpnc_script(openconnect_path: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        if let Some(parent) = Path::new(openconnect_path).parent() {
+            let sibling = parent.join("vpnc-script-win.js");
+            if sibling.exists() {
+                return Some(sibling.to_string_lossy().to_string());
+            }
+        }
+        for c in [
+            r"C:\Program Files\OpenConnect\vpnc-script-win.js",
+            r"C:\Program Files (x86)\OpenConnect\vpnc-script-win.js",
+        ] {
+            if Path::new(c).exists() {
+                return Some(c.to_string());
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = openconnect_path;
+        for c in [
+            "/opt/homebrew/etc/vpnc/vpnc-script",
+            "/usr/local/etc/vpnc/vpnc-script",
+            "/etc/vpnc/vpnc-script",
+        ] {
+            if Path::new(c).exists() {
+                return Some(c.to_string());
+            }
+        }
+        None
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = openconnect_path;
+        for c in [
+            "/usr/share/vpnc-scripts/vpnc-script",
+            "/etc/vpnc/vpnc-script",
+            "/usr/libexec/vpnc-script",
+        ] {
+            if Path::new(c).exists() {
+                return Some(c.to_string());
+            }
+        }
+        None
+    }
+}
+
+pub fn build_custom_vpnc_wrapper_content(
+    profile: &VpnProfile,
+    base_script: &str,
+    is_windows: bool,
+) -> Option<String> {
+    let inc: Vec<(Ipv4Addr, u8, Ipv4Addr)> = profile
+        .custom_include_routes
+        .iter()
+        .filter_map(|s| parse_valid_ipv4_cidr(s))
+        .collect();
+    let exc: Vec<(Ipv4Addr, u8, Ipv4Addr)> = profile
+        .custom_exclude_routes
+        .iter()
+        .filter_map(|s| parse_valid_ipv4_cidr(s))
+        .collect();
+    let dns: Vec<Ipv4Addr> = profile
+        .custom_dns
+        .iter()
+        .filter_map(|s| parse_valid_ipv4(s))
+        .collect();
+
+    if inc.is_empty() && exc.is_empty() && dns.is_empty() {
+        return None;
+    }
+
+    let safe_base = base_script.replace(['"', '\r', '\n'], "");
+    if is_windows {
+        let mut s = String::from("@echo off\r\nsetlocal EnableDelayedExpansion\r\n");
+        if !inc.is_empty() {
+            s.push_str(&format!("set \"CISCO_SPLIT_INC={}\"\r\n", inc.len()));
+            for (i, (ip, prefix, mask)) in inc.iter().enumerate() {
+                s.push_str(&format!("set \"CISCO_SPLIT_INC_{i}_ADDR={ip}\"\r\n"));
+                s.push_str(&format!("set \"CISCO_SPLIT_INC_{i}_MASK={mask}\"\r\n"));
+                s.push_str(&format!("set \"CISCO_SPLIT_INC_{i}_MASKLEN={prefix}\"\r\n"));
+            }
+        }
+        if !exc.is_empty() {
+            s.push_str("if not defined CISCO_SPLIT_EXC set \"CISCO_SPLIT_EXC=0\"\r\n");
+            for (ip, prefix, mask) in &exc {
+                s.push_str("set \"GP_IDX=!CISCO_SPLIT_EXC!\"\r\n");
+                s.push_str(&format!("set \"CISCO_SPLIT_EXC_!GP_IDX!_ADDR={ip}\"\r\n"));
+                s.push_str(&format!("set \"CISCO_SPLIT_EXC_!GP_IDX!_MASK={mask}\"\r\n"));
+                s.push_str(&format!("set \"CISCO_SPLIT_EXC_!GP_IDX!_MASKLEN={prefix}\"\r\n"));
+                s.push_str("set /a CISCO_SPLIT_EXC+=1\r\n");
+            }
+        }
+        if !dns.is_empty() {
+            let joined = dns
+                .iter()
+                .map(|ip| ip.to_string())
+                .collect::<Vec<_>>()
+                .join(" ");
+            s.push_str(&format!("set \"INTERNAL_IP4_DNS={joined}\"\r\n"));
+        }
+        s.push_str(&format!("cscript //nologo \"{safe_base}\"\r\nexit /b %ERRORLEVEL%\r\n"));
+        Some(s)
+    } else {
+        let mut s = String::from("#!/bin/sh\n");
+        if !inc.is_empty() {
+            s.push_str(&format!("export CISCO_SPLIT_INC={}\n", inc.len()));
+            for (i, (ip, prefix, mask)) in inc.iter().enumerate() {
+                s.push_str(&format!("export CISCO_SPLIT_INC_{i}_ADDR={ip}\n"));
+                s.push_str(&format!("export CISCO_SPLIT_INC_{i}_MASK={mask}\n"));
+                s.push_str(&format!("export CISCO_SPLIT_INC_{i}_MASKLEN={prefix}\n"));
+            }
+        }
+        if !exc.is_empty() {
+            s.push_str("GP_IDX=${CISCO_SPLIT_EXC:-0}\n");
+            for (ip, prefix, mask) in &exc {
+                s.push_str(&format!("export CISCO_SPLIT_EXC_${{GP_IDX}}_ADDR={ip}\n"));
+                s.push_str(&format!("export CISCO_SPLIT_EXC_${{GP_IDX}}_MASK={mask}\n"));
+                s.push_str(&format!("export CISCO_SPLIT_EXC_${{GP_IDX}}_MASKLEN={prefix}\n"));
+                s.push_str("GP_IDX=$((GP_IDX + 1))\n");
+            }
+            s.push_str("export CISCO_SPLIT_EXC=$GP_IDX\n");
+        }
+        if !dns.is_empty() {
+            let joined = dns
+                .iter()
+                .map(|ip| ip.to_string())
+                .collect::<Vec<_>>()
+                .join(" ");
+            s.push_str(&format!("export INTERNAL_IP4_DNS=\"{joined}\"\n"));
+        }
+        s.push_str(&format!("exec \"{safe_base}\" \"$@\"\n"));
+        Some(s)
+    }
 }
 
 fn probe_tcp_rtt(host: &str, port: u16, timeout: Duration) -> Option<Duration> {
@@ -2545,6 +2971,9 @@ mod tests {
             last_connected_at: None,
             cached_gateways: Vec::new(),
             preferred_gateway: None,
+            custom_include_routes: Vec::new(),
+            custom_exclude_routes: Vec::new(),
+            custom_dns: Vec::new(),
         };
         let mut settings = AppSettings::default();
         settings.reported_os = "win".into();
@@ -2575,6 +3004,9 @@ mod tests {
             last_connected_at: None,
             cached_gateways: Vec::new(),
             preferred_gateway: None,
+            custom_include_routes: Vec::new(),
+            custom_exclude_routes: Vec::new(),
+            custom_dns: Vec::new(),
         };
         let settings = AppSettings::default();
         assert!(OpenConnectDesktopBackend::build_cli_args(&profile, &settings).is_err());
@@ -2607,6 +3039,9 @@ mod tests {
                 },
             ],
             preferred_gateway: Some("GW-A".into()),
+            custom_include_routes: Vec::new(),
+            custom_exclude_routes: Vec::new(),
+            custom_dns: Vec::new(),
         };
 
         let usable = usable_cached_gateways(&portal);
@@ -2637,5 +3072,66 @@ mod tests {
 
         assert!(parse_gateway_entry("Portal set HIP report interval to 60 minutes).").is_none());
         assert!(parse_gateway_entry("Connected to HTTPS on vpn.example.com with ciphersuite (TLS1.3)").is_none());
+    }
+
+    #[test]
+    fn validates_custom_ipv4_cidrs_and_rejects_injection() {
+        let (ip, pfx, mask) = parse_valid_ipv4_cidr("10.20.0.0/16").unwrap();
+        assert_eq!(ip, Ipv4Addr::new(10, 20, 0, 0));
+        assert_eq!(pfx, 16);
+        assert_eq!(mask, Ipv4Addr::new(255, 255, 0, 0));
+
+        let (ip2, pfx2, mask2) = parse_valid_ipv4_cidr("192.168.1.5").unwrap();
+        assert_eq!(ip2, Ipv4Addr::new(192, 168, 1, 5));
+        assert_eq!(pfx2, 32);
+        assert_eq!(mask2, Ipv4Addr::new(255, 255, 255, 255));
+
+        assert!(parse_valid_ipv4_cidr("10.0.0.0/33").is_none());
+        assert!(parse_valid_ipv4_cidr("10.0.0.1; calc.exe").is_none());
+        assert!(parse_valid_ipv4("1.1.1.1 & whoami").is_none());
+    }
+
+    #[test]
+    fn builds_safe_vpnc_wrapper_for_custom_routes_and_dns() {
+        let profile = VpnProfile {
+            id: "p4".into(),
+            name: "Split Corp".into(),
+            server: "vpn.example.com".into(),
+            protocol: VpnProtocol::Gp,
+            use_direct_gateway: true,
+            auth_group: String::new(),
+            username: "alice".into(),
+            has_saved_password: true,
+            server_cert_pin: String::new(),
+            notes: String::new(),
+            last_connected_at: None,
+            cached_gateways: Vec::new(),
+            preferred_gateway: None,
+            custom_include_routes: vec!["10.0.0.0/8".into(), "bad;route".into()],
+            custom_exclude_routes: vec!["192.168.1.0/24".into()],
+            custom_dns: vec!["10.0.0.53".into(), "1.1.1.1".into()],
+        };
+
+        let win_cmd = build_custom_vpnc_wrapper_content(
+            &profile,
+            r"C:\Program Files\OpenConnect\vpnc-script-win.js",
+            true,
+        )
+        .unwrap();
+        assert!(win_cmd.contains("CISCO_SPLIT_INC=1"));
+        assert!(win_cmd.contains("CISCO_SPLIT_INC_0_ADDR=10.0.0.0"));
+        assert!(win_cmd.contains("CISCO_SPLIT_INC_0_MASK=255.0.0.0"));
+        assert!(win_cmd.contains("CISCO_SPLIT_EXC_!GP_IDX!_ADDR=192.168.1.0"));
+        assert!(win_cmd.contains("INTERNAL_IP4_DNS=10.0.0.53 1.1.1.1"));
+        assert!(!win_cmd.contains("bad;route"));
+
+        let unix_sh = build_custom_vpnc_wrapper_content(
+            &profile,
+            "/usr/share/vpnc-scripts/vpnc-script",
+            false,
+        )
+        .unwrap();
+        assert!(unix_sh.contains("export CISCO_SPLIT_INC=1"));
+        assert!(unix_sh.contains("export INTERNAL_IP4_DNS=\"10.0.0.53 1.1.1.1\""));
     }
 }

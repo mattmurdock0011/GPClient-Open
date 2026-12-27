@@ -175,6 +175,18 @@ object VpnBridge {
     }
 
     @JvmStatic
+    fun openSystemVpnSettings(context: Context) {
+        try {
+            val intent = Intent(android.provider.Settings.ACTION_VPN_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        } catch (e: Throwable) {
+            Log.w(TAG, "openSystemVpnSettings failed: ${e.message}")
+        }
+    }
+
+    @JvmStatic
     fun establishTunnel(
         context: Context,
         ip: String,
@@ -184,7 +196,8 @@ object VpnBridge {
         excludeRoutesCsv: String,
         serverName: String,
         splitMode: String,
-        splitAppsCsv: String
+        splitAppsCsv: String,
+        killSwitch: Boolean
     ): Int {
         return try {
             val prepareIntent = VpnService.prepare(context)
@@ -223,6 +236,7 @@ object VpnBridge {
                 putExtra(GpVpnService.EXTRA_SERVER, serverName)
                 putExtra(GpVpnService.EXTRA_SPLIT_MODE, splitMode)
                 putExtra(GpVpnService.EXTRA_SPLIT_APPS, splitAppsCsv)
+                putExtra(GpVpnService.EXTRA_KILL_SWITCH, killSwitch)
             }
             ContextCompat.startForegroundService(context, svcIntent)
 

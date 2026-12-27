@@ -16,6 +16,7 @@ import { AppSelect } from "./AppSelect";
 import { SegmentedControl, SwitchRow } from "./Controls";
 import {
   BrandMark,
+  IconCheck,
   IconClose,
   IconDownload,
   IconInfo,
@@ -483,18 +484,63 @@ export function SettingsView({
               />
 
               {!isAndroid && (
-                <SwitchRow
-                  id="sw-disable-xmlpost"
-                  title={dict.settings.connection.disableXmlPostTitle}
-                  description={dict.settings.connection.disableXmlPostDesc}
-                  checked={settings.disableXmlPost}
-                  onLabel={dict.common.on}
-                  offLabel={dict.common.off}
-                  onChange={(v) => patch({ disableXmlPost: v })}
-                />
+                <>
+                  <SwitchRow
+                    id="sw-disable-xmlpost"
+                    title={dict.settings.connection.disableXmlPostTitle}
+                    description={dict.settings.connection.disableXmlPostDesc}
+                    checked={settings.disableXmlPost}
+                    onLabel={dict.common.on}
+                    offLabel={dict.common.off}
+                    onChange={(v) => patch({ disableXmlPost: v })}
+                  />
+
+                  <SwitchRow
+                    id="sw-wake-recovery"
+                    title={dict.settings.connection.wakeRecoveryTitle}
+                    description={dict.settings.connection.wakeRecoveryDesc}
+                    checked={settings.autoReconnectOnWake ?? true}
+                    onLabel={dict.common.on}
+                    offLabel={dict.common.off}
+                    onChange={(v) => patch({ autoReconnectOnWake: v })}
+                  />
+                </>
               )}
             </div>
           </section>
+
+          {isAndroid && (
+            <section className="section-block">
+              <h2 className="section-heading">{dict.settings.connection.killSwitchGroup}</h2>
+              <div className="setting-group">
+                <SwitchRow
+                  id="sw-android-killswitch"
+                  title={dict.settings.connection.killSwitchTitle}
+                  description={dict.settings.connection.killSwitchDesc}
+                  checked={Boolean(settings.androidKillSwitch)}
+                  onLabel={dict.common.on}
+                  offLabel={dict.common.off}
+                  onChange={(v) => patch({ androidKillSwitch: v })}
+                />
+
+                <div className="setting-row setting-row-inline">
+                  <div className="setting-copy">
+                    <span className="setting-title">{dict.settings.connection.alwaysOnTitle}</span>
+                    <span className="setting-desc">{dict.settings.connection.alwaysOnDesc}</span>
+                  </div>
+                  <div className="setting-control setting-control-inline">
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => void vpnApi.openSystemVpnSettings()}
+                    >
+                      {dict.settings.connection.openAndroidVpnSettingsBtn}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </section>
+          )}
 
           {isAndroid && (
             <section className="section-block">
@@ -1158,7 +1204,7 @@ export function SettingsView({
               <div className="about-title-row">
                 <h1 className="about-title">{dict.appName}</h1>
                 <span className="about-version">
-                  v{envInfo?.appVersion || "1.0.0"}
+                  v{envInfo?.appVersion || "1.2.0"}
                 </span>
                 <span className="tag saved">{dict.settings.about.openSourceBadge}</span>
               </div>
@@ -1182,7 +1228,7 @@ export function SettingsView({
                 {updateInfo && !checkingUpdate && (
                   updateInfo.updateAvailable ? (
                     <>
-                      <span className="tag">
+                      <span className="about-status-pill">
                         {dict.settings.about.updateAvailableBadge.replace(
                           "{ver}",
                           updateInfo.latestVersion
@@ -1221,11 +1267,14 @@ export function SettingsView({
                       )}
                     </>
                   ) : (
-                    <span className="tag saved">
-                      {dict.settings.about.upToDateBadge.replace(
-                        "{ver}",
-                        updateInfo.currentVersion
-                      )}
+                    <span className="about-status-pill saved" role="status">
+                      <IconCheck size={14} />
+                      <span>
+                        {dict.settings.about.upToDateBadge.replace(
+                          "{ver}",
+                          updateInfo.currentVersion
+                        )}
+                      </span>
                     </span>
                   )
                 )}

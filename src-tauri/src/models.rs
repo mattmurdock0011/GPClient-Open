@@ -59,6 +59,12 @@ pub struct VpnProfile {
     pub cached_gateways: Vec<GatewayOption>,
     #[serde(default)]
     pub preferred_gateway: Option<String>,
+    #[serde(default)]
+    pub custom_include_routes: Vec<String>,
+    #[serde(default)]
+    pub custom_exclude_routes: Vec<String>,
+    #[serde(default)]
+    pub custom_dns: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +81,12 @@ pub struct SaveProfileInput {
     pub password: Option<String>,
     pub server_cert_pin: String,
     pub notes: String,
+    #[serde(default)]
+    pub custom_include_routes: Vec<String>,
+    #[serde(default)]
+    pub custom_exclude_routes: Vec<String>,
+    #[serde(default)]
+    pub custom_dns: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,6 +123,10 @@ pub struct AppSettings {
     pub trusted_wifi_ssids: Vec<String>,
     #[serde(default = "default_wifi_action")]
     pub trusted_wifi_action: String, // "none" | "disconnect" | "auto_connect_untrusted"
+    #[serde(default = "default_true")]
+    pub auto_reconnect_on_wake: bool,
+    #[serde(default)]
+    pub android_kill_switch: bool,
 
     // Host Profile (HIP)
     pub hip_enabled: bool,
@@ -181,6 +197,8 @@ impl Default for AppSettings {
             split_tunnel_apps: Vec::new(),
             trusted_wifi_ssids: Vec::new(),
             trusted_wifi_action: default_wifi_action(),
+            auto_reconnect_on_wake: true,
+            android_kill_switch: false,
 
             hip_enabled: false,
             hip_generation_mode: "auto".to_string(),
@@ -264,6 +282,8 @@ pub struct VpnStatusSnapshot {
     pub rx_bps: u64,
     #[serde(default)]
     pub tx_bps: u64,
+    #[serde(default)]
+    pub latency_ms: Option<u32>,
 }
 
 impl Default for VpnStatusSnapshot {
@@ -285,6 +305,7 @@ impl Default for VpnStatusSnapshot {
             tx_bytes: 0,
             rx_bps: 0,
             tx_bps: 0,
+            latency_ms: None,
         }
     }
 }

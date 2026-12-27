@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.2.0 (2026-12-27)
+
+### Added
+- **Dynamic System Tray Icon & Profile Switcher (Desktop):** Live 32×32 status-colored shield tray icon (Connected = emerald, Connecting/SMS/SAML = amber, Error = red, Disconnected = slate), live tooltip with VPN IP & latency, and a dynamic tray menu listing all saved VPN profiles for one-click connecting or switching without opening the main window.
+- **Per-Profile Custom Split Routes & Custom DNS (Desktop + Android):** Configure per-profile custom include routes (CIDR), exclude routes (CIDR), and custom IPv4 DNS servers under *Profile → Advanced Options*. Applied natively to Android `VpnService` (ESP/GPST & AnyConnect CSTP) and Desktop OpenConnect via a validated `vpnc-script` wrapper, and preserved across QR transfer and `.gpclient` backups.
+- **Live Gateway Latency (`ms`) & Desktop Sleep/Wake Auto-Recovery:** Continuous gateway TCP RTT readout (`ms`) in the connected telemetry strip on both Desktop and Android, plus Desktop sleep/suspend detection with automatic tunnel health checks and optional auto-reconnect (`autoReconnectOnWake`).
+- **Android Kill Switch & Always-On VPN Compatibility:** Added *Kill Switch* (`androidKillSwitch`) enforcing full IPv4 routing with split-app bypass disabled and IPv6 leak blocking (`::/0`), declared `android.net.VpnService.SUPPORTS_ALWAYS_ON` with `GpVpnService` Always-On auto-connect handling, and added a one-tap *Open Android VPN Settings* shortcut.
+- **Play Store & Open-Source Release Prep:** Added bilingual [`PRIVACY.md`](PRIVACY.md), [`docs/PLAY_STORE_CHECKLIST.md`](docs/PLAY_STORE_CHECKLIST.md), and fresh Desktop + Mobile screenshots in `docs/screenshots/`.
+
+### Fixed & Improved
+- **About Screen Alignment & Dialog Polish:** Matched the update status badge (`.about-status-pill`) to the exact height (`34px` desktop / `44px` mobile), padding, and border-radius of the adjacent *Check Now* button (`deltaH = 0px`), unified title-row chip heights, and fixed full-width segmented tab styling inside dialogs.
+
 ## v1.1.0 (2026-12-27)
 
 ### Added

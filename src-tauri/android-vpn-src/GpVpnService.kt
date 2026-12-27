@@ -33,6 +33,7 @@ class GpVpnService : VpnService() {
         const val EXTRA_SERVER = "server"
         const val EXTRA_SPLIT_MODE = "split_mode"
         const val EXTRA_SPLIT_APPS = "split_apps"
+        const val EXTRA_KILL_SWITCH = "kill_switch"
 
         private const val CHANNEL_ID = "gpclient_vpn_channel"
         private const val NOTIF_ID = 4101
@@ -46,7 +47,13 @@ class GpVpnService : VpnService() {
     private var lastNetworkHandle: Long = 0L
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent == null || intent.action == ACTION_STOP) {
+        if (intent == null || intent.action == SERVICE_INTERFACE) {
+            // Triggered by Android Always-On VPN system service
+            VpnBridge.requestQuickConnectFromTile()
+            return START_STICKY
+        }
+
+        if (intent.action == ACTION_STOP) {
             stopVpnForeground()
             return START_NOT_STICKY
         }
@@ -66,6 +73,7 @@ class GpVpnService : VpnService() {
             val server = intent.getStringExtra(EXTRA_SERVER).orEmpty()
             val splitMode = intent.getStringExtra(EXTRA_SPLIT_MODE).orEmpty().ifBlank { "all" }
             val splitAppsCsv = intent.getStringExtra(EXTRA_SPLIT_APPS).orEmpty()
+            val killSwitch = intent.getBooleanExtra(EXTRA_KILL_SWITCH, false)
 
             ensureNotificationChannel()
             val notif = buildNotification(server, ip)
@@ -83,13 +91,15 @@ class GpVpnService : VpnService() {
                     .setSession("GPClient Open")
                     .setMtu(mtu)
                     .addAddress(ip, 32)
+                    .setBlocking(false)
 
-                // Per-App Split Tunneling (always keeps our own tunnel app outside TUN)
+                // Per-App Split Tunneling (always keeps our own tunnel app outside TUN).
+                // When Kill Switch is enabled, block split-app bypass and sink IPv6 traffic (`::/0`).
                 val splitApps = splitAppsCsv.split(",")
                     .map { it.trim() }
                     .filter { it.isNotEmpty() && it != packageName }
 
-                if (splitMode == "include" && splitApps.isNotEmpty()) {
+                if (!killSwitch && splitMode == "include" && splitApps.isNotEmpty()) {
                     for (pkg in splitApps) {
                         try {
                             builder.addAllowedApplication(pkg)
@@ -103,7 +113,7 @@ class GpVpnService : VpnService() {
                     } catch (e: Exception) {
                         Log.w(TAG, "addDisallowedApplication warning: ${e.message}")
                     }
-                    if (splitMode == "exclude") {
+                    if (!killSwitch && splitMode == "exclude") {
                         for (pkg in splitApps) {
                             try {
                                 builder.addDisallowedApplication(pkg)
@@ -125,36 +135,47 @@ class GpVpnService : VpnService() {
                         }
                     }
 
-                val includes = includeCsv.split(",")
-                    .map { it.trim() }
-                    .filter { it.isNotEmpty() && !it.contains(":") }
-                if (includes.isEmpty()) {
+                if (killSwitch) {
+                    // Strict leak protection: route all IPv4 and sink all IPv6 inside TUN (no bypass/excludes)
                     builder.addRoute("0.0.0.0", 0)
-                } else {
-                    for (cidr in includes) {
-                        parseCidr(cidr)?.let { (addr, prefix) ->
-                            try {
-                                builder.addRoute(addr, prefix)
-                            } catch (e: Exception) {
-                                Log.w(TAG, "Skipped include route $cidr: ${e.message}")
-                            }
-                        }
+                    try {
+                        builder.addAddress("fd00:4750::2", 128)
+                        builder.addRoute("::", 0)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "IPv6 leak-block route warning: ${e.message}")
                     }
-                }
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    excludeCsv.split(",")
+                } else {
+                    val includes = includeCsv.split(",")
                         .map { it.trim() }
                         .filter { it.isNotEmpty() && !it.contains(":") }
-                        .forEach { cidr ->
+                    if (includes.isEmpty()) {
+                        builder.addRoute("0.0.0.0", 0)
+                    } else {
+                        for (cidr in includes) {
                             parseCidr(cidr)?.let { (addr, prefix) ->
                                 try {
-                                    builder.excludeRoute(IpPrefix(InetAddress.getByName(addr), prefix))
+                                    builder.addRoute(addr, prefix)
                                 } catch (e: Exception) {
-                                    Log.w(TAG, "Skipped exclude route $cidr: ${e.message}")
+                                    Log.w(TAG, "Skipped include route $cidr: ${e.message}")
                                 }
                             }
                         }
+                    }
+
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        excludeCsv.split(",")
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() && !it.contains(":") }
+                            .forEach { cidr ->
+                                parseCidr(cidr)?.let { (addr, prefix) ->
+                                    try {
+                                        builder.excludeRoute(IpPrefix(InetAddress.getByName(addr), prefix))
+                                    } catch (e: Exception) {
+                                        Log.w(TAG, "Skipped exclude route $cidr: ${e.message}")
+                                    }
+                                }
+                            }
+                    }
                 }
 
                 val pfd = builder.establish()

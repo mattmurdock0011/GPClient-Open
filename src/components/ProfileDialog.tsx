@@ -35,6 +35,9 @@ export function ProfileDialog({
   const [showPassword, setShowPassword] = useState(false);
   const [serverCertPin, setServerCertPin] = useState("");
   const [notes, setNotes] = useState("");
+  const [customIncludeRoutes, setCustomIncludeRoutes] = useState("");
+  const [customExcludeRoutes, setCustomExcludeRoutes] = useState("");
+  const [customDns, setCustomDns] = useState("");
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -66,6 +69,9 @@ export function ProfileDialog({
         setUsername(editing.username);
         setServerCertPin(editing.serverCertPin);
         setNotes(editing.notes);
+        setCustomIncludeRoutes((editing.customIncludeRoutes ?? []).join(", "));
+        setCustomExcludeRoutes((editing.customExcludeRoutes ?? []).join(", "));
+        setCustomDns((editing.customDns ?? []).join(", "));
         setAdvancedOpen(false);
       } else {
         setName("");
@@ -76,6 +82,9 @@ export function ProfileDialog({
         setUsername("");
         setServerCertPin("");
         setNotes("");
+        setCustomIncludeRoutes("");
+        setCustomExcludeRoutes("");
+        setCustomDns("");
         setAdvancedOpen(false);
       }
       if (!dlg.open) dlg.showModal();
@@ -95,6 +104,12 @@ export function ProfileDialog({
       return;
     }
 
+    const parseList = (raw: string): string[] =>
+      raw
+        .split(/[\n,;]+/)
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+
     setSaving(true);
     setError(null);
     try {
@@ -109,6 +124,9 @@ export function ProfileDialog({
         password: editing ? (password.length > 0 ? password : null) : password,
         serverCertPin: serverCertPin.trim(),
         notes: notes.trim(),
+        customIncludeRoutes: parseList(customIncludeRoutes),
+        customExcludeRoutes: parseList(customExcludeRoutes),
+        customDns: parseList(customDns),
       });
       onClose();
     } catch (err) {
@@ -310,6 +328,45 @@ export function ProfileDialog({
                   value={serverCertPin}
                   onChange={(e) => setServerCertPin(e.target.value)}
                   placeholder={t.certPinPlaceholder}
+                  spellCheck={false}
+                />
+              </div>
+
+              <div className="field">
+                <label htmlFor="prof-inc-routes">{t.customIncludeRoutesLabel}</label>
+                <input
+                  id="prof-inc-routes"
+                  type="text"
+                  className="text-input mono"
+                  value={customIncludeRoutes}
+                  onChange={(e) => setCustomIncludeRoutes(e.target.value)}
+                  placeholder={t.customIncludeRoutesPlaceholder}
+                  spellCheck={false}
+                />
+              </div>
+
+              <div className="field">
+                <label htmlFor="prof-exc-routes">{t.customExcludeRoutesLabel}</label>
+                <input
+                  id="prof-exc-routes"
+                  type="text"
+                  className="text-input mono"
+                  value={customExcludeRoutes}
+                  onChange={(e) => setCustomExcludeRoutes(e.target.value)}
+                  placeholder={t.customExcludeRoutesPlaceholder}
+                  spellCheck={false}
+                />
+              </div>
+
+              <div className="field">
+                <label htmlFor="prof-custom-dns">{t.customDnsLabel}</label>
+                <input
+                  id="prof-custom-dns"
+                  type="text"
+                  className="text-input mono"
+                  value={customDns}
+                  onChange={(e) => setCustomDns(e.target.value)}
+                  placeholder={t.customDnsPlaceholder}
                   spellCheck={false}
                 />
               </div>

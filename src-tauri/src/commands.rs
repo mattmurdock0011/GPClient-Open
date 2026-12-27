@@ -29,27 +29,57 @@ pub fn get_initial_state(state: State<'_, AppState>) -> Result<(PersistedStore, 
 }
 
 #[tauri::command]
-pub fn save_profile(state: State<'_, AppState>, input: SaveProfileInput) -> Result<PersistedStore, String> {
+pub fn save_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: SaveProfileInput,
+) -> Result<PersistedStore, String> {
     let mut store = state.store.lock().unwrap();
     state.storage.save_profile(&mut store, input)?;
-    Ok(store.clone())
+    let cloned = store.clone();
+    drop(store);
+    #[cfg(desktop)]
+    crate::refresh_desktop_tray(&app);
+    #[cfg(not(desktop))]
+    let _ = app;
+    Ok(cloned)
 }
 
 #[tauri::command]
-pub fn delete_profile(state: State<'_, AppState>, profile_id: String) -> Result<PersistedStore, String> {
+pub fn delete_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<PersistedStore, String> {
     let mut store = state.store.lock().unwrap();
     state.storage.delete_profile(&mut store, &profile_id)?;
-    Ok(store.clone())
+    let cloned = store.clone();
+    drop(store);
+    #[cfg(desktop)]
+    crate::refresh_desktop_tray(&app);
+    #[cfg(not(desktop))]
+    let _ = app;
+    Ok(cloned)
 }
 
 #[tauri::command]
-pub fn set_active_profile(state: State<'_, AppState>, profile_id: String) -> Result<PersistedStore, String> {
+pub fn set_active_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<PersistedStore, String> {
     let mut store = state.store.lock().unwrap();
     if store.profiles.iter().any(|p| p.id == profile_id) {
         store.active_profile_id = Some(profile_id);
         state.storage.save_store(&store)?;
     }
-    Ok(store.clone())
+    let cloned = store.clone();
+    drop(store);
+    #[cfg(desktop)]
+    crate::refresh_desktop_tray(&app);
+    #[cfg(not(desktop))]
+    let _ = app;
+    Ok(cloned)
 }
 
 #[tauri::command]
@@ -73,10 +103,19 @@ pub fn clear_profile_gateway_cache(state: State<'_, AppState>, profile_id: Strin
 }
 
 #[tauri::command]
-pub fn update_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<AppSettings, String> {
+pub fn update_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    settings: AppSettings,
+) -> Result<AppSettings, String> {
     let mut store = state.store.lock().unwrap();
     store.settings = settings.clone();
     state.storage.save_store(&store)?;
+    drop(store);
+    #[cfg(desktop)]
+    crate::refresh_desktop_tray(&app);
+    #[cfg(not(desktop))]
+    let _ = app;
     Ok(settings)
 }
 
@@ -270,6 +309,27 @@ pub async fn authenticate_biometric(title: String, subtitle: String) -> Result<b
 #[tauri::command]
 pub fn get_current_wifi_ssid() -> Option<String> {
     detect_current_wifi_ssid()
+}
+
+#[tauri::command]
+pub fn open_system_vpn_settings() -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        crate::backend::gpst_android::jni_open_system_vpn_settings()?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        Command::new("cmd.exe")
+            .args(["/C", "start", "", "ms-settings:network-vpn"])
+            .spawn()
+            .map_err(|e| format!("VPN ayarları açılamadı: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "android", windows)))]
+    {
+        Ok(())
+    }
 }
 
 pub fn detect_current_wifi_ssid() -> Option<String> {

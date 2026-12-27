@@ -34,6 +34,11 @@ impl StorageManager {
         Self { config_dir }
     }
 
+    #[allow(dead_code)]
+    pub fn config_dir(&self) -> &std::path::Path {
+        &self.config_dir
+    }
+
     pub fn config_file_path(&self) -> PathBuf {
         self.config_dir.join("config.json")
     }
@@ -119,6 +124,14 @@ impl StorageManager {
             (Vec::new(), None)
         };
 
+        let clean_vec = |items: Vec<String>| -> Vec<String> {
+            items
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+
         let profile = VpnProfile {
             id: id.clone(),
             name,
@@ -137,6 +150,9 @@ impl StorageManager {
             last_connected_at: existing_last,
             cached_gateways,
             preferred_gateway,
+            custom_include_routes: clean_vec(input.custom_include_routes),
+            custom_exclude_routes: clean_vec(input.custom_exclude_routes),
+            custom_dns: clean_vec(input.custom_dns),
         };
 
         if let Some(pos) = store.profiles.iter().position(|p| p.id == id) {

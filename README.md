@@ -4,23 +4,39 @@ Open-source, cross-platform **Desktop & Android** VPN client built with **Rust**
 
 Designed for connecting cleanly to multiple corporate VPN servers with hardware-backed encrypted credential storage, PC ↔ Phone QR profile transfer, encrypted `.gpclient` multi-profile backups, live traffic telemetry, native Material 3 mobile UI, and bilingual (**Türkçe / English**) Light & Dark themes.
 
-**Latest Releases (Windows, macOS, Linux, Android):** [GitHub Releases](https://github.com/mattmurdock0011/GPClient-Open/releases/latest)
+**Latest Releases (Windows, macOS, Linux, Android):** [GitHub Releases](https://github.com/mattmurdock0011/GPClient-Open/releases/latest)  
+**Privacy Policy:** [PRIVACY.md](PRIVACY.md) • **Play Store & Release Guide:** [docs/PLAY_STORE_CHECKLIST.md](docs/PLAY_STORE_CHECKLIST.md)
+
+---
+
+## Screenshots
+
+| Desktop — Connected Telemetry | Desktop — Settings & About |
+| :---: | :---: |
+| ![Desktop Connected](docs/screenshots/desktop-connect.png) | ![Desktop About](docs/screenshots/desktop-about.png) |
+
+| Android — Material 3 VPN | Android — Settings Index |
+| :---: | :---: |
+| <img src="docs/screenshots/mobile-connect.png" alt="Mobile VPN" width="280" /> | <img src="docs/screenshots/mobile-settings.png" alt="Mobile Settings" width="280" /> |
 
 ---
 
 ## Features
 
+- **Dynamic System Tray Icon & Profile Switcher (Desktop)** — Live 32×32 state-colored shield icon (Connected = emerald, Connecting/OTP/SAML = amber, Error = red, Disconnected = slate), live tooltip showing VPN IP & latency, and one-click profile switching right from the tray menu.
+- **Per-Profile Custom Split Routes & Custom DNS (Desktop + Android)** — Configure custom Include CIDRs, Exclude CIDRs, and custom IPv4 DNS servers per profile under *Advanced Options*, applied natively on Android (`VpnService`) and Desktop (validated `vpnc-script` wrapper) and preserved in QR Share and `.gpclient` backups.
+- **Live Gateway Latency (`ms`) & Sleep/Wake Auto-Recovery** — Live RTT (`ms`) readout alongside `↓ Download / ↑ Upload` traffic telemetry on Desktop and Android, plus cross-platform Desktop sleep/suspend jump detection and automatic tunnel recovery.
 - **Native GlobalProtect Single-SMS & SAML/SSO Authentication** — Speaks official `PAN GlobalProtect` portal/gateway HTTP flows natively in Rust (`gp_auth.rs`) with persistent `host-id` and `portal-userauthcookie` handoff for **single-SMS first-time logins**, plus built-in **SAML / SSO** support (dedicated Desktop SSO WebView capturing `globalprotectcallback:` / `prelogin-cookie`, plus mobile SSO handoff).
 - **Real GlobalProtect HIP Submission (Desktop + Android)** — Computes RFC 1321 MD5 host identity hashes and automatically answers `hipreportcheck.esp` / submits `hipreport.esp` posture XML natively in Rust on both Desktop and Android, updating *Last Submitted Report* live.
 - **Native Android VPN Client (No Root Required)**
   - **Pure-Rust UDP ESP (RFC 4303) + GPST TLS Fallback (`esp_proto.rs` & `gpst_android.rs`):** High-throughput AES-128/256-CBC + HMAC-SHA1/SHA256-96 UDP ESP tunnel over Android `VpnService`, automatically falling back to GPST TLS if UDP/4501 is blocked.
   - **Built-In Cisco AnyConnect CSTP (`cstp_proto.rs`):** Rootless Android Cisco AnyConnect XML POST auth (including 2FA challenges) + `CONNECT /CSCOSSLC/tunnel` STF frame engine.
+  - **Kill Switch & Always-On VPN:** Full IPv4 tunnel lock with split-app bypass disabled and IPv6 leak blocking (`::/0`), `SUPPORTS_ALWAYS_ON` manifest support + Always-On `GpVpnService` handling, and a one-tap *Open Android VPN Settings* button.
   - **Per-App Split Tunneling:** Route *All Apps*, *Exclude Selected*, or *Only Selected* Android apps via Play Store–compliant `<queries>` launcher enumeration.
   - **Hardware Vault (`AndroidKeyStore`) & Biometric Lock (`SecurityBridge.kt`):** Encrypts mobile credentials with hardware-backed `AndroidKeyStore` AES-256-GCM keys and supports optional `BiometricPrompt` lock on startup and password exports.
   - **Quick Settings Tile, Notification Disconnect & Wi-Fi ↔ Cellular Roaming:** Control VPN from Android Quick Settings (`GpQuickSettingsTileService.kt`), tap **Disconnect** right in the VPN notification, and recover automatically across Wi-Fi ↔ 4.5G/5G switches (`ConnectivityManager.NetworkCallback`).
   - **Play Store–Safe SMS OTP Auto-Fill (`SmsConsentBridge.kt`):** Uses **Google Play Services SMS User Consent API** with **zero SMS permissions** to pre-fill 4–8 digit Turkish/English OTP codes.
   - **Native Material 3 Mobile UI:** Edge-to-edge `WindowInsetsCompat`, Material 3 `TopAppBar`, 3-tab `BottomNavigationBar` (**VPN**, **Logs**, **Settings**), and edge-to-edge bottom sheets.
-- **Live Traffic Telemetry (`↓ Download / ↑ Upload`)** — Real-time cumulative bytes and throughput (`KB/s`, `MB/s`) on both Android (tunnel packet counters) and Desktop (Win32 `GetIpAddrTable`/`GetIfEntry`, Linux `/sys/class/net`, macOS `netstat`).
 - **Trusted Wi-Fi Automation** — Configure trusted Wi-Fi SSIDs under *Settings → Connection* to automatically disconnect on office/home Wi-Fi or auto-connect when joining untrusted networks.
 - **QR Code Transfer & Encrypted Multi-Profile Backup (`.gpclient`)**
   - Share any single profile via QR code or `gpclient://import?...` link with optional **AES-256-GCM 4-digit PIN** password protection (camera scan, gallery image decode, or link paste).
@@ -94,7 +110,7 @@ npm install
 npm run tauri dev
 npm run tauri build
 
-# Run Rust unit tests (17 tests: ESP RFC 4303, AnyConnect CSTP, SAML, HIP/MD5, OTP, semver, ConPTY)
+# Run Rust unit tests (19 tests: ESP RFC 4303, AnyConnect CSTP, SAML, HIP/MD5, CIDR/DNS wrapper, OTP, semver, ConPTY)
 cd src-tauri && cargo test --lib
 ```
 

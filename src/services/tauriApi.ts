@@ -49,6 +49,8 @@ const previewSettings: AppSettings = {
   splitTunnelApps: [],
   trustedWifiSsids: [],
   trustedWifiAction: "none",
+  autoReconnectOnWake: true,
+  androidKillSwitch: false,
   hipEnabled: false,
   hipGenerationMode: "auto",
   hipScriptPath: "",
@@ -87,6 +89,9 @@ let previewStore: PersistedStore = {
       lastConnectedAt: null,
       cachedGateways: [],
       preferredGateway: null,
+      customIncludeRoutes: [],
+      customExcludeRoutes: [],
+      customDns: [],
     },
     {
       id: "demo-office",
@@ -102,6 +107,9 @@ let previewStore: PersistedStore = {
       lastConnectedAt: null,
       cachedGateways: [],
       preferredGateway: null,
+      customIncludeRoutes: [],
+      customExcludeRoutes: [],
+      customDns: [],
     },
   ],
   settings: { ...previewSettings },
@@ -158,7 +166,7 @@ export const vpnApi = {
       {
         os: "windows",
         arch: "x86_64",
-        appVersion: "1.1.0",
+        appVersion: "1.2.0",
         openconnectPath: "C:\\Program Files\\OpenConnect\\openconnect.exe",
         openconnectAvailable: true,
         openconnectVersion: "OpenConnect version v9.12 (Browser Preview)",
@@ -197,6 +205,9 @@ export const vpnApi = {
       lastConnectedAt: existing?.lastConnectedAt ?? null,
       cachedGateways: sameEndpoint ? existing.cachedGateways : [],
       preferredGateway: sameEndpoint ? existing.preferredGateway : null,
+      customIncludeRoutes: input.customIncludeRoutes ?? [],
+      customExcludeRoutes: input.customExcludeRoutes ?? [],
+      customDns: input.customDns ?? [],
     };
     const idx = previewStore.profiles.findIndex((p) => p.id === id);
     if (idx >= 0) previewStore.profiles[idx] = next;
@@ -325,6 +336,11 @@ export const vpnApi = {
       connectedAtEpochMs: Date.now(),
       pendingSmsPrompt: null,
       pendingGateways: [],
+      rxBytes: 1_840_220,
+      txBytes: 412_910,
+      rxBps: 48_120,
+      txBps: 12_400,
+      latencyMs: 24,
       message: "10.222.160.24",
     });
   },
@@ -384,7 +400,7 @@ export const vpnApi = {
       osName: "windows",
       hostName: "DESKTOP-LOCAL",
       architecture: "x86_64",
-      xmlPreview: `<?xml version="1.0" encoding="UTF-8"?>\n<hip-report name="hip-report">\n  <host-info>\n    <os>windows</os>\n    <arch>x86_64</arch>\n    <client-version>GPClient Open 1.0.3</client-version>\n  </host-info>\n</hip-report>`,
+      xmlPreview: `<?xml version="1.0" encoding="UTF-8"?>\n<hip-report name="hip-report">\n  <host-info>\n    <os>windows</os>\n    <arch>x86_64</arch>\n    <client-version>GPClient Open 1.2.0</client-version>\n  </host-info>\n</hip-report>`,
     };
   },
 
@@ -401,7 +417,7 @@ export const vpnApi = {
     return {
       os: "windows",
       arch: "x86_64",
-      appVersion: "1.1.0",
+      appVersion: "1.2.0",
       openconnectPath: "C:\\Program Files\\OpenConnect\\openconnect.exe",
       openconnectAvailable: true,
       openconnectVersion: "OpenConnect version v9.12 (Browser Preview)",
@@ -417,8 +433,8 @@ export const vpnApi = {
     }
     return {
       updateAvailable: false,
-      currentVersion: "1.1.0",
-      latestVersion: "1.1.0",
+      currentVersion: "1.2.0",
+      latestVersion: "1.2.0",
       releaseUrl: "https://github.com/mattmurdock0011/GPClient-Open/releases/latest",
       publishedAt: null,
       releaseNotes: "",
@@ -484,6 +500,12 @@ export const vpnApi = {
       return invokeTauri("get_current_wifi_ssid");
     }
     return "Office-WiFi-5G";
+  },
+
+  async openSystemVpnSettings(): Promise<void> {
+    if (isTauriRuntime()) {
+      return invokeTauri("open_system_vpn_settings");
+    }
   },
 
   async getProfilePasswordForExport(profileId: string): Promise<string | null> {

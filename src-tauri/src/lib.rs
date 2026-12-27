@@ -5,7 +5,9 @@ mod storage;
 
 use std::sync::{Arc, Mutex};
 #[cfg(desktop)]
-use tauri::menu::{Menu, MenuItem};
+use tauri::image::Image;
+#[cfg(desktop)]
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 #[cfg(desktop)]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager};
@@ -115,6 +117,8 @@ pub fn run() {
                     }
 
                     let _ = handle_state.emit("vpn://state", snapshot);
+                    #[cfg(desktop)]
+                    refresh_desktop_tray(&handle_state);
                 }),
                 Arc::new(move |entry| {
                     let _ = handle_log.emit("vpn://log", entry);
@@ -197,42 +201,44 @@ pub fn run() {
 
             #[cfg(desktop)]
             {
+                let initial_icon = build_tray_status_icon(&VpnState::Disconnected);
                 let show_i = MenuItem::with_id(app, "show", "GPClient Open", true, None::<&str>)?;
-                let disconnect_i = MenuItem::with_id(
-                    app,
-                    "disconnect",
-                    "Bağlantıyı Kes / Disconnect",
-                    true,
-                    None::<&str>,
-                )?;
                 let quit_i = MenuItem::with_id(app, "quit", "Çıkış / Quit", true, None::<&str>)?;
-                let menu = Menu::with_items(app, &[&show_i, &disconnect_i, &quit_i])?;
+                let menu = Menu::with_items(app, &[&show_i, &quit_i])?;
 
-                let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+                let tray_builder = TrayIconBuilder::with_id("main-tray")
+                    .icon(initial_icon)
                     .menu(&menu)
                     .tooltip("GPClient Open")
                     .show_menu_on_left_click(false)
-                    .on_menu_event(|app_handle, event| match event.id.as_ref() {
-                        "show" => {
-                            if let Some(win) = app_handle.get_webview_window("main") {
-                                let _ = win.unminimize();
-                                let _ = win.show();
-                                let _ = win.set_focus();
+                    .on_menu_event(|app_handle, event| {
+                        let id = event.id.as_ref();
+                        if let Some(profile_id) = id.strip_prefix("profile:") {
+                            handle_tray_profile_click(app_handle, profile_id.to_string());
+                            return;
+                        }
+                        match id {
+                            "show" => {
+                                if let Some(win) = app_handle.get_webview_window("main") {
+                                    let _ = win.unminimize();
+                                    let _ = win.show();
+                                    let _ = win.set_focus();
+                                }
                             }
+                            "disconnect" => {
+                                let st = app_handle.state::<AppState>();
+                                let b = Arc::clone(&st.backend);
+                                std::thread::spawn(move || {
+                                    let _ = b.disconnect();
+                                });
+                            }
+                            "quit" => {
+                                let st = app_handle.state::<AppState>();
+                                let _ = st.backend.disconnect();
+                                app_handle.exit(0);
+                            }
+                            _ => {}
                         }
-                        "disconnect" => {
-                            let st = app_handle.state::<AppState>();
-                            let b = Arc::clone(&st.backend);
-                            std::thread::spawn(move || {
-                                let _ = b.disconnect();
-                            });
-                        }
-                        "quit" => {
-                            let st = app_handle.state::<AppState>();
-                            let _ = st.backend.disconnect();
-                            app_handle.exit(0);
-                        }
-                        _ => {}
                     })
                     .on_tray_icon_event(|tray, event| {
                         if let TrayIconEvent::Click {
@@ -250,10 +256,8 @@ pub fn run() {
                         }
                     });
 
-                if let Some(icon) = app.default_window_icon().cloned() {
-                    tray_builder = tray_builder.icon(icon);
-                }
                 let _ = tray_builder.build(app)?;
+                refresh_desktop_tray(app.handle());
             }
 
             Ok(())
@@ -308,12 +312,310 @@ pub fn run() {
             commands::check_biometric_available,
             commands::authenticate_biometric,
             commands::get_current_wifi_ssid,
+            commands::open_system_vpn_settings,
             commands::launch_openconnect_setup,
             commands::reveal_log_file,
             commands::quit_app,
         ])
         .run(tauri::generate_context!())
         .expect("error while running GPClient Open");
+}
+
+#[cfg(desktop)]
+pub fn build_tray_status_icon(state: &VpnState) -> Image<'static> {
+    const SIZE: usize = 32;
+    let mut rgba = vec![0u8; SIZE * SIZE * 4];
+
+    let (top_rgb, bot_rgb, rim_rgb): ([f32; 3], [f32; 3], [f32; 3]) = match state {
+        VpnState::Connected => ([16.0, 185.0, 129.0], [5.0, 150.0, 105.0], [167.0, 243.0, 208.0]),
+        VpnState::Connecting
+        | VpnState::WaitingForSms
+        | VpnState::VerifyingSms
+        | VpnState::WaitingForGatewaySelection
+        | VpnState::WaitingForSaml
+        | VpnState::WaitingForCertApproval
+        | VpnState::Disconnecting => ([245.0, 158.0, 11.0], [217.0, 119.0, 6.0], [254.0, 243.0, 199.0]),
+        VpnState::Error => ([239.0, 68.0, 68.0], [185.0, 28.0, 28.0], [254.0, 202.0, 202.0]),
+        VpnState::Disconnected => ([100.0, 116.0, 139.0], [71.0, 85.0, 105.0], [203.0, 213.0, 225.0]),
+    };
+
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let fx = (x as f32 + 0.5) / SIZE as f32;
+            let fy = (y as f32 + 0.5) / SIZE as f32;
+            let dx = (fx - 0.5).abs();
+
+            // Shield boundary: clean flat-arched top from y=0.08..0.16, tapered body down to tip at y=0.93
+            let in_y = fy >= 0.08 && fy <= 0.93;
+            let half_w = if !in_y {
+                0.0
+            } else if fy < 0.16 {
+                0.42 * (0.65 + 0.35 * ((fy - 0.08) / 0.08))
+            } else if fy < 0.54 {
+                0.42 - 0.03 * ((fy - 0.16) / 0.38)
+            } else {
+                let t = (fy - 0.54) / (0.93 - 0.54);
+                0.39 * (1.0 - t * t)
+            };
+
+            let edge_dist = half_w - dx;
+            if !in_y || edge_dist <= -0.025 {
+                continue;
+            }
+            let alpha = ((edge_dist + 0.025) / 0.05).clamp(0.0, 1.0);
+            let is_rim = edge_dist < 0.055 || fy < 0.13 || fy > 0.89;
+
+            // Crisp lock / keyhole silhouette in the center of the shield
+            let lock_body = dx <= 0.155 && (0.45..=0.69).contains(&fy);
+            let shackle_r = ((fx - 0.5).powi(2) + (fy - 0.44).powi(2)).sqrt();
+            let lock_shackle = fy <= 0.46 && fy >= 0.27 && (0.075..=0.135).contains(&shackle_r);
+            let is_lock = lock_body || lock_shackle;
+
+            let idx = (y * SIZE + x) * 4;
+            let (r, g, b) = if is_lock {
+                (255u8, 255u8, 255u8)
+            } else if is_rim {
+                (rim_rgb[0] as u8, rim_rgb[1] as u8, rim_rgb[2] as u8)
+            } else {
+                let t = ((fy - 0.08) / 0.85).clamp(0.0, 1.0);
+                (
+                    (top_rgb[0] + (bot_rgb[0] - top_rgb[0]) * t) as u8,
+                    (top_rgb[1] + (bot_rgb[1] - top_rgb[1]) * t) as u8,
+                    (top_rgb[2] + (bot_rgb[2] - top_rgb[2]) * t) as u8,
+                )
+            };
+
+            rgba[idx] = r;
+            rgba[idx + 1] = g;
+            rgba[idx + 2] = b;
+            rgba[idx + 3] = (alpha * 255.0) as u8;
+        }
+    }
+
+    Image::new_owned(rgba, SIZE as u32, SIZE as u32)
+}
+
+#[cfg(desktop)]
+pub fn refresh_desktop_tray(app: &tauri::AppHandle) {
+    let Some(tray) = app.tray_by_id("main-tray") else {
+        return;
+    };
+    let Some(st) = app.try_state::<AppState>() else {
+        return;
+    };
+
+    let status = st.backend.status();
+    let (profiles, active_id, is_en) = {
+        let store = st.store.lock().unwrap();
+        (
+            store.profiles.clone(),
+            store.active_profile_id.clone(),
+            store.settings.language.eq_ignore_ascii_case("en"),
+        )
+    };
+
+    let _ = tray.set_icon(Some(build_tray_status_icon(&status.state)));
+
+    let tooltip = match status.state {
+        VpnState::Connected => {
+            let lat = status
+                .latency_ms
+                .map(|ms| format!(" • {ms} ms"))
+                .unwrap_or_default();
+            if is_en {
+                format!("GPClient Open — Connected ({}{lat})", status.assigned_ip)
+            } else {
+                format!("GPClient Open — Bağlı ({}{lat})", status.assigned_ip)
+            }
+        }
+        VpnState::Connecting
+        | VpnState::WaitingForSms
+        | VpnState::VerifyingSms
+        | VpnState::WaitingForGatewaySelection
+        | VpnState::WaitingForSaml
+        | VpnState::WaitingForCertApproval => {
+            if is_en {
+                format!("GPClient Open — Connecting ({})", status.active_server)
+            } else {
+                format!("GPClient Open — Bağlanıyor ({})", status.active_server)
+            }
+        }
+        VpnState::Disconnecting => {
+            if is_en {
+                "GPClient Open — Disconnecting...".to_string()
+            } else {
+                "GPClient Open — Kapatılıyor...".to_string()
+            }
+        }
+        VpnState::Error => {
+            if is_en {
+                "GPClient Open — Connection Error".to_string()
+            } else {
+                "GPClient Open — Bağlantı Hatası".to_string()
+            }
+        }
+        VpnState::Disconnected => "GPClient Open".to_string(),
+    };
+    let _ = tray.set_tooltip(Some(tooltip));
+
+    let Ok(menu) = Menu::new(app) else {
+        return;
+    };
+
+    let header_label = match status.state {
+        VpnState::Connected => {
+            let lat = status
+                .latency_ms
+                .map(|ms| format!(" • {ms} ms"))
+                .unwrap_or_default();
+            if is_en {
+                format!("● Connected — {}{lat}", status.assigned_ip)
+            } else {
+                format!("● Bağlı — {}{lat}", status.assigned_ip)
+            }
+        }
+        VpnState::Connecting
+        | VpnState::WaitingForSms
+        | VpnState::VerifyingSms
+        | VpnState::WaitingForGatewaySelection
+        | VpnState::WaitingForSaml
+        | VpnState::WaitingForCertApproval => {
+            if is_en {
+                format!("◐ Connecting — {}", status.active_server)
+            } else {
+                format!("◐ Bağlanıyor — {}", status.active_server)
+            }
+        }
+        VpnState::Disconnecting => {
+            if is_en {
+                "◐ Disconnecting...".to_string()
+            } else {
+                "◐ Bağlantı kesiliyor...".to_string()
+            }
+        }
+        VpnState::Error => {
+            if is_en {
+                "✕ Connection Error".to_string()
+            } else {
+                "✕ Bağlantı Hatası".to_string()
+            }
+        }
+        VpnState::Disconnected => {
+            if is_en {
+                "○ Not Connected".to_string()
+            } else {
+                "○ Bağlı Değil".to_string()
+            }
+        }
+    };
+
+    if let Ok(hdr) = MenuItem::with_id(app, "status_hdr", header_label, false, None::<&str>) {
+        let _ = menu.append(&hdr);
+    }
+    if let Ok(sep) = PredefinedMenuItem::separator(app) {
+        let _ = menu.append(&sep);
+    }
+
+    if !profiles.is_empty() {
+        for p in profiles.iter().take(15) {
+            let is_connected_this = status.state == VpnState::Connected
+                && status.active_profile_id.as_deref() == Some(p.id.as_str());
+            let is_selected = active_id.as_deref() == Some(p.id.as_str());
+            let marker = if is_connected_this {
+                "● "
+            } else if is_selected {
+                "▸ "
+            } else {
+                "   "
+            };
+            let label = format!("{marker}{} ({})", p.name, p.server);
+            let item_id = format!("profile:{}", p.id);
+            if let Ok(item) = MenuItem::with_id(app, item_id, label, true, None::<&str>) {
+                let _ = menu.append(&item);
+            }
+        }
+        if let Ok(sep) = PredefinedMenuItem::separator(app) {
+            let _ = menu.append(&sep);
+        }
+    }
+
+    let can_disconnect = !matches!(status.state, VpnState::Disconnected | VpnState::Error);
+    let disconnect_label = if is_en { "Disconnect" } else { "Bağlantıyı Kes" };
+    if let Ok(disc) = MenuItem::with_id(app, "disconnect", disconnect_label, can_disconnect, None::<&str>) {
+        let _ = menu.append(&disc);
+    }
+
+    let show_label = if is_en { "Show Window" } else { "Pencereyi Göster" };
+    if let Ok(show_i) = MenuItem::with_id(app, "show", show_label, true, None::<&str>) {
+        let _ = menu.append(&show_i);
+    }
+
+    if let Ok(sep) = PredefinedMenuItem::separator(app) {
+        let _ = menu.append(&sep);
+    }
+
+    let quit_label = if is_en { "Quit" } else { "Çıkış" };
+    if let Ok(quit_i) = MenuItem::with_id(app, "quit", quit_label, true, None::<&str>) {
+        let _ = menu.append(&quit_i);
+    }
+
+    let _ = tray.set_menu(Some(menu));
+}
+
+#[cfg(desktop)]
+fn handle_tray_profile_click(app: &tauri::AppHandle, profile_id: String) {
+    let Some(st) = app.try_state::<AppState>() else {
+        return;
+    };
+
+    let (profile_opt, settings, store_snapshot) = {
+        let mut store = st.store.lock().unwrap();
+        let prof = store.profiles.iter().find(|p| p.id == profile_id).cloned();
+        if prof.is_some() {
+            store.active_profile_id = Some(profile_id.clone());
+            let _ = st.storage.save_store(&store);
+        }
+        (prof, store.settings.clone(), store.clone())
+    };
+
+    let _ = app.emit("vpn://store", store_snapshot);
+    refresh_desktop_tray(app);
+
+    let Some(profile) = profile_opt else {
+        return;
+    };
+
+    let cur = st.backend.status();
+    let already_this = matches!(
+        cur.state,
+        VpnState::Connected | VpnState::Connecting | VpnState::WaitingForSms | VpnState::VerifyingSms
+    ) && cur.active_profile_id.as_deref() == Some(profile.id.as_str());
+
+    if already_this {
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.unminimize();
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+        return;
+    }
+
+    let saved_pw = st.storage.get_password(&profile.id);
+    if let Some(pw) = saved_pw {
+        let backend = Arc::clone(&st.backend);
+        let need_disconnect = !matches!(cur.state, VpnState::Disconnected | VpnState::Error);
+        std::thread::spawn(move || {
+            if need_disconnect {
+                let _ = backend.disconnect();
+                std::thread::sleep(std::time::Duration::from_millis(450));
+            }
+            let _ = backend.connect(&profile, pw, &settings);
+        });
+    } else if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
 }
 
 #[cfg(desktop)]

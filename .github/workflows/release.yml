@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.1.0)"
+        description: "Release tag (e.g. v1.2.0)"
         required: true
-        default: "v1.1.0"
+        default: "v1.2.0"
 
 permissions:
   contents: write
@@ -42,13 +42,11 @@ jobs:
           Cross-platform open-source **Desktop & Android** VPN client built with **Rust (Edition 2024) + Tauri v2**.
 
           ### What's New / Neler Yeni
-          - **Android Per-App Split Tunneling:** Route all apps, exclude specific apps, or tunnel only selected apps via Android `VpnService`.
-          - **Android Hardware Vault (`AndroidKeyStore` AES-256-GCM) & Biometric Lock:** Hardware-backed credential encryption plus optional fingerprint/face/screen-lock protection on launch and password exports.
-          - **Android Pure-Rust UDP ESP (RFC 4303) & Cisco AnyConnect (CSTP):** Fast UDP ESP with automatic GPST TLS fallback, plus native rootless Cisco AnyConnect CSTP on Android.
-          - **GlobalProtect SAML / SSO Login:** Dedicated Desktop SSO WebView capturing `globalprotectcallback:` / `prelogin-cookie`, plus mobile SSO handoff.
-          - **Live Traffic Telemetry (`↓ Download / ↑ Upload`):** Real-time data transfer & throughput counters on Desktop and Android.
-          - **Trusted Wi-Fi Automation & Encrypted `.gpclient` Vault Backup:** Auto-disconnect on trusted Wi-Fi or auto-connect on untrusted networks, plus passphrase-encrypted multi-profile `.gpclient` backup/restore.
-          - **Desktop In-App Updater:** One-click SHA-256-verified installer download and launch directly from *Settings → About*.
+          - **Dynamic System Tray Icon & Profile Switcher (Desktop):** State-colored shield tray icon, live IP/latency tooltip, and one-click VPN profile switching directly from the tray menu.
+          - **Per-Profile Custom Split Routes & Custom DNS (Desktop + Android):** Configure custom Include/Exclude CIDRs and IPv4 DNS per profile (applied natively on Android and via a validated `vpnc-script` wrapper on Desktop, preserved in QR & `.gpclient` backups).
+          - **Live Gateway Latency (`ms`) & Sleep/Wake Auto-Recovery:** Real-time RTT (`ms`) indicator on Desktop & Android, plus automatic desktop tunnel recovery after system sleep/suspend.
+          - **Android Kill Switch & Always-On VPN:** Full IPv4 tunnel lock with IPv6 leak blocking (`::/0`), `SUPPORTS_ALWAYS_ON` metadata + Always-On `GpVpnService` auto-start, and a one-tap Android VPN Settings button.
+          - **Play Store & Open-Source Prep + UI Polish:** Added bilingual `PRIVACY.md`, `docs/PLAY_STORE_CHECKLIST.md`, README screenshots, and exact height alignment on the *Settings → About* action row.
 
           See [`CHANGELOG.md`](https://github.com/mattmurdock0011/GPClient-Open/blob/main/CHANGELOG.md) for full details.
           EOF

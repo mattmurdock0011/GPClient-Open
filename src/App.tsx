@@ -282,6 +282,9 @@ export function App() {
       password: null,
       serverCertPin: "",
       notes: profile.notes,
+      customIncludeRoutes: profile.customIncludeRoutes ?? [],
+      customExcludeRoutes: profile.customExcludeRoutes ?? [],
+      customDns: profile.customDns ?? [],
     });
     setStore(updated);
   };
@@ -415,7 +418,7 @@ export function App() {
       {
         id: "settings/about",
         label: dict.nav.about,
-        subtitle: `v${envInfo?.appVersion || "1.0.3"}`,
+        subtitle: `v${envInfo?.appVersion || "1.2.0"}`,
         icon: <IconInfo className="nav-icon" />,
       },
     ];

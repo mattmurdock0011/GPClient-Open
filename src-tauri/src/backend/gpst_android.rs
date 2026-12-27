@@ -1,8 +1,8 @@
 #![cfg(target_os = "android")]
 
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{Ipv4Addr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -183,6 +183,7 @@ impl AndroidVpnBackend {
             rt.status.tx_bytes = 0;
             rt.status.rx_bps = 0;
             rt.status.tx_bps = 0;
+            rt.status.latency_ms = None;
             if cancelled {
                 rt.status.state = VpnState::Disconnected;
                 rt.status.message = "Bağlantı kesildi.".to_string();
@@ -200,7 +201,14 @@ impl AndroidVpnBackend {
         self.emit_state(snap);
     }
 
-    fn update_live_telemetry(&self, rx_bytes: u64, tx_bytes: u64, rx_bps: u64, tx_bps: u64) {
+    fn update_live_telemetry(
+        &self,
+        rx_bytes: u64,
+        tx_bytes: u64,
+        rx_bps: u64,
+        tx_bps: u64,
+        latency_ms: Option<u32>,
+    ) {
         let snap = {
             let mut rt = self.runtime.lock().unwrap();
             if rt.status.state != VpnState::Connected {
@@ -210,6 +218,9 @@ impl AndroidVpnBackend {
             rt.status.tx_bytes = tx_bytes;
             rt.status.rx_bps = rx_bps;
             rt.status.tx_bps = tx_bps;
+            if latency_ms.is_some() {
+                rt.status.latency_ms = latency_ms;
+            }
             rt.status.clone()
         };
         self.emit_state(snap);
@@ -692,6 +703,12 @@ impl AndroidVpnBackend {
                 tunnel_cfg.mtu = custom_mtu;
             }
         }
+        apply_profile_custom_network(
+            &mut tunnel_cfg.include_routes,
+            &mut tunnel_cfg.exclude_routes,
+            &mut tunnel_cfg.dns_servers,
+            &profile,
+        );
 
         self.emit_log(
             "INFO",
@@ -727,7 +744,7 @@ impl AndroidVpnBackend {
             }
         }
 
-        // 3. Establish Android VpnService TUN interface via Kotlin JNI bridge (with Per-App Split Tunneling)
+        // 3. Establish Android VpnService TUN interface via Kotlin JNI bridge (Split Tunneling + Kill Switch)
         let tun_fd = match jni_establish_vpn_tunnel(
             &tunnel_cfg.ip_address,
             tunnel_cfg.mtu,
@@ -737,6 +754,7 @@ impl AndroidVpnBackend {
             &gateway.host,
             &settings.split_tunnel_mode,
             &settings.split_tunnel_apps,
+            settings.android_kill_switch,
         ) {
             Ok(fd) if fd >= 0 => fd,
             Ok(_) => {
@@ -802,6 +820,7 @@ impl AndroidVpnBackend {
                     rt.status.tx_bytes = 0;
                     rt.status.rx_bps = 0;
                     rt.status.tx_bps = 0;
+                    rt.status.latency_ms = None;
                     rt.status.clone()
                 };
                 self.emit_state(snap);
@@ -836,6 +855,7 @@ impl AndroidVpnBackend {
         let mut esp_blocked = force_tcp;
         let mut total_rx: u64 = 0;
         let mut total_tx: u64 = 0;
+        let latency_atomic = spawn_android_latency_probe(gateway.host.clone(), stop_flag.clone());
 
         loop {
             ROAM_REQUESTED.store(false, Ordering::SeqCst);
@@ -851,6 +871,7 @@ impl AndroidVpnBackend {
                         attempt > 0,
                         &mut total_rx,
                         &mut total_tx,
+                        &latency_atomic,
                     ) {
                         Ok(GpstExitReason::EspFallbackToTls) => {
                             esp_blocked = true;
@@ -869,6 +890,7 @@ impl AndroidVpnBackend {
                                 attempt > 0,
                                 &mut total_rx,
                                 &mut total_tx,
+                                &latency_atomic,
                             )
                         }
                         other => other,
@@ -884,6 +906,7 @@ impl AndroidVpnBackend {
                         attempt > 0,
                         &mut total_rx,
                         &mut total_tx,
+                        &latency_atomic,
                     )
                 }
             } else {
@@ -897,6 +920,7 @@ impl AndroidVpnBackend {
                     attempt > 0,
                     &mut total_rx,
                     &mut total_tx,
+                    &latency_atomic,
                 )
             };
 
@@ -978,6 +1002,7 @@ impl AndroidVpnBackend {
         is_reconnect: bool,
         total_rx: &mut u64,
         total_tx: &mut u64,
+        latency_atomic: &Arc<AtomicI32>,
     ) -> Result<GpstExitReason, String> {
         let bare_host = ipsec
             .gw_address
@@ -1135,7 +1160,8 @@ impl AndroidVpnBackend {
                 prev_rx = *total_rx;
                 prev_tx = *total_tx;
                 last_stats = Instant::now();
-                self.update_live_telemetry(*total_rx, *total_tx, rx_bps, tx_bps);
+                let lat = read_atomic_latency(latency_atomic);
+                self.update_live_telemetry(*total_rx, *total_tx, rx_bps, tx_bps, lat);
             }
         }
 
@@ -1154,6 +1180,7 @@ impl AndroidVpnBackend {
         is_reconnect: bool,
         total_rx: &mut u64,
         total_tx: &mut u64,
+        latency_atomic: &Arc<AtomicI32>,
     ) -> Result<GpstExitReason, String> {
         let bare_host = gateway
             .host
@@ -1326,7 +1353,8 @@ impl AndroidVpnBackend {
                 prev_rx = *total_rx;
                 prev_tx = *total_tx;
                 last_stats = Instant::now();
-                self.update_live_telemetry(*total_rx, *total_tx, rx_bps, tx_bps);
+                let lat = read_atomic_latency(latency_atomic);
+                self.update_live_telemetry(*total_rx, *total_tx, rx_bps, tx_bps, lat);
             }
         }
 
@@ -1527,13 +1555,19 @@ X-CSTP-Address-Type: IPv4\r\n\r\n"
             }
         }
         let header_text = String::from_utf8_lossy(&raw_hdrs);
-        let cstp_cfg: CstpTunnelConfig = match cstp_proto::parse_cstp_connect_headers(&header_text) {
+        let mut cstp_cfg: CstpTunnelConfig = match cstp_proto::parse_cstp_connect_headers(&header_text) {
             Ok(c) => c,
             Err(e) => {
                 self.fail_with(e);
                 return;
             }
         };
+        apply_profile_custom_network(
+            &mut cstp_cfg.include_routes,
+            &mut cstp_cfg.exclude_routes,
+            &mut cstp_cfg.dns_servers,
+            &profile,
+        );
 
         let tun_fd = match jni_establish_vpn_tunnel(
             &cstp_cfg.ip_address,
@@ -1544,6 +1578,7 @@ X-CSTP-Address-Type: IPv4\r\n\r\n"
             host_only,
             &settings.split_tunnel_mode,
             &settings.split_tunnel_apps,
+            settings.android_kill_switch,
         ) {
             Ok(fd) if fd >= 0 => fd,
             _ => {
@@ -1583,6 +1618,7 @@ X-CSTP-Address-Type: IPv4\r\n\r\n"
         let mut prev_rx: u64 = 0;
         let mut prev_tx: u64 = 0;
         let mut err_msg: Option<String> = None;
+        let latency_atomic = spawn_android_latency_probe(host_only.to_string(), stop_flag.clone());
 
         while !stop_flag.load(Ordering::SeqCst) {
             loop {
@@ -1676,7 +1712,8 @@ X-CSTP-Address-Type: IPv4\r\n\r\n"
                 prev_rx = total_rx;
                 prev_tx = total_tx;
                 last_stats = Instant::now();
-                self.update_live_telemetry(total_rx, total_tx, rx_bps, tx_bps);
+                let lat = read_atomic_latency(&latency_atomic);
+                self.update_live_telemetry(total_rx, total_tx, rx_bps, tx_bps, lat);
             }
         }
 
@@ -1704,6 +1741,7 @@ X-CSTP-Address-Type: IPv4\r\n\r\n"
                 rt.status.tx_bytes = 0;
                 rt.status.rx_bps = 0;
                 rt.status.tx_bps = 0;
+                rt.status.latency_ms = None;
                 rt.status.clone()
             };
             self.emit_state(snap);
@@ -1843,6 +1881,7 @@ impl VpnBackend for Arc<AndroidVpnBackend> {
             rt.status.pending_sms_prompt = None;
             rt.status.pending_saml_url = None;
             rt.status.pending_gateways.clear();
+            rt.status.latency_ms = None;
             (sms_tx, gw_tx, saml_tx, rt.status.clone())
         };
         if let Some(tx) = sms_tx {
@@ -1916,6 +1955,102 @@ fn pick_fastest_gateway(gateways: &[GatewayOption]) -> GatewayOption {
     best.clone()
 }
 
+fn normalize_valid_cidr(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (ip_str, prefix) = match trimmed.split_once('/') {
+        Some((ip, p)) => (ip.trim(), p.trim().parse::<u8>().ok()?),
+        None => (trimmed, 32u8),
+    };
+    if prefix > 32 {
+        return None;
+    }
+    let ip: Ipv4Addr = ip_str.parse().ok()?;
+    Some(format!("{ip}/{prefix}"))
+}
+
+fn apply_profile_custom_network(
+    include_routes: &mut Vec<String>,
+    exclude_routes: &mut Vec<String>,
+    dns_servers: &mut Vec<String>,
+    profile: &VpnProfile,
+) {
+    let custom_inc: Vec<String> = profile
+        .custom_include_routes
+        .iter()
+        .filter_map(|s| normalize_valid_cidr(s))
+        .collect();
+    if !custom_inc.is_empty() {
+        *include_routes = custom_inc;
+    }
+
+    for exc in profile
+        .custom_exclude_routes
+        .iter()
+        .filter_map(|s| normalize_valid_cidr(s))
+    {
+        if !exclude_routes.contains(&exc) {
+            exclude_routes.push(exc);
+        }
+    }
+
+    let custom_dns: Vec<String> = profile
+        .custom_dns
+        .iter()
+        .filter_map(|s| s.trim().parse::<Ipv4Addr>().ok().map(|ip| ip.to_string()))
+        .collect();
+    if !custom_dns.is_empty() {
+        *dns_servers = custom_dns;
+    }
+}
+
+fn spawn_android_latency_probe(host: String, stop_flag: Arc<AtomicBool>) -> Arc<AtomicI32> {
+    let latency = Arc::new(AtomicI32::new(-1));
+    let lat_clone = Arc::clone(&latency);
+    std::thread::spawn(move || {
+        let bare = host
+            .trim()
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/');
+        let (host_only, port) = match bare.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(443)),
+            None => (bare.to_string(), 443),
+        };
+        while !stop_flag.load(Ordering::SeqCst) {
+            if let Some(addr) = (host_only.as_str(), port)
+                .to_socket_addrs()
+                .ok()
+                .and_then(|mut it| it.next())
+            {
+                let start = Instant::now();
+                if TcpStream::connect_timeout(&addr, Duration::from_millis(1200)).is_ok() {
+                    let ms = start.elapsed().as_millis().clamp(1, i32::MAX as u128) as i32;
+                    lat_clone.store(ms, Ordering::Relaxed);
+                }
+            }
+            for _ in 0..24 {
+                if stop_flag.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+    });
+    latency
+}
+
+fn read_atomic_latency(lat: &Arc<AtomicI32>) -> Option<u32> {
+    let v = lat.load(Ordering::Relaxed);
+    if v > 0 {
+        Some(v as u32)
+    } else {
+        None
+    }
+}
+
 /// Calls Kotlin `org.gpclientopen.desktop.VpnBridge.establishTunnel(...)` via JNI using
 /// the Android `JavaVM` + `Context` registered by Tauri (`ndk_context`).
 #[allow(clippy::too_many_arguments)]
@@ -1928,6 +2063,7 @@ fn jni_establish_vpn_tunnel(
     server_name: &str,
     split_mode: &str,
     split_apps: &[String],
+    kill_switch: bool,
 ) -> Result<i32, String> {
     let ctx = ndk_context::android_context();
     let vm = unsafe { JavaVM::from_raw(ctx.vm().cast()) }
@@ -1978,7 +2114,7 @@ fn jni_establish_vpn_tunnel(
         .call_static_method(
             bridge_class,
             "establishTunnel",
-            "(Landroid/content/Context;Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I",
+            "(Landroid/content/Context;Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)I",
             &[
                 JValue::Object(&context_obj),
                 JValue::Object(&j_ip),
@@ -1989,6 +2125,7 @@ fn jni_establish_vpn_tunnel(
                 JValue::Object(&j_srv),
                 JValue::Object(&j_split_mode),
                 JValue::Object(&j_split_apps),
+                JValue::Bool(if kill_switch { 1 } else { 0 }),
             ],
         )
         .map_err(|e| format!("VpnBridge.establishTunnel çağrısı başarısız: {e}"))?
@@ -1997,6 +2134,26 @@ fn jni_establish_vpn_tunnel(
 
     std::mem::forget(context_obj);
     Ok(fd)
+}
+
+pub fn jni_open_system_vpn_settings() -> Result<(), String> {
+    let ctx = ndk_context::android_context();
+    let vm = unsafe { JavaVM::from_raw(ctx.vm().cast()) }
+        .map_err(|e| format!("Android JVM alınamadı: {e}"))?;
+    let mut env = vm
+        .attach_current_thread()
+        .map_err(|e| format!("JNI thread bağlanamadı: {e}"))?;
+    let context_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
+    if let Some(cls) = jni_load_bridge_class(&mut env, &context_obj, "org.gpclientopen.desktop.VpnBridge") {
+        let _ = env.call_static_method(
+            cls,
+            "openSystemVpnSettings",
+            "(Landroid/content/Context;)V",
+            &[JValue::Object(&context_obj)],
+        );
+    }
+    std::mem::forget(context_obj);
+    Ok(())
 }
 
 fn jni_stop_vpn_service() -> Result<(), String> {

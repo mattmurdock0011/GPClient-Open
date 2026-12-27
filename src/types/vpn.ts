@@ -42,6 +42,9 @@ export interface VpnProfile {
   lastConnectedAt: string | null;
   cachedGateways: GatewayOption[];
   preferredGateway: string | null;
+  customIncludeRoutes?: string[];
+  customExcludeRoutes?: string[];
+  customDns?: string[];
 }
 
 export interface SaveProfileInput {
@@ -55,6 +58,9 @@ export interface SaveProfileInput {
   password: string | null;
   serverCertPin: string;
   notes: string;
+  customIncludeRoutes?: string[];
+  customExcludeRoutes?: string[];
+  customDns?: string[];
 }
 
 export interface AppSettings {
@@ -82,6 +88,8 @@ export interface AppSettings {
   splitTunnelApps: string[];
   trustedWifiSsids: string[];
   trustedWifiAction: "none" | "disconnect" | "auto_connect_untrusted";
+  autoReconnectOnWake?: boolean;
+  androidKillSwitch?: boolean;
 
   hipEnabled: boolean;
   hipGenerationMode: "auto" | "custom_script";
@@ -131,6 +139,7 @@ export interface VpnStatusSnapshot {
   txBytes?: number;
   rxBps?: number;
   txBps?: number;
+  latencyMs?: number | null;
 }
 
 export interface LogEntry {

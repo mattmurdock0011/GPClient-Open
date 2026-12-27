@@ -295,6 +295,12 @@ export function ConnectView({
                   {formatDuration(status.connectedAtEpochMs, nowMs)}
                 </span>
               </div>
+              {status.latencyMs != null && (
+                <div className="telemetry-item">
+                  <span className="telemetry-label">{dict.connect.latency}</span>
+                  <span className="telemetry-value">{status.latencyMs} ms</span>
+                </div>
+              )}
               <div className="telemetry-item">
                 <span className="telemetry-label">↓ {dict.connect.downloaded}</span>
                 <span className="telemetry-value">

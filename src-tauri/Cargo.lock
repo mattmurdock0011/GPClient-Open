@@ -1476,7 +1476,7 @@ dependencies = [
 
 [[package]]
 name = "gpclient-open"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "aes 0.8.4",
  "cbc 0.1.2",
