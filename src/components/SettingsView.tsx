@@ -586,6 +586,18 @@ export function SettingsView({
                 onChange={(v) => patch({ rememberSessionCookies: v })}
               />
 
+              {isAndroid && (
+                <SwitchRow
+                  id="sw-auto-sms-otp"
+                  title={dict.settings.auth.autoReadSmsOtpTitle}
+                  description={dict.settings.auth.autoReadSmsOtpDesc}
+                  checked={settings.autoReadSmsOtp}
+                  onLabel={dict.common.on}
+                  offLabel={dict.common.off}
+                  onChange={(v) => patch({ autoReadSmsOtp: v })}
+                />
+              )}
+
               {!isAndroid && (
                 <>
                   <SwitchRow

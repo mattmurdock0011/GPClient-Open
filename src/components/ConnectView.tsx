@@ -16,6 +16,8 @@ interface ConnectViewProps {
   status: VpnStatusSnapshot;
   envInfo: EnvironmentInfo | null;
   logs: LogEntry[];
+  autoReadSmsOtp?: boolean;
+  receivedSmsOtp?: { code: string; seq: number } | null;
   dict: Dictionary;
   onSelectProfile: (id: string) => void;
   onAddProfile: () => void;
@@ -44,6 +46,8 @@ export function ConnectView({
   status,
   envInfo,
   logs,
+  autoReadSmsOtp = true,
+  receivedSmsOtp = null,
   dict,
   onSelectProfile,
   onAddProfile,
@@ -60,11 +64,13 @@ export function ConnectView({
   const [oneTimePassword, setOneTimePassword] = useState("");
   const [showQuickPassword, setShowQuickPassword] = useState(false);
   const [smsCode, setSmsCode] = useState("");
+  const [smsAutoFilled, setSmsAutoFilled] = useState(false);
   const [selectedGateway, setSelectedGateway] = useState("");
   const [saveCertPin, setSaveCertPin] = useState(true);
   const [actionError, setActionError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(Date.now());
   const smsInputRef = useRef<HTMLInputElement>(null);
+  const smsSubmitBtnRef = useRef<HTMLButtonElement>(null);
 
   const selectedProfile = useMemo(
     () => profiles.find((p) => p.id === activeProfileId) ?? profiles[0] ?? null,
@@ -91,12 +97,20 @@ export function ConnectView({
   useEffect(() => {
     if (status.state === "waiting_for_sms") {
       setSmsCode("");
+      setSmsAutoFilled(false);
       window.setTimeout(() => smsInputRef.current?.focus(), 60);
     }
     if (status.state === "waiting_for_gateway_selection" && status.pendingGateways.length > 0) {
       setSelectedGateway(status.pendingGateways[0].name);
     }
   }, [status.state, status.pendingGateways]);
+
+  useEffect(() => {
+    if (status.state !== "waiting_for_sms" || !receivedSmsOtp?.code) return;
+    setSmsCode(receivedSmsOtp.code);
+    setSmsAutoFilled(true);
+    window.setTimeout(() => smsSubmitBtnRef.current?.focus(), 60);
+  }, [status.state, receivedSmsOtp]);
 
   const isBusyOrConnected =
     status.state === "connected" ||
@@ -244,6 +258,15 @@ export function ConnectView({
           <p className="setting-desc">
             {status.pendingSmsPrompt || dict.connect.smsCodePlaceholder}
           </p>
+          {smsAutoFilled ? (
+            <span className="tag saved" role="status">
+              {dict.connect.smsAutoFilledBadge}
+            </span>
+          ) : envInfo?.os === "android" && autoReadSmsOtp ? (
+            <p className="field-help" style={{ margin: 0 }}>
+              {dict.connect.smsListeningHint}
+            </p>
+          ) : null}
           <form className="sms-form" onSubmit={handleSmsSubmit}>
             <label htmlFor="sms-otp-input" className="setting-title" style={{ position: "absolute", width: 1, height: 1, overflow: "hidden" }}>
               {dict.connect.smsCodeLabel}
@@ -256,10 +279,13 @@ export function ConnectView({
               autoComplete="one-time-code"
               className="text-input sms-input"
               value={smsCode}
-              onChange={(e) => setSmsCode(e.target.value)}
+              onChange={(e) => {
+                setSmsCode(e.target.value);
+                if (smsAutoFilled) setSmsAutoFilled(false);
+              }}
               placeholder={dict.connect.smsCodePlaceholder}
             />
-            <button type="submit" className="btn btn-primary btn-lg">
+            <button ref={smsSubmitBtnRef} type="submit" className="btn btn-primary btn-lg">
               {dict.connect.smsSubmit}
             </button>
           </form>

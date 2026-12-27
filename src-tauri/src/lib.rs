@@ -16,7 +16,6 @@ use backend::PlatformBackend;
 #[cfg(desktop)]
 use backend::VpnBackend;
 use commands::AppState;
-#[cfg(desktop)]
 use models::VpnState;
 use storage::StorageManager;
 
@@ -48,6 +47,9 @@ pub fn run() {
             };
             app.manage(app_state);
 
+            #[cfg(target_os = "android")]
+            backend::gpst_android::register_sms_app_handle(app.handle().clone());
+
             let handle_state = app.handle().clone();
             let handle_log = app.handle().clone();
             let handle_cache = app.handle().clone();
@@ -67,6 +69,22 @@ pub fn run() {
                             let _ = win.set_focus();
                         }
                     }
+
+                    #[cfg(target_os = "android")]
+                    {
+                        if snapshot.state == VpnState::WaitingForSms {
+                            let auto_read = handle_state
+                                .try_state::<AppState>()
+                                .map(|st| st.store.lock().unwrap().settings.auto_read_sms_otp)
+                                .unwrap_or(true);
+                            if auto_read {
+                                backend::gpst_android::jni_start_sms_consent();
+                            }
+                        } else {
+                            backend::gpst_android::jni_stop_sms_consent();
+                        }
+                    }
+
                     let _ = handle_state.emit("vpn://state", snapshot);
                 }),
                 Arc::new(move |entry| {

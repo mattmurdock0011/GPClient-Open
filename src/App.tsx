@@ -88,6 +88,7 @@ export function App() {
   const [profileDialogOpen, setProfileDialogOpen] = useState(false);
   const [editingProfile, setEditingProfile] = useState<VpnProfile | null>(null);
   const [logsDialogOpen, setLogsDialogOpen] = useState(false);
+  const [receivedSmsOtp, setReceivedSmsOtp] = useState<{ code: string; seq: number } | null>(null);
 
   // Hash navigation listener (real browser & Android Back gesture support)
   useEffect(() => {
@@ -114,6 +115,9 @@ export function App() {
         unsub = await vpnApi.subscribeEvents(
           (nextStatus) => {
             setStatus(nextStatus);
+            if (nextStatus.state !== "waiting_for_sms") {
+              setReceivedSmsOtp(null);
+            }
             if (
               nextStatus.state === "waiting_for_sms" ||
               nextStatus.state === "waiting_for_cert_approval" ||
@@ -127,6 +131,9 @@ export function App() {
           },
           (nextStore) => {
             setStore(nextStore);
+          },
+          (code) => {
+            setReceivedSmsOtp((prev) => ({ code, seq: (prev?.seq ?? 0) + 1 }));
           }
         );
       } catch (err) {
@@ -421,6 +428,8 @@ export function App() {
             status={status}
             envInfo={envInfo}
             logs={logs}
+            autoReadSmsOtp={store.settings.autoReadSmsOtp}
+            receivedSmsOtp={receivedSmsOtp}
             dict={dict}
             onSelectProfile={handleSelectProfile}
             onAddProfile={() => {

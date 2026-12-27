@@ -114,6 +114,8 @@ pub struct AppSettings {
     pub remember_usernames: bool,
     pub remember_passwords: bool,
     pub remember_session_cookies: bool,
+    #[serde(default = "default_true")]
+    pub auto_read_sms_otp: bool,
     pub use_system_browser: bool,
     pub browser: String,            // "auto" | "edge" | "chrome" | "firefox" | "safari"
     pub client_cert_enabled: bool,
@@ -174,6 +176,7 @@ impl Default for AppSettings {
             remember_usernames: true,
             remember_passwords: true,
             remember_session_cookies: true,
+            auto_read_sms_otp: true,
             use_system_browser: false,
             browser: "auto".to_string(),
             client_cert_enabled: false,

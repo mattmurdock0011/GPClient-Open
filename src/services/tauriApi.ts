@@ -50,6 +50,7 @@ const previewSettings: AppSettings = {
   rememberUsernames: true,
   rememberPasswords: true,
   rememberSessionCookies: true,
+  autoReadSmsOtp: true,
   useSystemBrowser: false,
   browser: "auto",
   clientCertEnabled: false,
@@ -397,7 +398,8 @@ export const vpnApi = {
   async subscribeEvents(
     onState: (s: VpnStatusSnapshot) => void,
     onLog: (l: LogEntry) => void,
-    onStore?: (store: PersistedStore) => void
+    onStore?: (store: PersistedStore) => void,
+    onSmsOtp?: (code: string) => void
   ): Promise<() => void> {
     if (isTauriRuntime()) {
       const { listen } = await import("@tauri-apps/api/event");
@@ -406,10 +408,14 @@ export const vpnApi = {
       const unStore = onStore
         ? await listen<PersistedStore>("vpn://store", (e) => onStore(e.payload))
         : null;
+      const unSms = onSmsOtp
+        ? await listen<string>("vpn://sms-otp", (e) => onSmsOtp(e.payload))
+        : null;
       return () => {
         unState();
         unLog();
         unStore?.();
+        unSms?.();
       };
     }
     previewStateListeners.add(onState);

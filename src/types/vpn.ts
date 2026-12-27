@@ -87,6 +87,7 @@ export interface AppSettings {
   rememberUsernames: boolean;
   rememberPasswords: boolean;
   rememberSessionCookies: boolean;
+  autoReadSmsOtp: boolean;
   useSystemBrowser: boolean;
   browser: "auto" | "edge" | "chrome" | "firefox" | "safari";
   clientCertEnabled: boolean;

@@ -53,16 +53,24 @@ class MainActivity : TauriActivity() {
     ViewCompat.requestApplyInsets(contentView)
 
     VpnBridge.attachActivity(this)
+    SmsConsentBridge.attachActivity(this)
   }
 
   override fun onResume() {
     super.onResume()
     VpnBridge.attachActivity(this)
+    SmsConsentBridge.attachActivity(this)
+  }
+
+  override fun onDestroy() {
+    SmsConsentBridge.stopListening(this)
+    super.onDestroy()
   }
 
   @Deprecated("Deprecated in Java")
   override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
     VpnBridge.onActivityResult(requestCode, resultCode)
+    SmsConsentBridge.onActivityResult(requestCode, resultCode, data)
     @Suppress("DEPRECATION")
     super.onActivityResult(requestCode, resultCode, data)
   }

@@ -882,9 +882,141 @@ fn resolve_ipv4(host: &str) -> Option<String> {
         })
 }
 
+/// Extracts a 4–8 digit verification / OTP code from an incoming SMS body
+/// (supporting Turkish and English corporate VPN / RADIUS / GlobalProtect SMS formats)
+/// while filtering out dates, timestamps, phone numbers, Mersis B-codes, and currency amounts.
+#[allow(dead_code)]
+pub fn extract_otp_from_sms(sms: &str) -> Option<String> {
+    use regex::Regex;
+    use std::sync::LazyLock;
+
+    if sms.trim().is_empty() {
+        return None;
+    }
+
+    static STRIP_DATE_DMY: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b").unwrap());
+    static STRIP_DATE_YMD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b\d{4}[./-]\d{1,2}[./-]\d{1,2}\b").unwrap());
+    static STRIP_TIME: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b\d{1,2}:\d{2}(?::\d{2})?\b").unwrap());
+    static STRIP_PHONE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:\+?\d{1,3}[\s-]?)?(?:\(?0?\d{3}\)?[\s-]?\d{3}[\s-]?\d{2}[\s-]?\d{2}|444[\s-]?\d{4})").unwrap()
+    });
+    static STRIP_MERSIS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b[Bb]\d{3}\b").unwrap());
+    static STRIP_CURRENCY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b\d{1,6}(?:[.,]\d{3})*(?:[.,]\d{1,2})?\s*(?:TL|TRY|USD|EUR)\b").unwrap()
+    });
+
+    // Clean false-positive numeric tokens
+    let mut cleaned = sms.to_string();
+    for re in [
+        &*STRIP_DATE_DMY,
+        &*STRIP_DATE_YMD,
+        &*STRIP_TIME,
+        &*STRIP_PHONE,
+        &*STRIP_MERSIS,
+        &*STRIP_CURRENCY,
+    ] {
+        cleaned = re.replace_all(&cleaned, " ").into_owned();
+    }
+
+    // Pass 1a: Keyword followed by 4-8 digit OTP (also accepts 3-3 dash/space split like "123-456")
+    static KW_BEFORE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?iu)(?:do[gğ]rulama|onay|giri[sş]|[sş]ifre\w*|parola\w*|kod\w*|otp|token|passcode|code|pin)\s*(?:numaran[ıi]z|kodunuz|kodu|[sş]ifreniz|is|for|i[çc]in)?\s*[:=\-]?\s*(\d{3}[- ]\d{3}|\d{4,8})\b",
+        )
+        .unwrap()
+    });
+    if let Some(cap) = KW_BEFORE.captures(&cleaned) {
+        let digits: String = cap[1].chars().filter(|c| c.is_ascii_digit()).collect();
+        if (4..=8).contains(&digits.len()) {
+            return Some(digits);
+        }
+    }
+
+    // Pass 1b: 4-8 digit OTP followed closely by verification keyword
+    static KW_AFTER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?iu)\b(\d{3}[- ]\d{3}|\d{4,8})\s+(?:is\s+your\s+|sizin\s+|tek\s+kullan[ıi]ml[ıi]k\s+)?(?:verification|security|login|vpn|otp|do[gğ]rulama|onay|giri[sş]|[sş]ifre\w*|kod\w*|token|passcode|code|pin)",
+        )
+        .unwrap()
+    });
+    if let Some(cap) = KW_AFTER.captures(&cleaned) {
+        let digits: String = cap[1].chars().filter(|c| c.is_ascii_digit()).collect();
+        if (4..=8).contains(&digits.len()) {
+            return Some(digits);
+        }
+    }
+
+    // Pass 2: Standalone 6-digit code (most common RADIUS / GlobalProtect length)
+    static SIX_DIGITS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b(\d{6}|\d{3}-\d{3})\b").unwrap());
+    if let Some(cap) = SIX_DIGITS.captures(&cleaned) {
+        let digits: String = cap[1].chars().filter(|c| c.is_ascii_digit()).collect();
+        return Some(digits);
+    }
+
+    // Pass 3: Standalone 4-8 digit code, preferring 5-8 digits over bare 4-digit years
+    static ANY_OTP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(\d{4,8})\b").unwrap());
+    let mut four_digit_fallback: Option<String> = None;
+    for cap in ANY_OTP.captures_iter(&cleaned) {
+        let val = &cap[1];
+        if val.len() >= 5 {
+            return Some(val.to_string());
+        }
+        let is_likely_year = val
+            .parse::<u32>()
+            .map(|n| (1990..=2040).contains(&n))
+            .unwrap_or(false);
+        if !is_likely_year && four_digit_fallback.is_none() {
+            four_digit_fallback = Some(val.to_string());
+        }
+    }
+    four_digit_fallback
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_otp_from_turkish_and_english_corporate_sms() {
+        assert_eq!(
+            extract_otp_from_sms(
+                "VPN giris dogrulama kodunuz: 482917. Bu kodu kimseyle paylasmayiniz. B002"
+            )
+            .as_deref(),
+            Some("482917")
+        );
+        assert_eq!(
+            extract_otp_from_sms(
+                "GlobalProtect tek kullanımlık şifreniz 839201 (27.12.2026 03:40 tarihine kadar geçerlidir)."
+            )
+            .as_deref(),
+            Some("839201")
+        );
+        assert_eq!(
+            extract_otp_from_sms(
+                "519284 is your verification code for VPN. Support: 0850 532 00 00"
+            )
+            .as_deref(),
+            Some("519284")
+        );
+        assert_eq!(
+            extract_otp_from_sms("Dogrulama kodu: 123-456").as_deref(),
+            Some("123456")
+        );
+        assert_eq!(
+            extract_otp_from_sms("Tek kullanımlık kod: 18492038").as_deref(),
+            Some("18492038")
+        );
+        assert_eq!(
+            extract_otp_from_sms("27.12.2026 03:40 tarihli faturaniz 1250 TL. B016"),
+            None
+        );
+    }
 
     #[test]
     fn parses_mfa_challenge_javascript() {

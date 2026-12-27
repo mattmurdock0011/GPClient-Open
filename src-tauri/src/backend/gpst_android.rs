@@ -8,11 +8,12 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{Local, Utc};
-use jni::objects::{JObject, JValue};
-use jni::JavaVM;
+use jni::objects::{JClass, JObject, JString, JValue};
+use jni::{JNIEnv, JavaVM};
 use regex::Regex;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
+use tauri::{Emitter, Manager};
 
 use crate::backend::gp_auth::{
     self, GatewayLoginAuth, GatewayTunnelConfig, GpClientIdentity, GpHttpOutcome,
@@ -103,6 +104,10 @@ impl AndroidVpnBackend {
 
     pub fn clear_logs(&self) {
         self.runtime.lock().unwrap().logs.clear();
+    }
+
+    pub fn emit_external_log(&self, level: &str, message: String) {
+        self.emit_log(level, message);
     }
 
     pub fn generate_hip_preview(&self) -> HipPreviewReport {
@@ -1137,4 +1142,141 @@ fn jni_stop_vpn_service() -> Result<(), String> {
     );
     std::mem::forget(context_obj);
     Ok(())
+}
+
+static SMS_OTP_APP_HANDLE: LazyLock<Mutex<Option<tauri::AppHandle>>> =
+    LazyLock::new(|| Mutex::new(None));
+static SMS_CONSENT_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn register_sms_app_handle(handle: tauri::AppHandle) {
+    *SMS_OTP_APP_HANDLE.lock().unwrap() = Some(handle);
+}
+
+/// Starts Google Play Services SMS User Consent listener via `SmsConsentBridge.startListening(Context)`.
+pub fn jni_start_sms_consent() {
+    let ctx = ndk_context::android_context();
+    let Ok(vm) = (unsafe { JavaVM::from_raw(ctx.vm().cast()) }) else {
+        return;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return;
+    };
+    let context_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
+    let started = (|| -> Result<bool, String> {
+        let class_loader = env
+            .call_method(&context_obj, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
+            .map_err(|e| e.to_string())?
+            .l()
+            .map_err(|e| e.to_string())?;
+        let class_name = env
+            .new_string("org.gpclientopen.desktop.SmsConsentBridge")
+            .map_err(|e| e.to_string())?;
+        let bridge_obj = env
+            .call_method(
+                class_loader,
+                "loadClass",
+                "(Ljava/lang/String;)Ljava/lang/Class;",
+                &[JValue::Object(&class_name)],
+            )
+            .map_err(|e| e.to_string())?
+            .l()
+            .map_err(|e| e.to_string())?;
+        let bridge_class: JClass<'_> = bridge_obj.into();
+        let ok = env
+            .call_static_method(
+                bridge_class,
+                "startListening",
+                "(Landroid/content/Context;)Z",
+                &[JValue::Object(&context_obj)],
+            )
+            .map_err(|e| e.to_string())?
+            .z()
+            .map_err(|e| e.to_string())?;
+        Ok(ok)
+    })()
+    .unwrap_or(false);
+
+    std::mem::forget(context_obj);
+    SMS_CONSENT_ACTIVE.store(started, Ordering::SeqCst);
+}
+
+/// Stops Google Play Services SMS User Consent listener cleanly when leaving OTP wait state.
+pub fn jni_stop_sms_consent() {
+    if !SMS_CONSENT_ACTIVE.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let ctx = ndk_context::android_context();
+    let Ok(vm) = (unsafe { JavaVM::from_raw(ctx.vm().cast()) }) else {
+        return;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return;
+    };
+    let context_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
+    if let Ok(class_loader_val) =
+        env.call_method(&context_obj, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
+    {
+        if let Ok(class_loader) = class_loader_val.l() {
+            if let Ok(class_name) = env.new_string("org.gpclientopen.desktop.SmsConsentBridge") {
+                if let Ok(bridge_val) = env.call_method(
+                    class_loader,
+                    "loadClass",
+                    "(Ljava/lang/String;)Ljava/lang/Class;",
+                    &[JValue::Object(&class_name)],
+                ) {
+                    if let Ok(bridge_obj) = bridge_val.l() {
+                        let bridge_class: JClass<'_> = bridge_obj.into();
+                        let _ = env.call_static_method(
+                            bridge_class,
+                            "stopListening",
+                            "(Landroid/content/Context;)V",
+                            &[JValue::Object(&context_obj)],
+                        );
+                    }
+                }
+            }
+        }
+    }
+    std::mem::forget(context_obj);
+}
+
+/// JNI callback invoked by Kotlin `SmsConsentBridge.nativeOnSmsMessageReceived(String)`
+/// after the user approves the native Android SMS User Consent bottom sheet.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_gpclientopen_desktop_SmsConsentBridge_nativeOnSmsMessageReceived(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    message: JString<'_>,
+) {
+    SMS_CONSENT_ACTIVE.store(false, Ordering::SeqCst);
+    let Ok(sms_text) = env.get_string(&message).map(|s| s.to_string_lossy().into_owned()) else {
+        return;
+    };
+
+    let handle_opt = SMS_OTP_APP_HANDLE.lock().unwrap().clone();
+    let Some(app_handle) = handle_opt else {
+        return;
+    };
+
+    match gp_auth::extract_otp_from_sms(&sms_text) {
+        Some(code) => {
+            if let Some(st) = app_handle.try_state::<crate::commands::AppState>() {
+                st.backend.emit_external_log(
+                    "INFO",
+                    "[GPClient Open] SMS OTP kodu yakalandı ve doğrulama kutusuna dolduruldu."
+                        .to_string(),
+                );
+            }
+            let _ = app_handle.emit("vpn://sms-otp", code);
+        }
+        None => {
+            if let Some(st) = app_handle.try_state::<crate::commands::AppState>() {
+                st.backend.emit_external_log(
+                    "WARN",
+                    "[GPClient Open] Onaylanan SMS içinde doğrulama kodu ayrıştırılamadı; lütfen kodu elle girin."
+                        .to_string(),
+                );
+            }
+        }
+    }
 }
