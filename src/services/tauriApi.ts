@@ -110,6 +110,7 @@ let previewStore: PersistedStore = {
       hasSavedPassword: true,
       hasTotpSecret: true,
       pinned: true,
+      managed: true,
       environment: "production",
       serverCertPin: "",
       notes: "GlobalProtect Gateway • SMS 2FA",
@@ -493,6 +494,7 @@ export const vpnApi = {
       includeRoutes: ["0.0.0.0/0", "10.218.128.140/32"],
       excludeRoutes: ["192.168.0.0/16", "172.16.0.0/12"],
       sessionExpiresAt: "2026-12-28 06:00 UTC",
+      sessionExpiresAtEpochMs: Date.now() + 3 * 3600 * 1000,
       message: "10.222.160.24",
     });
   },
