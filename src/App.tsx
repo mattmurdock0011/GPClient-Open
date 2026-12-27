@@ -465,7 +465,7 @@ export function App() {
       {
         id: "settings/about",
         label: dict.nav.about,
-        subtitle: `v${envInfo?.appVersion || "1.4.0"}`,
+        subtitle: `v${envInfo?.appVersion || "1.5.0"}`,
         icon: <IconInfo className="nav-icon" />,
       },
     ];
@@ -785,6 +785,7 @@ export function App() {
         dict={dict}
         onClose={() => setProfileDialogOpen(false)}
         onSave={handleSaveProfile}
+        onImportBatch={handleRestoreProfiles}
         onDuplicate={handleDuplicateProfile}
         onClearPassword={handleClearPassword}
         onClearTotp={handleClearTotp}

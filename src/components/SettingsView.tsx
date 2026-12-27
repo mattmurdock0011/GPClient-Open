@@ -1278,26 +1278,67 @@ export function SettingsView({
                   <span className="setting-desc">{dict.settings.diagnostics.historyEmpty}</span>
                 </div>
               ) : (
-                sessionHistory.slice(0, 12).map((item) => (
-                  <div key={item.id} className="setting-row">
-                    <div className="setting-copy">
-                      <span className="profile-name-line">
-                        <span className="setting-title">{item.profileName}</span>
-                        <span className="tag">{item.protocol}</span>
-                        {item.latencyMs != null && <span className="tag">{item.latencyMs} ms</span>}
-                      </span>
-                      <span className="setting-mono">
-                        {item.startedAt} • {formatSessionDuration(item.durationSecs)} • ↓{" "}
-                        {formatCompactBytes(item.rxBytes)} / ↑ {formatCompactBytes(item.txBytes)}
+                <>
+                  {(() => {
+                    const totalSecs = sessionHistory.reduce((acc, s) => acc + (s.durationSecs || 0), 0);
+                    const totalRx = sessionHistory.reduce((acc, s) => acc + (s.rxBytes || 0), 0);
+                    const totalTx = sessionHistory.reduce((acc, s) => acc + (s.txBytes || 0), 0);
+                    const latItems = sessionHistory.filter((s) => s.latencyMs != null);
+                    const avgLat =
+                      latItems.length > 0
+                        ? Math.round(
+                            latItems.reduce((acc, s) => acc + (s.latencyMs ?? 0), 0) /
+                              latItems.length
+                          )
+                        : null;
+                    return (
+                      <div className="setting-row history-summary-strip">
+                        <div className="telemetry-item">
+                          <span className="telemetry-label">
+                            {dict.settings.diagnostics.historyTotalTime}
+                          </span>
+                          <span className="telemetry-value">{formatSessionDuration(totalSecs)}</span>
+                        </div>
+                        <div className="telemetry-item">
+                          <span className="telemetry-label">
+                            {dict.settings.diagnostics.historyTotalTraffic}
+                          </span>
+                          <span className="telemetry-value">
+                            ↓ {formatCompactBytes(totalRx)} / ↑ {formatCompactBytes(totalTx)}
+                          </span>
+                        </div>
+                        <div className="telemetry-item">
+                          <span className="telemetry-label">
+                            {dict.settings.diagnostics.historyAvgLatency}
+                          </span>
+                          <span className="telemetry-value">
+                            {avgLat != null ? `${avgLat} ms` : "—"}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })()}
+                  {sessionHistory.slice(0, 12).map((item) => (
+                    <div key={item.id} className="setting-row">
+                      <div className="setting-copy">
+                        <span className="profile-name-line">
+                          <span className="setting-title">{item.profileName}</span>
+                          <span className="tag">{item.protocol}</span>
+                          {item.latencyMs != null && <span className="tag">{item.latencyMs} ms</span>}
+                        </span>
+                        <span className="setting-mono">
+                          {item.startedAt} • {formatSessionDuration(item.durationSecs)} • ↓{" "}
+                          {formatCompactBytes(item.rxBytes)} / ↑ {formatCompactBytes(item.txBytes)}
+                        </span>
+                      </div>
+                      <span className={`tag ${item.outcome === "disconnected" ? "saved" : ""}`}>
+                        {item.outcome === "disconnected"
+                          ? dict.settings.diagnostics.outcomeNormal
+                          : dict.settings.diagnostics.outcomeError}
                       </span>
                     </div>
-                    <span className={`tag ${item.outcome === "disconnected" ? "saved" : ""}`}>
-                      {item.outcome === "disconnected"
-                        ? dict.settings.diagnostics.outcomeNormal
-                        : dict.settings.diagnostics.outcomeError}
-                    </span>
-                  </div>
-                ))
+                  ))}
+                </>
               )}
             </div>
           </section>
@@ -1406,7 +1447,7 @@ export function SettingsView({
               <div className="about-title-row">
                 <h1 className="about-title">{dict.appName}</h1>
                 <span className="about-version">
-                  v{envInfo?.appVersion || "1.4.0"}
+                  v{envInfo?.appVersion || "1.5.0"}
                 </span>
                 <span className="tag saved">{dict.settings.about.openSourceBadge}</span>
               </div>

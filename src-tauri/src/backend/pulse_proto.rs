@@ -1,0 +1,403 @@
+#![allow(dead_code)]
+
+//! Pure-Rust Ivanti / Pulse Connect Secure SSL VPN protocol helpers:
+//! - Web form & secondary 2FA/TOTP challenge parser (`/dana-na/auth/.../login.cgi` -> `DSID` cookie)
+//! - IF-T/TLS 1.0 packet framing (Juniper vendor ID `0x00005597` + 16-byte header)
+//! - IF-T configuration AVP parser (assigned IPv4, MTU, DNS servers, split include/exclude routes)
+
+use std::net::Ipv4Addr;
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+pub const IFT_VENDOR_TCG: u32 = 0x0000_5597;
+pub const IFT_VENDOR_JUNIPER: u32 = 0x0000_0A4C;
+
+pub const IFT_TYPE_VERSION_REQ: u32 = 0x0000_0001;
+pub const IFT_TYPE_VERSION_RESP: u32 = 0x0000_0002;
+pub const IFT_TYPE_CLIENT_AUTH_REQ: u32 = 0x0000_0003;
+pub const IFT_TYPE_CLIENT_AUTH_SEL: u32 = 0x0000_0004;
+pub const IFT_TYPE_CLIENT_AUTH_CHAL: u32 = 0x0000_0005;
+pub const IFT_TYPE_CLIENT_AUTH_RESP: u32 = 0x0000_0006;
+pub const IFT_TYPE_AUTH_RESULT: u32 = 0x0000_0007;
+pub const IFT_TYPE_IP_PACKET: u32 = 0x0000_0004;
+pub const IFT_TYPE_KEEPALIVE: u32 = 0x0000_0007;
+pub const IFT_TYPE_CONFIG: u32 = 0x0000_0006;
+
+static FORM_ACTION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)<form[^>]+action\s*=\s*["']([^"']+)["']"#).unwrap()
+});
+static INPUT_TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?is)<input\b[^>]*>"#).unwrap());
+static ATTR_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)([a-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).unwrap()
+});
+static DSID_COOKIE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)\bDSID=([^;\s]+)"#).unwrap());
+static ERR_MSG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)(?:class\s*=\s*["'][^"']*(?:err|alert)[^"']*["'][^>]*>|id\s*=\s*["']errorMsg["'][^>]*>)\s*([^<]{4,180})"#).unwrap()
+});
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PulseLoginOutcome {
+    Authenticated {
+        dsid: String,
+    },
+    Challenge {
+        prompt: String,
+        form_action: String,
+        code_field: String,
+        hidden_fields: Vec<(String, String)>,
+    },
+    Error(String),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PulseTunnelConfig {
+    pub ip_address: String,
+    pub mtu: u32,
+    pub dns_servers: Vec<String>,
+    pub include_routes: Vec<String>,
+    pub exclude_routes: Vec<String>,
+}
+
+/// Extracts `DSID=<token>` from HTTP `Set-Cookie` headers.
+pub fn extract_dsid_from_cookies(set_cookies: &[String]) -> Option<String> {
+    for raw in set_cookies {
+        if let Some(cap) = DSID_COOKIE_RE.captures(raw) {
+            if let Some(val) = cap.get(1) {
+                let s = val.as_str().trim();
+                if !s.is_empty() && !s.eq_ignore_ascii_case("deleted") {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_tag_attrs(tag: &str) -> Vec<(String, String)> {
+    ATTR_RE
+        .captures_iter(tag)
+        .filter_map(|c| {
+            let k = c.get(1)?.as_str().to_ascii_lowercase();
+            let v = c
+                .get(2)
+                .or_else(|| c.get(3))
+                .or_else(|| c.get(4))
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_default();
+            Some((k, v))
+        })
+        .collect()
+}
+
+/// Parses an Ivanti / Pulse Connect Secure login HTTP response to detect:
+/// - `DSID` authentication success cookie
+/// - Secondary 2FA / Defender / TOTP / Next-Token HTML challenge form
+/// - Authentication error message
+pub fn parse_pulse_login_response(
+    status: u16,
+    set_cookies: &[String],
+    body: &str,
+) -> PulseLoginOutcome {
+    if let Some(dsid) = extract_dsid_from_cookies(set_cookies) {
+        return PulseLoginOutcome::Authenticated { dsid };
+    }
+
+    let lower = body.to_ascii_lowercase();
+    let looks_like_2fa = lower.contains("frmdefender")
+        || lower.contains("frmnexttoken")
+        || lower.contains("frmtotp")
+        || lower.contains("password#2")
+        || lower.contains("passcode")
+        || lower.contains("otp")
+        || lower.contains("verification code")
+        || lower.contains("enter your token")
+        || lower.contains("two-factor")
+        || lower.contains("sms");
+
+    if looks_like_2fa {
+        let form_action = FORM_ACTION_RE
+            .captures(body)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/dana-na/auth/url_default/login.cgi".to_string());
+
+        let mut hidden_fields = Vec::new();
+        let mut code_field = String::new();
+
+        for m in INPUT_TAG_RE.find_iter(body) {
+            let attrs = parse_tag_attrs(m.as_str());
+            let itype = attrs
+                .iter()
+                .find(|(k, _)| k == "type")
+                .map(|(_, v)| v.to_ascii_lowercase())
+                .unwrap_or_else(|| "text".to_string());
+            let name = attrs
+                .iter()
+                .find(|(k, _)| k == "name")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            let value = attrs
+                .iter()
+                .find(|(k, _)| k == "value")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+
+            if name.is_empty() {
+                continue;
+            }
+            if itype == "hidden" || itype == "submit" {
+                hidden_fields.push((name, value));
+            } else if (itype == "password" || itype == "text" || itype == "tel" || itype == "number")
+                && code_field.is_empty()
+            {
+                code_field = name;
+            }
+        }
+
+        if code_field.is_empty() {
+            code_field = "password#2".to_string();
+        }
+        return PulseLoginOutcome::Challenge {
+            prompt: "Enter your Ivanti / Pulse verification code".to_string(),
+            form_action,
+            code_field,
+            hidden_fields,
+        };
+    }
+
+    if let Some(cap) = ERR_MSG_RE.captures(body) {
+        if let Some(msg) = cap.get(1) {
+            let clean = msg.as_str().trim();
+            if !clean.is_empty() {
+                return PulseLoginOutcome::Error(format!("Pulse login failed: {clean}"));
+            }
+        }
+    }
+
+    if status >= 400 {
+        return PulseLoginOutcome::Error(format!("Pulse authentication failed (HTTP {status})."));
+    }
+
+    PulseLoginOutcome::Error("Pulse login did not return a DSID session cookie (check credentials or realm).".to_string())
+}
+
+/// Encodes a 16-byte IF-T/TLS framing header followed by `payload`.
+/// Header format (big-endian): `[vendor_id: u32][msg_type: u32][total_len: u32][seq_id: u32]`
+pub fn encode_ift_frame(vendor_id: u32, msg_type: u32, seq_id: u32, payload: &[u8]) -> Vec<u8> {
+    let total_len = (16 + payload.len()) as u32;
+    let mut out = Vec::with_capacity(16 + payload.len());
+    out.extend_from_slice(&vendor_id.to_be_bytes());
+    out.extend_from_slice(&msg_type.to_be_bytes());
+    out.extend_from_slice(&total_len.to_be_bytes());
+    out.extend_from_slice(&seq_id.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Decodes a 16-byte IF-T/TLS header -> `(vendor_id, msg_type, payload_len, seq_id)`.
+pub fn decode_ift_header(hdr: &[u8; 16]) -> Option<(u32, u32, usize, u32)> {
+    let vendor_id = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let msg_type = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    let total_len = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+    let seq_id = u32::from_be_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+    if total_len < 16 || total_len > 65536 {
+        return None;
+    }
+    Some((vendor_id, msg_type, total_len - 16, seq_id))
+}
+
+/// Builds the initial IF-T/TLS `DSID` authentication packet sent after HTTP `Upgrade: IF-T/TLS 1.0`.
+pub fn build_pulse_dsid_auth_frame(dsid: &str, seq_id: u32) -> Vec<u8> {
+    let body = format!("clientHostname=GPClientOpen\ncookie=DSID={dsid}\n");
+    encode_ift_frame(IFT_VENDOR_JUNIPER, IFT_TYPE_CLIENT_AUTH_RESP, seq_id, body.as_bytes())
+}
+
+/// Parses Pulse IF-T configuration payload (supports both ASCII `key=value` AVPs and Juniper binary IPv4 TLVs).
+pub fn parse_pulse_config_payload(payload: &[u8]) -> PulseTunnelConfig {
+    let mut cfg = PulseTunnelConfig {
+        mtu: 1380,
+        ..Default::default()
+    };
+
+    // 1. ASCII / UTF-8 AVP attributes (sent by Pulse IF-T/TLS text config messages)
+    let text = String::from_utf8_lossy(payload);
+    for line in text.lines() {
+        let trimmed = line.trim().trim_matches('\0');
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "ip" | "ipaddr" | "internal_ip4_address" | "client_ip" => {
+                if val.parse::<Ipv4Addr>().is_ok() {
+                    cfg.ip_address = val.to_string();
+                }
+            }
+            "mtu" | "internal_ip4_mtu" => {
+                if let Ok(m) = val.parse::<u32>() {
+                    if (576..=1500).contains(&m) {
+                        cfg.mtu = m;
+                    }
+                }
+            }
+            "dns" | "dns_server" | "internal_ip4_dns" => {
+                for tok in val.split([',', ' ', ';']) {
+                    let t = tok.trim();
+                    if t.parse::<Ipv4Addr>().is_ok() && !cfg.dns_servers.contains(&t.to_string()) {
+                        cfg.dns_servers.push(t.to_string());
+                    }
+                }
+            }
+            "split_include" | "include" | "route" => {
+                for tok in val.split([',', ' ', ';']) {
+                    if let Some(cidr) = normalize_route_token(tok) {
+                        if !cfg.include_routes.contains(&cidr) {
+                            cfg.include_routes.push(cidr);
+                        }
+                    }
+                }
+            }
+            "split_exclude" | "exclude" => {
+                for tok in val.split([',', ' ', ';']) {
+                    if let Some(cidr) = normalize_route_token(tok) {
+                        if !cfg.exclude_routes.contains(&cidr) {
+                            cfg.exclude_routes.push(cidr);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Binary Juniper TLV fallback: [attr_type: u16][flags_and_len: u32 (low 24 bits = len)][value]
+    if cfg.ip_address.is_empty() {
+        let mut pos = 0usize;
+        while pos + 6 <= payload.len() {
+            let attr_type = u16::from_be_bytes([payload[pos], payload[pos + 1]]);
+            let raw_len = u32::from_be_bytes([0, payload[pos + 3], payload[pos + 4], payload[pos + 5]]) as usize;
+            pos += 6;
+            if raw_len == 0 || pos + raw_len > payload.len() {
+                break;
+            }
+            let val = &payload[pos..pos + raw_len];
+            pos += raw_len;
+
+            match attr_type {
+                0x0001 | 0x4001 if raw_len == 4 => {
+                    let ip = Ipv4Addr::new(val[0], val[1], val[2], val[3]);
+                    if ip != Ipv4Addr::UNSPECIFIED {
+                        cfg.ip_address = ip.to_string();
+                    }
+                }
+                0x0002 | 0x4002 if raw_len == 4 => {
+                    let ip = Ipv4Addr::new(val[0], val[1], val[2], val[3]);
+                    if ip != Ipv4Addr::UNSPECIFIED {
+                        let s = ip.to_string();
+                        if !cfg.dns_servers.contains(&s) {
+                            cfg.dns_servers.push(s);
+                        }
+                    }
+                }
+                0x0004 | 0x4005 if raw_len == 2 => {
+                    let m = u16::from_be_bytes([val[0], val[1]]) as u32;
+                    if (576..=1500).contains(&m) {
+                        cfg.mtu = m;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if cfg.include_routes.is_empty() {
+        cfg.include_routes.push("0.0.0.0/0".to_string());
+    }
+    cfg
+}
+
+fn normalize_route_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (ip_str, mask_part) = match trimmed.split_once('/') {
+        Some((a, b)) => (a.trim(), b.trim()),
+        None => (trimmed, "32"),
+    };
+    let ip: Ipv4Addr = ip_str.parse().ok()?;
+    let prefix = if let Ok(p) = mask_part.parse::<u8>() {
+        if p > 32 {
+            return None;
+        }
+        p
+    } else if let Ok(mask_ip) = mask_part.parse::<Ipv4Addr>() {
+        u32::from(mask_ip).count_ones() as u8
+    } else {
+        return None;
+    };
+    Some(format!("{ip}/{prefix}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pulse_dsid_and_2fa_challenge_form() {
+        let cookies = vec!["DSID=9f8e7d6c5b4a3210; path=/; secure; HttpOnly".to_string()];
+        assert_eq!(
+            parse_pulse_login_response(302, &cookies, ""),
+            PulseLoginOutcome::Authenticated {
+                dsid: "9f8e7d6c5b4a3210".to_string()
+            }
+        );
+
+        let html = r#"
+<form name="frmDefender" action="/dana-na/auth/url_default/login.cgi" method="POST">
+  <input type="hidden" name="key" value="tok-key-99" />
+  <input type="hidden" name="btnContinue" value="Sign In" />
+  <input type="password" name="password#2" />
+</form>"#;
+        match parse_pulse_login_response(200, &[], html) {
+            PulseLoginOutcome::Challenge {
+                form_action,
+                code_field,
+                hidden_fields,
+                ..
+            } => {
+                assert_eq!(form_action, "/dana-na/auth/url_default/login.cgi");
+                assert_eq!(code_field, "password#2");
+                assert!(hidden_fields.contains(&("key".to_string(), "tok-key-99".to_string())));
+            }
+            other => panic!("Expected Challenge, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn round_trips_pulse_ift_tls_frame_and_parses_config_avps() {
+        let payload = b"ip=10.77.12.45\nmtu=1360\ndns=10.77.0.53, 1.1.1.1\nsplit_include=10.77.0.0/16,172.20.0.0/255.255.0.0\nsplit_exclude=192.168.1.0/24\n";
+        let frame = encode_ift_frame(IFT_VENDOR_JUNIPER, IFT_TYPE_CONFIG, 7, payload);
+        let hdr: [u8; 16] = frame[..16].try_into().unwrap();
+        let (vendor, mtype, plen, seq) = decode_ift_header(&hdr).unwrap();
+        assert_eq!(vendor, IFT_VENDOR_JUNIPER);
+        assert_eq!(mtype, IFT_TYPE_CONFIG);
+        assert_eq!(plen, payload.len());
+        assert_eq!(seq, 7);
+
+        let cfg = parse_pulse_config_payload(&frame[16..]);
+        assert_eq!(cfg.ip_address, "10.77.12.45");
+        assert_eq!(cfg.mtu, 1360);
+        assert_eq!(cfg.dns_servers, vec!["10.77.0.53", "1.1.1.1"]);
+        assert_eq!(cfg.include_routes, vec!["10.77.0.0/16", "172.20.0.0/16"]);
+        assert_eq!(cfg.exclude_routes, vec!["192.168.1.0/24"]);
+    }
+}

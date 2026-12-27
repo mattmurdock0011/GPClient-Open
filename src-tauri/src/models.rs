@@ -54,6 +54,8 @@ pub struct VpnProfile {
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
+    pub environment: String, // "" | "production" | "staging" | "client" | "personal"
+    #[serde(default)]
     pub server_cert_pin: String,
     #[serde(default)]
     pub notes: String,
@@ -88,6 +90,8 @@ pub struct SaveProfileInput {
     pub totp_secret: Option<String>,
     #[serde(default)]
     pub pinned: Option<bool>,
+    #[serde(default)]
+    pub environment: String,
     pub server_cert_pin: String,
     pub notes: String,
     #[serde(default)]
@@ -358,6 +362,18 @@ pub struct VpnStatusSnapshot {
     pub tx_bps: u64,
     #[serde(default)]
     pub latency_ms: Option<u32>,
+    #[serde(default)]
+    pub gateway_ip: String,
+    #[serde(default)]
+    pub mtu: Option<u32>,
+    #[serde(default)]
+    pub dns_servers: Vec<String>,
+    #[serde(default)]
+    pub include_routes: Vec<String>,
+    #[serde(default)]
+    pub exclude_routes: Vec<String>,
+    #[serde(default)]
+    pub session_expires_at: Option<String>,
 }
 
 impl Default for VpnStatusSnapshot {
@@ -380,6 +396,12 @@ impl Default for VpnStatusSnapshot {
             rx_bps: 0,
             tx_bps: 0,
             latency_ms: None,
+            gateway_ip: String::new(),
+            mtu: None,
+            dns_servers: Vec::new(),
+            include_routes: Vec::new(),
+            exclude_routes: Vec::new(),
+            session_expires_at: None,
         }
     }
 }

@@ -38,6 +38,7 @@ export interface TotpCodeSnapshot {
 
 export type LanguageCode = "en" | "de" | "es" | "fr" | "tr";
 export type ThemeMode = "light" | "system" | "dark";
+export type ProfileEnvironment = "" | "production" | "staging" | "client" | "personal";
 
 export interface VpnProfile {
   id: string;
@@ -50,6 +51,7 @@ export interface VpnProfile {
   hasSavedPassword: boolean;
   hasTotpSecret?: boolean;
   pinned?: boolean;
+  environment?: ProfileEnvironment | string;
   serverCertPin: string;
   notes: string;
   lastConnectedAt: string | null;
@@ -71,6 +73,7 @@ export interface SaveProfileInput {
   password: string | null;
   totpSecret?: string | null;
   pinned?: boolean;
+  environment?: ProfileEnvironment | string;
   serverCertPin: string;
   notes: string;
   customIncludeRoutes?: string[];
@@ -188,6 +191,12 @@ export interface VpnStatusSnapshot {
   rxBps?: number;
   txBps?: number;
   latencyMs?: number | null;
+  gatewayIp?: string;
+  mtu?: number | null;
+  dnsServers?: string[];
+  includeRoutes?: string[];
+  excludeRoutes?: string[];
+  sessionExpiresAt?: string | null;
 }
 
 export interface LogEntry {

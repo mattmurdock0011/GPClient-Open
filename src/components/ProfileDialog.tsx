@@ -2,7 +2,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { Dictionary } from "../i18n";
 import { vpnApi } from "../services/tauriApi";
 import {
+  draftToSaveProfileInput,
+  parseCiscoAnyConnectXml,
+  parseOpenConnectCliCommand,
+} from "../utils/profileImport";
+import {
   PROTOCOL_OPTIONS,
+  type ProfileEnvironment,
   type SaveProfileInput,
   type TotpCodeSnapshot,
   type VpnProfile,
@@ -26,6 +32,7 @@ interface ProfileDialogProps {
   dict: Dictionary;
   onClose: () => void;
   onSave: (input: SaveProfileInput) => Promise<void>;
+  onImportBatch?: (inputs: SaveProfileInput[]) => Promise<number>;
   onDuplicate?: (profileId: string) => Promise<void>;
   onClearPassword: (profileId: string) => Promise<void>;
   onClearTotp: (profileId: string) => Promise<void>;
@@ -38,6 +45,7 @@ export function ProfileDialog({
   dict,
   onClose,
   onSave,
+  onImportBatch,
   onDuplicate,
   onClearPassword,
   onClearTotp,
@@ -45,12 +53,16 @@ export function ProfileDialog({
 }: ProfileDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const totpFileRef = useRef<HTMLInputElement>(null);
+  const xmlFileRef = useRef<HTMLInputElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const scanRafRef = useRef<number | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
 
   const [name, setName] = useState("");
   const [protocol, setProtocol] = useState<VpnProtocol>("gp");
+  const [environment, setEnvironment] = useState<ProfileEnvironment>("");
+  const [cliInput, setCliInput] = useState("");
+  const [importNotice, setImportNotice] = useState<string | null>(null);
   const [server, setServer] = useState("");
   const [useDirectGateway, setUseDirectGateway] = useState(false);
   const [authGroup, setAuthGroup] = useState("");
@@ -121,6 +133,17 @@ export function ProfileDialog({
     []
   );
 
+  const envSelectOptions = useMemo(
+    () => [
+      { value: "" as ProfileEnvironment, label: dict.profileDialog.environmentNone },
+      { value: "production" as ProfileEnvironment, label: dict.connect.envProduction },
+      { value: "staging" as ProfileEnvironment, label: dict.connect.envStaging },
+      { value: "client" as ProfileEnvironment, label: dict.connect.envClient },
+      { value: "personal" as ProfileEnvironment, label: dict.connect.envPersonal },
+    ],
+    [dict]
+  );
+
   useEffect(() => {
     const dlg = dialogRef.current;
     if (!dlg) return;
@@ -128,6 +151,8 @@ export function ProfileDialog({
     if (open) {
       setError(null);
       setTotpNotice(null);
+      setImportNotice(null);
+      setCliInput("");
       setGwLatencies({});
       setProbingGw(false);
       stopTotpCamera();
@@ -137,6 +162,7 @@ export function ProfileDialog({
       if (editing) {
         setName(editing.name);
         setProtocol(editing.protocol);
+        setEnvironment(((editing.environment ?? "") as ProfileEnvironment) || "");
         setServer(editing.server);
         setUseDirectGateway(editing.useDirectGateway);
         setAuthGroup(editing.authGroup);
@@ -150,6 +176,7 @@ export function ProfileDialog({
       } else {
         setName("");
         setProtocol("gp");
+        setEnvironment("");
         setServer("");
         setUseDirectGateway(false);
         setAuthGroup("");
@@ -297,6 +324,7 @@ export function ProfileDialog({
         password: editing ? (password.length > 0 ? password : null) : password,
         totpSecret: editing ? (totpSecret.trim().length > 0 ? totpSecret.trim() : null) : totpSecret.trim() || null,
         pinned: editing?.pinned ?? false,
+        environment,
         serverCertPin: serverCertPin.trim(),
         notes: notes.trim(),
         customIncludeRoutes: parseList(customIncludeRoutes),
@@ -342,6 +370,96 @@ export function ProfileDialog({
             </div>
           )}
 
+          {!editing && (
+            <details className="disclosure-group">
+              <summary className="disclosure-summary">{t.importCliSummary}</summary>
+              <div className="disclosure-body">
+                <div className="cli-import-row">
+                  <input
+                    id="prof-cli-import"
+                    type="text"
+                    aria-label={t.importCliSummary}
+                    className="text-input mono"
+                    value={cliInput}
+                    onChange={(e) => setCliInput(e.target.value)}
+                    placeholder={t.importCliPlaceholder}
+                    spellCheck={false}
+                  />
+                </div>
+                <div className="totp-qr-row">
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      const draft = parseOpenConnectCliCommand(cliInput);
+                      if (!draft) {
+                        setError(t.importInvalid);
+                        setImportNotice(null);
+                        return;
+                      }
+                      setError(null);
+                      setName(draft.name);
+                      setProtocol(draft.protocol);
+                      setServer(draft.server);
+                      setUseDirectGateway(draft.useDirectGateway);
+                      setAuthGroup(draft.authGroup);
+                      setUsername(draft.username);
+                      setServerCertPin(draft.serverCertPin);
+                      setNotes(draft.notes);
+                      setImportNotice(t.importCliSuccess);
+                    }}
+                  >
+                    {t.importCliApplyBtn}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => xmlFileRef.current?.click()}
+                  >
+                    {t.importXmlFileBtn}
+                  </button>
+                  <input
+                    ref={xmlFileRef}
+                    type="file"
+                    accept=".xml,application/xml,text/xml"
+                    style={{ display: "none" }}
+                    onChange={async (e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = "";
+                      if (!f) return;
+                      try {
+                        const text = await f.text();
+                        const drafts = parseCiscoAnyConnectXml(text);
+                        if (drafts.length === 0) {
+                          setError(t.importInvalid);
+                          return;
+                        }
+                        setError(null);
+                        if (drafts.length === 1 || !onImportBatch) {
+                          const d = drafts[0];
+                          setName(d.name);
+                          setProtocol(d.protocol);
+                          setServer(d.server);
+                          setUseDirectGateway(d.useDirectGateway);
+                          setAuthGroup(d.authGroup);
+                          setNotes(d.notes);
+                          setImportNotice(t.importXmlSuccess.replace("{count}", "1"));
+                        } else {
+                          const count = await onImportBatch(drafts.map(draftToSaveProfileInput));
+                          setImportNotice(t.importXmlSuccess.replace("{count}", String(count)));
+                          onClose();
+                        }
+                      } catch {
+                        setError(t.importInvalid);
+                      }
+                    }}
+                  />
+                </div>
+                {importNotice && <span className="field-help">{importNotice}</span>}
+              </div>
+            </details>
+          )}
+
           <div className="field">
             <label htmlFor="prof-name">{t.nameLabel}</label>
             <input
@@ -355,15 +473,28 @@ export function ProfileDialog({
             />
           </div>
 
-          <div className="field">
-            <label htmlFor="prof-protocol">{t.protocolLabel}</label>
-            <AppSelect<VpnProtocol>
-              id="prof-protocol"
-              fullWidth
-              value={protocol}
-              options={protocolSelectOptions}
-              onChange={(v) => setProtocol(v)}
-            />
+          <div className="field-grid-2">
+            <div className="field">
+              <label htmlFor="prof-protocol">{t.protocolLabel}</label>
+              <AppSelect<VpnProtocol>
+                id="prof-protocol"
+                fullWidth
+                value={protocol}
+                options={protocolSelectOptions}
+                onChange={(v) => setProtocol(v)}
+              />
+            </div>
+
+            <div className="field">
+              <label htmlFor="prof-env">{t.environmentLabel}</label>
+              <AppSelect<ProfileEnvironment>
+                id="prof-env"
+                fullWidth
+                value={environment}
+                options={envSelectOptions}
+                onChange={(v) => setEnvironment(v)}
+              />
+            </div>
           </div>
 
           <div className="field">

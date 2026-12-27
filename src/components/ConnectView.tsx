@@ -109,6 +109,8 @@ export function ConnectView({
   onLaunchSetup,
 }: ConnectViewProps) {
   const [search, setSearch] = useState("");
+  const [envFilter, setEnvFilter] = useState<string>("all");
+  const [bwHistory, setBwHistory] = useState<{ rx: number; tx: number }[]>([]);
   const [oneTimePassword, setOneTimePassword] = useState("");
   const [showQuickPassword, setShowQuickPassword] = useState(false);
   const [smsCode, setSmsCode] = useState("");
@@ -131,24 +133,81 @@ export function ConnectView({
     [profiles, activeProfileId]
   );
 
+  const availableEnvs = useMemo(() => {
+    const present = new Set<string>();
+    for (const p of profiles) {
+      if (p.environment) present.add(p.environment);
+    }
+    return ["production", "staging", "client", "personal"].filter((e) => present.has(e));
+  }, [profiles]);
+
+  const envLabel = (env?: string): string | null => {
+    if (env === "production") return dict.connect.envProduction;
+    if (env === "staging") return dict.connect.envStaging;
+    if (env === "client") return dict.connect.envClient;
+    if (env === "personal") return dict.connect.envPersonal;
+    return null;
+  };
+
   const filteredProfiles = useMemo(() => {
     const q = search.trim().toLowerCase();
-    const list = !q
-      ? profiles
-      : profiles.filter(
-          (p) =>
-            p.name.toLowerCase().includes(q) ||
-            p.server.toLowerCase().includes(q) ||
-            p.username.toLowerCase().includes(q)
-        );
+    const list = profiles.filter((p) => {
+      if (envFilter !== "all" && (p.environment || "") !== envFilter) return false;
+      if (!q) return true;
+      return (
+        p.name.toLowerCase().includes(q) ||
+        p.server.toLowerCase().includes(q) ||
+        p.username.toLowerCase().includes(q)
+      );
+    });
     return [...list].sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
-  }, [profiles, search]);
+  }, [profiles, search, envFilter]);
 
   useEffect(() => {
-    if (status.state !== "connected") return;
+    if (status.state !== "connected") {
+      setBwHistory([]);
+      return;
+    }
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, [status.state]);
+
+  useEffect(() => {
+    if (status.state !== "connected") return;
+    setBwHistory((prev) => {
+      const next = [...prev, { rx: status.rxBps ?? 0, tx: status.txBps ?? 0 }];
+      return next.length > 30 ? next.slice(next.length - 30) : next;
+    });
+  }, [status.state, status.rxBps, status.txBps, status.rxBytes, status.txBytes]);
+
+  const sparklineGeometry = useMemo(() => {
+    const samples =
+      bwHistory.length >= 2
+        ? bwHistory
+        : [
+            { rx: (status.rxBps ?? 0) * 0.65, tx: (status.txBps ?? 0) * 0.6 },
+            { rx: status.rxBps ?? 0, tx: status.txBps ?? 0 },
+          ];
+    const w = 280;
+    const h = 38;
+    const maxVal = Math.max(
+      1024,
+      ...samples.map((s) => Math.max(s.rx, s.tx))
+    );
+    const step = w / Math.max(1, samples.length - 1);
+    const toPoints = (key: "rx" | "tx") =>
+      samples
+        .map((s, idx) => {
+          const x = (idx * step).toFixed(1);
+          const y = (h - 3 - (s[key] / maxVal) * (h - 8)).toFixed(1);
+          return `${x},${y}`;
+        })
+        .join(" ");
+    const rxPoints = toPoints("rx");
+    const txPoints = toPoints("tx");
+    const rxArea = `0,${h} ${rxPoints} ${w},${h}`;
+    return { w, h, rxPoints, txPoints, rxArea };
+  }, [bwHistory, status.rxBps, status.txBps]);
 
   useEffect(() => {
     if (!selectedProfile?.hasTotpSecret) {
@@ -414,6 +473,84 @@ export function ConnectView({
               </div>
             </div>
           )}
+
+          {status.state === "connected" && (
+            <div className="bandwidth-sparkline-wrap" aria-hidden="true">
+              <svg
+                className="bandwidth-sparkline"
+                viewBox={`0 0 ${sparklineGeometry.w} ${sparklineGeometry.h}`}
+                preserveAspectRatio="none"
+              >
+                <polygon points={sparklineGeometry.rxArea} className="spark-area-rx" />
+                <polyline points={sparklineGeometry.rxPoints} className="spark-line-rx" />
+                <polyline points={sparklineGeometry.txPoints} className="spark-line-tx" />
+              </svg>
+            </div>
+          )}
+
+          {status.state === "connected" &&
+            Boolean(
+              status.gatewayIp ||
+                status.mtu ||
+                (status.dnsServers && status.dnsServers.length > 0) ||
+                (status.includeRoutes && status.includeRoutes.length > 0) ||
+                (status.excludeRoutes && status.excludeRoutes.length > 0) ||
+                status.sessionExpiresAt
+            ) && (
+              <details className="tunnel-inspector">
+                <summary className="tunnel-inspector-summary">
+                  {dict.connect.tunnelDetailsSummary}
+                </summary>
+                <div className="tunnel-inspector-grid">
+                  {status.gatewayIp && (
+                    <div className="telemetry-item">
+                      <span className="telemetry-label">{dict.connect.gatewayIpLabel}</span>
+                      <span className="telemetry-value">{status.gatewayIp}</span>
+                    </div>
+                  )}
+                  {status.mtu != null && (
+                    <div className="telemetry-item">
+                      <span className="telemetry-label">{dict.connect.mtuLabel}</span>
+                      <span className="telemetry-value">{status.mtu}</span>
+                    </div>
+                  )}
+                  {status.dnsServers && status.dnsServers.length > 0 && (
+                    <div className="telemetry-item">
+                      <span className="telemetry-label">{dict.connect.activeDnsLabel}</span>
+                      <span className="telemetry-value">{status.dnsServers.join(", ")}</span>
+                    </div>
+                  )}
+                  {status.sessionExpiresAt && (
+                    <div className="telemetry-item">
+                      <span className="telemetry-label">{dict.connect.sessionExpiryLabel}</span>
+                      <span className="telemetry-value">{status.sessionExpiresAt}</span>
+                    </div>
+                  )}
+                  {status.includeRoutes && status.includeRoutes.length > 0 && (
+                    <div className="telemetry-item tunnel-inspector-span">
+                      <span className="telemetry-label">
+                        {dict.connect.includeRoutesLabel} ({status.includeRoutes.length})
+                      </span>
+                      <span className="telemetry-value">
+                        {status.includeRoutes.slice(0, 8).join(", ")}
+                        {status.includeRoutes.length > 8 ? ` +${status.includeRoutes.length - 8}` : ""}
+                      </span>
+                    </div>
+                  )}
+                  {status.excludeRoutes && status.excludeRoutes.length > 0 && (
+                    <div className="telemetry-item tunnel-inspector-span">
+                      <span className="telemetry-label">
+                        {dict.connect.excludeRoutesLabel} ({status.excludeRoutes.length})
+                      </span>
+                      <span className="telemetry-value">
+                        {status.excludeRoutes.slice(0, 8).join(", ")}
+                        {status.excludeRoutes.length > 8 ? ` +${status.excludeRoutes.length - 8}` : ""}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              </details>
+            )}
         </section>
       )}
 
@@ -676,6 +813,28 @@ export function ConnectView({
           </div>
         )}
 
+        {availableEnvs.length > 0 && (
+          <div className="env-filter-bar" role="group" aria-label={dict.profileDialog.environmentLabel}>
+            <button
+              type="button"
+              className={`env-filter-chip ${envFilter === "all" ? "active" : ""}`}
+              onClick={() => setEnvFilter("all")}
+            >
+              {dict.connect.envAll}
+            </button>
+            {availableEnvs.map((env) => (
+              <button
+                key={env}
+                type="button"
+                className={`env-filter-chip ${envFilter === env ? "active" : ""}`}
+                onClick={() => setEnvFilter(env)}
+              >
+                {envLabel(env)}
+              </button>
+            ))}
+          </div>
+        )}
+
         {profiles.length > 3 && (
           <div className="field">
             <label htmlFor="profile-search" style={{ position: "absolute", width: 1, height: 1, overflow: "hidden" }}>
@@ -728,6 +887,11 @@ export function ConnectView({
                   >
                     <span className="profile-name-line">
                       <span className="profile-name">{prof.name}</span>
+                      {prof.environment && envLabel(prof.environment) && (
+                        <span className={`tag env-${prof.environment}`}>
+                          {envLabel(prof.environment)}
+                        </span>
+                      )}
                       <span className="tag">{protocolShort(prof.protocol)}</span>
                       {prof.protocol === "gp" && (
                         <span className="tag">

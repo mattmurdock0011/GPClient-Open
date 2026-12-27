@@ -1,0 +1,223 @@
+import type { SaveProfileInput, VpnProtocol } from "../types/vpn";
+
+export interface ImportedProfileDraft {
+  name: string;
+  server: string;
+  protocol: VpnProtocol;
+  useDirectGateway: boolean;
+  authGroup: string;
+  username: string;
+  serverCertPin: string;
+  notes: string;
+}
+
+const PROTOCOL_MAP: Record<string, VpnProtocol> = {
+  gp: "gp",
+  globalprotect: "gp",
+  anyconnect: "anyconnect",
+  cisco: "anyconnect",
+  fortinet: "fortinet",
+  fortigate: "fortinet",
+  pulse: "pulse",
+  ivanti: "pulse",
+  nc: "nc",
+  juniper: "nc",
+  f5: "f5",
+  array: "array",
+};
+
+function tokenizeShellCommand(cmd: string): string[] {
+  const tokens: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur.length > 0) {
+        tokens.push(cur);
+        cur = "";
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.length > 0) tokens.push(cur);
+  return tokens;
+}
+
+function cleanServerHost(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^https?:\/\//i, "")
+    .replace(/\/.*$/, "");
+}
+
+function friendlyNameFromHost(host: string): string {
+  const clean = cleanServerHost(host).split(":")[0];
+  const first = clean.split(".")[0] || clean;
+  return first.length > 2
+    ? `${first[0].toUpperCase()}${first.slice(1)} VPN`
+    : clean || "Imported VPN";
+}
+
+/**
+ * Parses an OpenConnect CLI invocation (e.g.
+ * `openconnect --protocol=gp --usergroup=gateway --user=alice vpn.corp.com`)
+ * into a pre-filled profile draft.
+ */
+export function parseOpenConnectCliCommand(input: string): ImportedProfileDraft | null {
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+
+  const tokens = tokenizeShellCommand(trimmed);
+  if (tokens.length === 0) return null;
+
+  let protocol: VpnProtocol = "gp";
+  let useDirectGateway = false;
+  let authGroup = "";
+  let username = "";
+  let serverCertPin = "";
+  let server = "";
+
+  const startIdx = tokens[0].toLowerCase().includes("openconnect") || tokens[0].toLowerCase() === "sudo"
+    ? tokens[0].toLowerCase() === "sudo" && tokens[1]?.toLowerCase().includes("openconnect")
+      ? 2
+      : tokens[0].toLowerCase().includes("openconnect")
+      ? 1
+      : 0
+    : 0;
+
+  for (let i = startIdx; i < tokens.length; i++) {
+    const tok = tokens[i];
+    const next = tokens[i + 1];
+
+    if (tok.startsWith("--protocol=")) {
+      const val = tok.slice("--protocol=".length).toLowerCase();
+      if (val in PROTOCOL_MAP) protocol = PROTOCOL_MAP[val];
+    } else if (tok === "--protocol" && next) {
+      const val = next.toLowerCase();
+      if (val in PROTOCOL_MAP) protocol = PROTOCOL_MAP[val];
+      i++;
+    } else if (tok.startsWith("--user=")) {
+      username = tok.slice("--user=".length);
+    } else if ((tok === "-u" || tok === "--user") && next) {
+      username = next;
+      i++;
+    } else if (tok.startsWith("--usergroup=")) {
+      const ug = tok.slice("--usergroup=".length).trim();
+      if (ug.toLowerCase() === "gateway") {
+        useDirectGateway = true;
+      } else {
+        authGroup = ug;
+      }
+    } else if (tok === "--usergroup" && next) {
+      if (next.trim().toLowerCase() === "gateway") {
+        useDirectGateway = true;
+      } else {
+        authGroup = next.trim();
+      }
+      i++;
+    } else if (tok.startsWith("--authgroup=")) {
+      authGroup = tok.slice("--authgroup=".length).trim();
+    } else if ((tok === "-g" || tok === "--authgroup") && next) {
+      authGroup = next.trim();
+      i++;
+    } else if (tok.startsWith("--servercert=")) {
+      serverCertPin = tok.slice("--servercert=".length).trim();
+    } else if (tok === "--servercert" && next) {
+      serverCertPin = next.trim();
+      i++;
+    } else if (tok.startsWith("-")) {
+      // Skip value-bearing single flags like --os win or --mtu 1380
+      if (
+        !tok.includes("=") &&
+        ["--os", "--mtu", "--reconnect-timeout", "--force-dpd", "--local-hostname", "--version-string", "-c", "-k", "--certificate", "--sslkey"].includes(tok) &&
+        next &&
+        !next.startsWith("-")
+      ) {
+        i++;
+      }
+    } else if (!tok.includes("=") && (tok.includes(".") || tok.includes(":"))) {
+      server = cleanServerHost(tok);
+    }
+  }
+
+  if (!server) return null;
+
+  return {
+    name: friendlyNameFromHost(server),
+    server,
+    protocol,
+    useDirectGateway,
+    authGroup,
+    username,
+    serverCertPin,
+    notes: "Imported from OpenConnect CLI",
+  };
+}
+
+/**
+ * Parses official Cisco AnyConnect / Secure Client `.xml` profiles (`<ServerList><HostEntry>`).
+ */
+export function parseCiscoAnyConnectXml(xmlText: string): ImportedProfileDraft[] {
+  const trimmed = xmlText.trim();
+  if (!trimmed.startsWith("<")) return [];
+
+  const doc = new DOMParser().parseFromString(trimmed, "application/xml");
+  if (doc.querySelector("parsererror")) return [];
+
+  const entries = Array.from(doc.querySelectorAll("HostEntry"));
+  const drafts: ImportedProfileDraft[] = [];
+
+  for (const entry of entries) {
+    const rawAddr = entry.querySelector("HostAddress")?.textContent?.trim() ?? "";
+    const server = cleanServerHost(rawAddr);
+    if (!server) continue;
+
+    const rawName = entry.querySelector("HostName")?.textContent?.trim() ?? "";
+    const userGroup = entry.querySelector("UserGroup")?.textContent?.trim() ?? "";
+    const primaryProto = entry.querySelector("PrimaryProtocol")?.textContent?.trim().toLowerCase() ?? "";
+
+    drafts.push({
+      name: rawName || friendlyNameFromHost(server),
+      server,
+      protocol: primaryProto.includes("gp") ? "gp" : "anyconnect",
+      useDirectGateway: false,
+      authGroup: userGroup,
+      username: "",
+      serverCertPin: "",
+      notes: "Imported from Cisco AnyConnect XML",
+    });
+  }
+
+  return drafts;
+}
+
+export function draftToSaveProfileInput(draft: ImportedProfileDraft): SaveProfileInput {
+  return {
+    id: null,
+    name: draft.name,
+    server: draft.server,
+    protocol: draft.protocol,
+    useDirectGateway: draft.useDirectGateway,
+    authGroup: draft.authGroup,
+    username: draft.username,
+    password: "",
+    totpSecret: null,
+    pinned: false,
+    environment: "",
+    serverCertPin: draft.serverCertPin,
+    notes: draft.notes,
+    customIncludeRoutes: [],
+    customExcludeRoutes: [],
+    customDns: [],
+  };
+}

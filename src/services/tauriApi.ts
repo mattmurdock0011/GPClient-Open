@@ -109,6 +109,7 @@ let previewStore: PersistedStore = {
       hasSavedPassword: true,
       hasTotpSecret: true,
       pinned: true,
+      environment: "production",
       serverCertPin: "",
       notes: "GlobalProtect Gateway • SMS 2FA",
       lastConnectedAt: null,
@@ -127,6 +128,7 @@ let previewStore: PersistedStore = {
       authGroup: "Employees",
       username: "jdoe",
       hasSavedPassword: false,
+      environment: "client",
       serverCertPin: "",
       notes: "Sample secondary profile",
       lastConnectedAt: null,
@@ -219,7 +221,7 @@ export const vpnApi = {
       {
         os: "windows",
         arch: "x86_64",
-        appVersion: "1.4.0",
+        appVersion: "1.5.0",
         openconnectPath: "C:\\Program Files\\OpenConnect\\openconnect.exe",
         openconnectAvailable: true,
         openconnectVersion: "OpenConnect version v9.12 (Browser Preview)",
@@ -258,6 +260,7 @@ export const vpnApi = {
           ? Boolean(existing?.hasTotpSecret)
           : input.totpSecret.trim().length > 0,
       pinned: input.pinned ?? Boolean(existing?.pinned),
+      environment: (input.environment ?? existing?.environment ?? "").trim().toLowerCase(),
       serverCertPin: input.serverCertPin.trim(),
       notes: input.notes.trim(),
       lastConnectedAt: existing?.lastConnectedAt ?? null,
@@ -457,6 +460,12 @@ export const vpnApi = {
       rxBps: 48_120,
       txBps: 12_400,
       latencyMs: 24,
+      gatewayIp: "203.0.113.10",
+      mtu: 1326,
+      dnsServers: ["10.218.128.140", "10.207.128.119"],
+      includeRoutes: ["0.0.0.0/0", "10.218.128.140/32"],
+      excludeRoutes: ["192.168.0.0/16", "172.16.0.0/12"],
+      sessionExpiresAt: "2026-12-28 06:00 UTC",
       message: "10.222.160.24",
     });
   },
@@ -516,7 +525,7 @@ export const vpnApi = {
       osName: "windows",
       hostName: "DESKTOP-LOCAL",
       architecture: "x86_64",
-      xmlPreview: `<?xml version="1.0" encoding="UTF-8"?>\n<hip-report name="hip-report">\n  <host-info>\n    <os>windows</os>\n    <arch>x86_64</arch>\n    <client-version>GPClient Open 1.4.0</client-version>\n  </host-info>\n</hip-report>`,
+      xmlPreview: `<?xml version="1.0" encoding="UTF-8"?>\n<hip-report name="hip-report">\n  <host-info>\n    <os>windows</os>\n    <arch>x86_64</arch>\n    <client-version>GPClient Open 1.5.0</client-version>\n  </host-info>\n</hip-report>`,
     };
   },
 
@@ -533,7 +542,7 @@ export const vpnApi = {
     return {
       os: "windows",
       arch: "x86_64",
-      appVersion: "1.4.0",
+      appVersion: "1.5.0",
       openconnectPath: "C:\\Program Files\\OpenConnect\\openconnect.exe",
       openconnectAvailable: true,
       openconnectVersion: "OpenConnect version v9.12 (Browser Preview)",
@@ -549,8 +558,8 @@ export const vpnApi = {
     }
     return {
       updateAvailable: false,
-      currentVersion: "1.4.0",
-      latestVersion: "1.4.0",
+      currentVersion: "1.5.0",
+      latestVersion: "1.5.0",
       releaseUrl: "https://github.com/mattmurdock0011/GPClient-Open/releases/latest",
       publishedAt: null,
       releaseNotes: "",

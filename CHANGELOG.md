@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.5.0 (2026-12-27)
+
+### Added
+- **Live Tunnel Inspector & 60s Bandwidth SVG Sparkline:** Added an expandable *Tunnel Details* panel inside the connected status card showing real-time Gateway IP, MTU, active VPN DNS servers, pushed Include/Exclude routes, and session expiry on both Desktop and Android, paired with a lightweight 60-second dual-line `↓/↑` SVG throughput sparkline and an aggregated Session History summary strip (*Total Time*, *Total Traffic*, *Avg Latency*).
+- **OpenConnect CLI / Cisco AnyConnect XML Importer & Profile Environment Tags:** Paste an `openconnect --protocol=...` command or upload an official Cisco AnyConnect `.xml` profile inside *Add VPN Profile* to populate or batch-import profiles automatically; tag profiles as `Production`, `Staging`, `Client`, or `Personal` with semantic badges and instant filter chips.
+- **Native Android Ivanti / Pulse Connect Secure Engine (`pulse_proto.rs`):** Added rootless pure-Rust Ivanti / Pulse SSL VPN support (`DSID` login + automatic TOTP / interactive 2FA + `Upgrade: IF-T/TLS 1.0` framing + config AVP negotiation + Android `VpnService` TUN pump), expanding native Android support to 4 enterprise VPN protocols.
+- **Windows x64 Portable `.zip` & Open-Source Governance Files:** Added a no-install Windows x64 Portable `.zip` release bundle automatically included in `SHA256SUMS.txt`, alongside [`SECURITY.md`](SECURITY.md), [`CONTRIBUTING.md`](CONTRIBUTING.md), and structured GitHub Issue/PR templates.
+
 ## v1.4.0 (2026-12-27)
 
 ### Added

@@ -27,6 +27,10 @@ use crate::backend::fortinet_proto::{
 use crate::backend::gp_auth::{
     self, GatewayLoginAuth, GatewayTunnelConfig, GpClientIdentity, GpHttpOutcome,
 };
+use crate::backend::pulse_proto::{
+    self, PulseLoginOutcome, IFT_TYPE_CONFIG, IFT_TYPE_IP_PACKET, IFT_TYPE_KEEPALIVE,
+    IFT_VENDOR_JUNIPER,
+};
 use crate::backend::VpnBackend;
 use crate::models::{
     AppSettings, GatewayOption, InstalledAppInfo, LogEntry, SessionHistoryEntry, VpnProfile,
@@ -376,9 +380,13 @@ impl AndroidVpnBackend {
             self.run_android_fortinet_session(profile, password, settings);
             return;
         }
+        if profile.protocol == VpnProtocol::Pulse {
+            self.run_android_pulse_session(profile, password, settings);
+            return;
+        }
         if profile.protocol != VpnProtocol::Gp {
             self.fail_with(
-                "Android built-in engine currently supports GlobalProtect, Cisco AnyConnect, and Fortinet FortiGate profiles.".to_string(),
+                "Android built-in engine currently supports GlobalProtect, Cisco AnyConnect, Fortinet FortiGate, and Ivanti / Pulse profiles.".to_string(),
             );
             return;
         }
@@ -855,6 +863,15 @@ impl AndroidVpnBackend {
             rt.active_jnlp_cookie = jnlp_cookie.clone();
             rt.active_ignore_cert = settings.ignore_cert_errors;
             rt.active_identity = Some(final_identity.clone());
+            rt.status.gateway_ip = tunnel_cfg
+                .ipsec
+                .as_ref()
+                .and_then(|ip| ip.gw_address.clone())
+                .unwrap_or_else(|| gateway.host.clone());
+            rt.status.mtu = Some(tunnel_cfg.mtu);
+            rt.status.dns_servers = tunnel_cfg.dns_servers.clone();
+            rt.status.include_routes = tunnel_cfg.include_routes.clone();
+            rt.status.exclude_routes = tunnel_cfg.exclude_routes.clone();
         }
 
         // 4. Open UDP ESP (RFC 4303) when available & enabled, with automatic GPST TLS fallback + roaming
@@ -1684,6 +1701,11 @@ X-CSTP-Address-Type: IPv4\r\n\r\n"
             rt.status.assigned_ip = cstp_cfg.ip_address.clone();
             rt.status.tunnel_protocol = "CSTP (TLS)".to_string();
             rt.status.connected_at_epoch_ms = Some(Utc::now().timestamp_millis());
+            rt.status.gateway_ip = host_only.to_string();
+            rt.status.mtu = Some(cstp_cfg.mtu);
+            rt.status.dns_servers = cstp_cfg.dns_servers.clone();
+            rt.status.include_routes = cstp_cfg.include_routes.clone();
+            rt.status.exclude_routes = cstp_cfg.exclude_routes.clone();
             rt.status.message = format!("{}", cstp_cfg.ip_address);
             rt.status.clone()
         };
@@ -2169,6 +2191,11 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n"
             rt.status.assigned_ip = ip_str.clone();
             rt.status.tunnel_protocol = "Fortinet (PPP-TLS)".to_string();
             rt.status.connected_at_epoch_ms = Some(Utc::now().timestamp_millis());
+            rt.status.gateway_ip = host_only.to_string();
+            rt.status.mtu = Some(forti_cfg.mtu);
+            rt.status.dns_servers = forti_cfg.dns_servers.clone();
+            rt.status.include_routes = forti_cfg.include_routes.clone();
+            rt.status.exclude_routes = forti_cfg.exclude_routes.clone();
             rt.status.message = format!("Connected ({ip_str})");
             rt.status.clone()
         };
@@ -2327,6 +2354,488 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n"
                 rt.status.rx_bps = 0;
                 rt.status.tx_bps = 0;
                 rt.status.latency_ms = None;
+                rt.status.clone()
+            };
+            self.emit_state(snap);
+        }
+    }
+
+    /// Pure-Rust rootless Ivanti / Pulse Connect Secure SSL VPN engine for Android:
+    /// 1) HTTPS `/dana-na/auth/.../login.cgi` authentication (with automatic TOTP or interactive 2FA) -> `DSID` cookie
+    /// 2) Raw TLS `GET / HTTP/1.1` with `Upgrade: IF-T/TLS 1.0` + `Cookie: DSID=...`
+    /// 3) IF-T/TLS configuration AVP negotiation (IPv4, MTU, DNS, split routes)
+    /// 4) Android `VpnService` TUN interface + bidirectional IF-T IPv4 packet pump
+    fn run_android_pulse_session(
+        self: &Arc<Self>,
+        profile: VpnProfile,
+        password: String,
+        settings: AppSettings,
+    ) {
+        let stop_flag = self.runtime.lock().unwrap().stop_flag.clone();
+
+        let bare = profile
+            .server
+            .trim()
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/');
+        let host_port = bare.split('/').next().unwrap_or(bare);
+        let (host_only, port) = match host_port.rsplit_once(':') {
+            Some((h, p)) => (h, p.parse::<u16>().unwrap_or(443)),
+            None => (host_port, 443),
+        };
+        let origin = format!("https://{host_port}");
+
+        self.emit_log(
+            "INFO",
+            format!("[GPClient Open] Starting Android Ivanti / Pulse SSL VPN: {host_port}"),
+        );
+
+        let client = match reqwest::blocking::Client::builder()
+            .danger_accept_invalid_certs(settings.ignore_cert_errors)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(20))
+            .user_agent("Pulse-Secure/9.1.15")
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                self.fail_with(format!("Failed to build Pulse HTTP client: {e}"));
+                return;
+            }
+        };
+
+        let login_url = format!("{origin}/dana-na/auth/url_default/login.cgi");
+        let mut form: Vec<(String, String)> = vec![
+            ("tz_offset".to_string(), "0".to_string()),
+            ("username".to_string(), profile.username.clone()),
+            ("password".to_string(), password.clone()),
+            ("btnSubmit".to_string(), "Sign In".to_string()),
+        ];
+        if !profile.auth_group.trim().is_empty() {
+            form.push(("realm".to_string(), profile.auth_group.trim().to_string()));
+        }
+
+        let resp = match client.post(&login_url).form(&form).send() {
+            Ok(r) => r,
+            Err(e) => {
+                self.fail_with(format!("Pulse gateway unreachable: {e}"));
+                return;
+            }
+        };
+
+        let status_code = resp.status().as_u16();
+        let cookies: Vec<String> = resp
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
+            .collect();
+        let body = resp.text().unwrap_or_default();
+
+        let dsid = match pulse_proto::parse_pulse_login_response(status_code, &cookies, &body) {
+            PulseLoginOutcome::Authenticated { dsid } => dsid,
+            PulseLoginOutcome::Challenge {
+                prompt,
+                form_action,
+                code_field,
+                hidden_fields,
+            } => {
+                let code = match self.wait_for_sms(&prompt) {
+                    Some(c) => c,
+                    None => {
+                        self.fail_with("2FA verification cancelled.".to_string());
+                        return;
+                    }
+                };
+                let action_url = if form_action.starts_with("http://") || form_action.starts_with("https://") {
+                    form_action
+                } else if form_action.starts_with('/') {
+                    format!("{origin}{form_action}")
+                } else {
+                    format!("{origin}/{form_action}")
+                };
+                let mut chal_form = hidden_fields;
+                chal_form.push((code_field, code));
+                let cookie_hdr = cookies
+                    .iter()
+                    .filter_map(|c| c.split(';').next().map(|s| s.trim().to_string()))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let mut req_b = client.post(&action_url).form(&chal_form);
+                if !cookie_hdr.is_empty() {
+                    req_b = req_b.header(reqwest::header::COOKIE, &cookie_hdr);
+                }
+                let resp2 = match req_b.send() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.fail_with(format!("Pulse 2FA submission failed: {e}"));
+                        return;
+                    }
+                };
+                let s2 = resp2.status().as_u16();
+                let c2: Vec<String> = resp2
+                    .headers()
+                    .get_all(reqwest::header::SET_COOKIE)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
+                    .collect();
+                let b2 = resp2.text().unwrap_or_default();
+                match pulse_proto::parse_pulse_login_response(s2, &c2, &b2) {
+                    PulseLoginOutcome::Authenticated { dsid } => dsid,
+                    PulseLoginOutcome::Error(e) => {
+                        self.fail_with(e);
+                        return;
+                    }
+                    PulseLoginOutcome::Challenge { .. } => {
+                        self.fail_with("Pulse gateway rejected the verification code.".to_string());
+                        return;
+                    }
+                }
+            }
+            PulseLoginOutcome::Error(e) => {
+                self.fail_with(e);
+                return;
+            }
+        };
+
+        let cookie_header = format!("DSID={dsid}");
+        self.emit_log("INFO", "[GPClient Open] Pulse DSID authenticated; upgrading IF-T/TLS tunnel...".to_string());
+
+        let addr = match (host_only, port)
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut it| it.next())
+        {
+            Some(a) => a,
+            None => {
+                self.fail_with(format!("Could not resolve Pulse gateway host: {host_only}"));
+                return;
+            }
+        };
+
+        let tcp = match TcpStream::connect_timeout(&addr, Duration::from_secs(15)) {
+            Ok(s) => s,
+            Err(e) => {
+                self.fail_with(format!("Pulse TCP connection failed: {e}"));
+                return;
+            }
+        };
+        let _ = tcp.set_nodelay(true);
+        let _ = tcp.set_read_timeout(Some(Duration::from_millis(25)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
+
+        let tls_cfg = match gp_auth::build_android_rustls_config(settings.ignore_cert_errors) {
+            Ok(c) => Arc::new(c),
+            Err(e) => {
+                self.fail_with(e);
+                return;
+            }
+        };
+        let server_name = match ServerName::try_from(host_only.to_string()) {
+            Ok(sn) => sn,
+            Err(_) => {
+                self.fail_with("Invalid Pulse gateway TLS hostname.".to_string());
+                return;
+            }
+        };
+        let conn = match ClientConnection::new(tls_cfg, server_name) {
+            Ok(c) => c,
+            Err(e) => {
+                self.fail_with(format!("Pulse TLS handshake setup failed: {e}"));
+                return;
+            }
+        };
+        let mut tls = StreamOwned::new(conn, tcp);
+
+        let upgrade_req = format!(
+            "GET / HTTP/1.1\r\n\
+Host: {host_port}\r\n\
+User-Agent: Pulse-Secure/9.1.15\r\n\
+Content-Type: EAP\r\n\
+Upgrade: IF-T/TLS 1.0\r\n\
+Connection: Upgrade\r\n\
+Cookie: {cookie_header}\r\n\r\n"
+        );
+        if let Err(e) = tls.write_all(upgrade_req.as_bytes()).and_then(|_| tls.flush()) {
+            self.fail_with(format!("Pulse IF-T/TLS upgrade request failed: {e}"));
+            return;
+        }
+
+        let mut hdr_bytes = Vec::with_capacity(512);
+        let mut one = [0u8; 1];
+        let hdr_deadline = Instant::now() + Duration::from_secs(10);
+        while hdr_bytes.len() < 8192
+            && Instant::now() < hdr_deadline
+            && !stop_flag.load(Ordering::SeqCst)
+        {
+            match read_exact_interruptible(&mut tls, &mut one, &stop_flag) {
+                Ok(()) => {
+                    hdr_bytes.push(one[0]);
+                    if hdr_bytes.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    self.fail_with(format!("Pulse IF-T/TLS upgrade response error: {e}"));
+                    return;
+                }
+            }
+        }
+        let resp_hdr = String::from_utf8_lossy(&hdr_bytes);
+        let first_line = resp_hdr.lines().next().unwrap_or("");
+        if !first_line.contains("101") && !first_line.contains("200") {
+            self.fail_with(format!("Pulse IF-T/TLS tunnel rejected: {first_line}"));
+            return;
+        }
+
+        let mut seq_id: u32 = 1;
+        let auth_frame = pulse_proto::build_pulse_dsid_auth_frame(&dsid, seq_id);
+        seq_id = seq_id.wrapping_add(1);
+        if let Err(e) = tls.write_all(&auth_frame).and_then(|_| tls.flush()) {
+            self.fail_with(format!("Pulse IF-T authentication packet failed: {e}"));
+            return;
+        }
+
+        // Negotiate tunnel IP/routes/DNS from IF-T configuration frames (up to 10s)
+        let mut pulse_cfg = pulse_proto::PulseTunnelConfig {
+            mtu: 1380,
+            ..Default::default()
+        };
+        let mut ift_hdr = [0u8; 16];
+        let mut ift_buf = vec![0u8; 65536];
+        let neg_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < neg_deadline && !stop_flag.load(Ordering::SeqCst) {
+            match tls.read(&mut ift_hdr[..1]) {
+                Ok(0) => {
+                    self.fail_with("Pulse gateway closed IF-T tunnel during configuration.".to_string());
+                    return;
+                }
+                Ok(1) => {
+                    if read_exact_interruptible(&mut tls, &mut ift_hdr[1..], &stop_flag).is_err() {
+                        break;
+                    }
+                    let Some((_, msg_type, plen, _)) = pulse_proto::decode_ift_header(&ift_hdr) else {
+                        break;
+                    };
+                    if plen > 0
+                        && read_exact_interruptible(&mut tls, &mut ift_buf[..plen], &stop_flag).is_err()
+                    {
+                        break;
+                    }
+                    if msg_type == IFT_TYPE_CONFIG || plen > 0 {
+                        let parsed = pulse_proto::parse_pulse_config_payload(&ift_buf[..plen]);
+                        if !parsed.ip_address.is_empty() {
+                            pulse_cfg = parsed;
+                            break;
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(_) => break,
+            }
+        }
+
+        if pulse_cfg.ip_address.is_empty() {
+            self.fail_with("Pulse IF-T/TLS gateway did not assign an IPv4 address.".to_string());
+            return;
+        }
+
+        if let Some(custom_mtu) = settings.mtu {
+            if (576..=1500).contains(&custom_mtu) {
+                pulse_cfg.mtu = custom_mtu;
+            }
+        }
+        apply_profile_custom_network(
+            &mut pulse_cfg.include_routes,
+            &mut pulse_cfg.exclude_routes,
+            &mut pulse_cfg.dns_servers,
+            &profile,
+            settings.allow_lan && !settings.android_kill_switch,
+        );
+
+        let tun_fd = match jni_establish_vpn_tunnel(
+            &pulse_cfg.ip_address,
+            pulse_cfg.mtu,
+            &pulse_cfg.dns_servers,
+            &pulse_cfg.include_routes,
+            &pulse_cfg.exclude_routes,
+            host_only,
+            &settings.split_tunnel_mode,
+            &settings.split_tunnel_apps,
+            settings.android_kill_switch,
+        ) {
+            Ok(fd) if fd >= 0 => fd,
+            _ => {
+                let _ = client
+                    .get(format!("{origin}/dana-na/auth/logout.cgi"))
+                    .header(reqwest::header::COOKIE, &cookie_header)
+                    .send();
+                self.fail_with("Android VPN permission denied or TUN interface failed.".to_string());
+                return;
+            }
+        };
+
+        unsafe {
+            let flags = libc::fcntl(tun_fd, libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(tun_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+
+        let snap = {
+            let mut rt = self.runtime.lock().unwrap();
+            rt.tun_fd = tun_fd;
+            rt.status.state = VpnState::Connected;
+            rt.status.active_server = bare.to_string();
+            rt.status.assigned_ip = pulse_cfg.ip_address.clone();
+            rt.status.tunnel_protocol = "Pulse (IF-T/TLS)".to_string();
+            rt.status.connected_at_epoch_ms = Some(Utc::now().timestamp_millis());
+            rt.status.gateway_ip = host_only.to_string();
+            rt.status.mtu = Some(pulse_cfg.mtu);
+            rt.status.dns_servers = pulse_cfg.dns_servers.clone();
+            rt.status.include_routes = pulse_cfg.include_routes.clone();
+            rt.status.exclude_routes = pulse_cfg.exclude_routes.clone();
+            rt.status.message = format!("Connected ({})", pulse_cfg.ip_address);
+            rt.status.clone()
+        };
+        self.emit_log(
+            "INFO",
+            format!("[GPClient Open] Android Pulse IF-T/TLS tunnel active ({})", pulse_cfg.ip_address),
+        );
+        self.emit_state(snap);
+
+        let mut tun_buf = vec![0u8; 4096];
+        let mut last_ka = Instant::now();
+        let mut last_stats = Instant::now();
+        let mut total_rx: u64 = 0;
+        let mut total_tx: u64 = 0;
+        let mut prev_rx: u64 = 0;
+        let mut prev_tx: u64 = 0;
+        let mut err_msg: Option<String> = None;
+        let latency_atomic = spawn_android_latency_probe(host_only.to_string(), stop_flag.clone());
+
+        while !stop_flag.load(Ordering::SeqCst) {
+            loop {
+                let n = unsafe {
+                    libc::read(tun_fd, tun_buf.as_mut_ptr() as *mut libc::c_void, tun_buf.len())
+                };
+                if n > 0 {
+                    let pkt_len = n as usize;
+                    if pkt_len >= 20 && (tun_buf[0] >> 4) == 4 {
+                        let frame = pulse_proto::encode_ift_frame(
+                            IFT_VENDOR_JUNIPER,
+                            IFT_TYPE_IP_PACKET,
+                            seq_id,
+                            &tun_buf[..pkt_len],
+                        );
+                        seq_id = seq_id.wrapping_add(1);
+                        if let Err(e) = tls.write_all(&frame) {
+                            err_msg = Some(format!("Pulse write error: {e}"));
+                            break;
+                        }
+                        total_tx = total_tx.saturating_add(pkt_len as u64);
+                    }
+                } else {
+                    break;
+                }
+            }
+            if err_msg.is_some() {
+                break;
+            }
+
+            if last_ka.elapsed() >= Duration::from_secs(20) {
+                let ka = pulse_proto::encode_ift_frame(IFT_VENDOR_JUNIPER, IFT_TYPE_KEEPALIVE, seq_id, &[]);
+                seq_id = seq_id.wrapping_add(1);
+                let _ = tls.write_all(&ka).and_then(|_| tls.flush());
+                last_ka = Instant::now();
+            }
+
+            match tls.read(&mut ift_hdr[..1]) {
+                Ok(0) => {
+                    if !stop_flag.load(Ordering::SeqCst) {
+                        err_msg = Some("Pulse gateway closed IF-T tunnel.".to_string());
+                    }
+                    break;
+                }
+                Ok(1) => {
+                    if let Err(e) = read_exact_interruptible(&mut tls, &mut ift_hdr[1..], &stop_flag) {
+                        if !stop_flag.load(Ordering::SeqCst) {
+                            err_msg = Some(format!("Pulse header read error: {e}"));
+                        }
+                        break;
+                    }
+                    let Some((_, msg_type, plen, _)) = pulse_proto::decode_ift_header(&ift_hdr) else {
+                        err_msg = Some("Pulse IF-T framing desynced.".to_string());
+                        break;
+                    };
+                    if plen > 0 {
+                        if let Err(e) = read_exact_interruptible(&mut tls, &mut ift_buf[..plen], &stop_flag) {
+                            if !stop_flag.load(Ordering::SeqCst) {
+                                err_msg = Some(format!("Pulse payload read error: {e}"));
+                            }
+                            break;
+                        }
+                        if msg_type == IFT_TYPE_IP_PACKET && (ift_buf[0] >> 4) == 4 {
+                            total_rx = total_rx.saturating_add(plen as u64);
+                            unsafe {
+                                libc::write(tun_fd, ift_buf.as_ptr() as *const libc::c_void, plen);
+                            }
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(e) => {
+                    if !stop_flag.load(Ordering::SeqCst) {
+                        err_msg = Some(format!("Pulse read error: {e}"));
+                    }
+                    break;
+                }
+            }
+
+            let elapsed_ms = last_stats.elapsed().as_millis() as u64;
+            if elapsed_ms >= 2000 {
+                let rx_bps = total_rx.saturating_sub(prev_rx).saturating_mul(1000) / elapsed_ms;
+                let tx_bps = total_tx.saturating_sub(prev_tx).saturating_mul(1000) / elapsed_ms;
+                prev_rx = total_rx;
+                prev_tx = total_tx;
+                last_stats = Instant::now();
+                let lat = read_atomic_latency(&latency_atomic);
+                self.update_live_telemetry(total_rx, total_tx, rx_bps, tx_bps, lat);
+            }
+        }
+
+        unsafe {
+            libc::close(tun_fd);
+        }
+        let _ = jni_stop_vpn_service();
+        let _ = client
+            .get(format!("{origin}/dana-na/auth/logout.cgi"))
+            .header(reqwest::header::COOKIE, &cookie_header)
+            .send();
+        {
+            let mut rt = self.runtime.lock().unwrap();
+            rt.tun_fd = -1;
+            rt.active = false;
+        }
+        if let Some(e) = err_msg {
+            self.snapshot_and_record_session(&profile.name, "error");
+            self.fail_with(e);
+        } else {
+            self.snapshot_and_record_session(&profile.name, "disconnected");
+            let snap = {
+                let mut rt = self.runtime.lock().unwrap();
+                rt.status = VpnStatusSnapshot {
+                    state: VpnState::Disconnected,
+                    message: "Disconnected.".to_string(),
+                    ..VpnStatusSnapshot::default()
+                };
                 rt.status.clone()
             };
             self.emit_state(snap);

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.4.0)"
+        description: "Release tag (e.g. v1.5.0)"
         required: true
-        default: "v1.4.0"
+        default: "v1.5.0"
 
 permissions:
   contents: write
@@ -42,11 +42,10 @@ jobs:
           Cross-platform open-source **Desktop & Android** VPN client built with **Rust (Edition 2024) + Tauri v2**.
 
           ### What's New
-          - **New Brand Identity & Adaptive Platform Icons:** Redesigned desktop (Windows `.ico`, macOS `.icns`, Linux PNG), in-app, and Android Adaptive Icons crafted around the interlocking blue-and-emerald shield emblem.
-          - **TOTP QR Scanner (`otpauth://`) & Live 6-Digit Code Widget:** Scan corporate Okta/Microsoft/Google Authenticator QR codes directly from camera or gallery inside *Edit Profile*, and view/copy live 6-digit TOTP codes with a 30-second countdown right from the server list or profile dialog.
-          - **Allow Local LAN Bypass & Hostname-Based Split Routes:** Keep local printers, NAS, and LAN devices reachable (`192.168.0.0/16`, `172.16.0.0/12`, `169.254.0.0/16`) while connected to full-tunnel corporate VPNs, and enter hostnames (e.g. `jira.company.com`) alongside IPv4 CIDRs in per-profile split routes on Desktop and Android.
-          - **Command Palette (`Ctrl/Cmd+K`), Copy VPN IP, Gateway Latency Probe & Duplicate Profile:** Search/switch servers or actions from the keyboard, copy your assigned VPN IP in one click (UI + Desktop tray), view live parallel TCP/443 latency (`ms`) per gateway, and clone profiles cleanly.
-          - **Automated `SHA256SUMS.txt` & Strict In-App Verification + Continuous CI:** Every release now publishes `SHA256SUMS.txt` verified automatically by the Desktop in-app updater, backed by a dedicated cross-platform CI test workflow.
+          - **Live Tunnel Inspector & 60s Bandwidth Sparkline:** Expandable *Tunnel Details* inside the connected card showing real-time Gateway IP, MTU, active VPN DNS servers, pushed Include/Exclude routes, and session expiry, paired with a minimalist live `↓/↑` SVG bandwidth sparkline and Session History traffic summary.
+          - **OpenConnect CLI / Cisco AnyConnect XML Importer & Profile Environment Tags:** Paste an `openconnect --protocol=...` command or import official Cisco `.xml` profiles straight into GPClient Open, and label profiles as `Production`, `Staging`, `Client`, or `Personal` with one-click filter chips.
+          - **Native Android Ivanti / Pulse Connect Secure Engine (`pulse_proto.rs`):** Rootless pure-Rust Ivanti / Pulse SSL VPN (`DSID` auth + TOTP/2FA + IF-T/TLS framing) bringing Android native protocol coverage to 4 enterprise VPN protocols alongside GlobalProtect, Cisco AnyConnect, and Fortinet FortiGate.
+          - **Windows x64 Portable `.zip` & Open-Source Community Standards:** Added a no-install Windows Portable `.zip` package alongside NSIS/MSI installers (covered by `SHA256SUMS.txt`), plus `SECURITY.md`, `CONTRIBUTING.md`, and GitHub Issue/PR templates.
 
           See [`CHANGELOG.md`](https://github.com/mattmurdock0011/GPClient-Open/blob/main/CHANGELOG.md) for full details.
           EOF
@@ -137,6 +136,30 @@ jobs:
         with:
           releaseId: ${{ needs.create-release.outputs.release_id }}
           args: ${{ matrix.args }}
+
+      - name: Package & upload Windows x64 Portable ZIP
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
+          TAG: ${{ needs.create-release.outputs.tag }}
+        run: |
+          $ver = $env:TAG.TrimStart('v')
+          $stage = "portable-stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "src-tauri/target/release/gpclient-open.exe" "$stage/GPClient-Open.exe"
+          Copy-Item "LICENSE" "$stage/LICENSE"
+          Copy-Item "README.md" "$stage/README.md"
+          $zipName = "GPClient-Open_${ver}_windows-x64-portable.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zipName -Force
+          $uploadUrl = (gh api "repos/${env:GITHUB_REPOSITORY}/releases/${env:RELEASE_ID}" --jq '.upload_url') -replace '\{\?name,label\}$', ''
+          curl.exe -fsSL -X POST `
+            -H "Authorization: Bearer ${env:GH_TOKEN}" `
+            -H "Content-Type: application/zip" `
+            --data-binary "@${zipName}" `
+            "${uploadUrl}?name=${zipName}" | Out-Null
+          Write-Host "Uploaded ${zipName}"
 
   android-build:
     name: Build (Android ARM APK)

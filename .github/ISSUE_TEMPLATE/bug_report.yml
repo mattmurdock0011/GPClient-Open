@@ -1,0 +1,49 @@
+name: Bug Report
+description: Report a connection issue, crash, or UI bug in GPClient Open
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Windows (x64)
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux (AppImage / deb / rpm)
+        - Android
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: App Version
+      placeholder: "e.g. v1.5.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: protocol
+    attributes:
+      label: VPN Protocol
+      options:
+        - Palo Alto GlobalProtect (Portal / Gateway)
+        - Cisco AnyConnect / OpenConnect
+        - Fortinet FortiGate SSL VPN
+        - Ivanti / Pulse Connect Secure
+        - Juniper / F5 / Array
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue clearly and include steps to reproduce.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Sanitized Diagnostics / Logs (Optional)
+      description: "Use Settings → Diagnostics → Export Sanitized Diagnostics. Never paste passwords, OTP codes, or session cookies."
+      render: text

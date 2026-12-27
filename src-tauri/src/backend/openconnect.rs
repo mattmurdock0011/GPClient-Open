@@ -1123,6 +1123,19 @@ impl OpenConnectDesktopBackend {
             }
         }
 
+        // Capture live tunnel inspector metadata (gateway IP, MTU, DNS, split routes, session expiry)
+        {
+            let mut rt = self.runtime.lock().unwrap();
+            let changed = apply_openconnect_inspector_line(&mut rt.status, line);
+            let flush_now = (changed && rt.status.state == VpnState::Connected)
+                || lower.contains("legacy ip route configuration done");
+            if flush_now && rt.status.state == VpnState::Connected {
+                let snap = rt.status.clone();
+                drop(rt);
+                self.emit_state(snap);
+            }
+        }
+
         // 6. Tunnel connected / IP assigned
         if let Some(cap) = ASSIGNED_IP_REGEX.captures(line) {
             if let Some(ip_m) = cap.get(1) {
@@ -3016,6 +3029,102 @@ fn probe_tcp_rtt(host: &str, port: u16, timeout: Duration) -> Option<Duration> {
     Some(start.elapsed())
 }
 
+/// Parses OpenConnect & vpnc-script output lines into live Tunnel Inspector fields on `status`.
+pub fn apply_openconnect_inspector_line(status: &mut VpnStatusSnapshot, line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("Public VPN Gateway Address:") {
+        let ip = rest.trim();
+        if !ip.is_empty() && status.gateway_ip != ip {
+            status.gateway_ip = ip.to_string();
+            return true;
+        }
+        return false;
+    }
+
+    if status.gateway_ip.is_empty() {
+        if let Some(rest) = trimmed.strip_prefix("Connected to ") {
+            if let Some((ip_part, _)) = rest.split_once(':') {
+                let ip = ip_part.trim();
+                if ip.parse::<Ipv4Addr>().is_ok() {
+                    status.gateway_ip = ip.to_string();
+                    return true;
+                }
+            }
+        }
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("MTU:") {
+        if let Ok(m) = rest.trim().parse::<u32>() {
+            if (576..=9000).contains(&m) && status.mtu != Some(m) {
+                status.mtu = Some(m);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if status.mtu.is_none() && trimmed.starts_with("No MTU received. Calculated ") {
+        if let Some(num) = trimmed
+            .trim_start_matches("No MTU received. Calculated ")
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            if (576..=9000).contains(&num) {
+                status.mtu = Some(num);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if let Some(idx) = trimmed.find("DNS servers:") {
+        let list = &trimmed[idx + "DNS servers:".len()..];
+        let parsed: Vec<String> = list
+            .split_whitespace()
+            .filter(|tok| tok.parse::<Ipv4Addr>().is_ok() || tok.contains(':'))
+            .map(|s| s.to_string())
+            .collect();
+        if !parsed.is_empty() && status.dns_servers != parsed {
+            status.dns_servers = parsed;
+            return true;
+        }
+        return false;
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("Configured Legacy IP split-include route:") {
+        let route = rest.trim();
+        if !route.is_empty() && !status.include_routes.iter().any(|r| r == route) {
+            status.include_routes.push(route.to_string());
+            return true;
+        }
+        return false;
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("Configured Legacy IP split-exclude route:") {
+        let route = rest.trim();
+        if !route.is_empty() && !status.exclude_routes.iter().any(|r| r == route) {
+            status.exclude_routes.push(route.to_string());
+            return true;
+        }
+        return false;
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("Session authentication will expire at ") {
+        let exp = rest.trim();
+        if !exp.is_empty() {
+            status.session_expires_at = Some(exp.to_string());
+            return true;
+        }
+    }
+
+    false
+}
+
 fn extract_challenge_message(recent: &[String], current: &str) -> String {
     for line in recent.iter().rev().take(5) {
         let l = line.to_ascii_lowercase();
@@ -3148,6 +3257,7 @@ mod tests {
             has_saved_password: true,
             has_totp_secret: false,
             pinned: false,
+            environment: String::new(),
             server_cert_pin: String::new(),
             notes: String::new(),
             last_connected_at: None,
@@ -3183,6 +3293,7 @@ mod tests {
             has_saved_password: false,
             has_totp_secret: false,
             pinned: false,
+            environment: String::new(),
             server_cert_pin: String::new(),
             notes: String::new(),
             last_connected_at: None,
@@ -3209,6 +3320,7 @@ mod tests {
             has_saved_password: true,
             has_totp_secret: false,
             pinned: false,
+            environment: String::new(),
             server_cert_pin: "pin-sha256:PORTALPIN==".into(),
             notes: String::new(),
             last_connected_at: None,
@@ -3290,6 +3402,7 @@ mod tests {
             has_saved_password: true,
             has_totp_secret: false,
             pinned: false,
+            environment: String::new(),
             server_cert_pin: String::new(),
             notes: String::new(),
             last_connected_at: None,
@@ -3332,5 +3445,41 @@ mod tests {
         assert!(!is_valid_route_hostname("bad;calc.exe"));
         assert!(!is_valid_route_hostname("https://jira.company.com"));
         assert!(!is_valid_route_hostname("localhost"));
+    }
+
+    #[test]
+    fn parses_live_tunnel_inspector_metadata_from_openconnect_output() {
+        let mut st = VpnStatusSnapshot::default();
+        assert!(apply_openconnect_inspector_line(
+            &mut st,
+            "Public VPN Gateway Address: 203.0.113.42"
+        ));
+        assert!(apply_openconnect_inspector_line(&mut st, "MTU: 1326"));
+        assert!(apply_openconnect_inspector_line(
+            &mut st,
+            "Configured 2 DNS servers: 10.218.128.140 10.207.128.119"
+        ));
+        assert!(apply_openconnect_inspector_line(
+            &mut st,
+            "Configured Legacy IP split-include route: 10.0.0.0/8"
+        ));
+        assert!(apply_openconnect_inspector_line(
+            &mut st,
+            "Configured Legacy IP split-exclude route: 192.168.0.0/16"
+        ));
+        assert!(apply_openconnect_inspector_line(
+            &mut st,
+            "Session authentication will expire at Mon, 28 Dec 2026 02:01:56 UTC"
+        ));
+
+        assert_eq!(st.gateway_ip, "203.0.113.42");
+        assert_eq!(st.mtu, Some(1326));
+        assert_eq!(st.dns_servers, vec!["10.218.128.140", "10.207.128.119"]);
+        assert_eq!(st.include_routes, vec!["10.0.0.0/8"]);
+        assert_eq!(st.exclude_routes, vec!["192.168.0.0/16"]);
+        assert_eq!(
+            st.session_expires_at.as_deref(),
+            Some("Mon, 28 Dec 2026 02:01:56 UTC")
+        );
     }
 }
