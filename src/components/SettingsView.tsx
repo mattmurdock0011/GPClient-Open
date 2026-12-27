@@ -287,17 +287,22 @@ export function SettingsView({
 
               <div className="setting-row">
                 <div className="setting-copy">
-                  <span className="setting-title">{dict.settings.general.languageTitle}</span>
+                  <label htmlFor="sel-app-language" className="setting-title">
+                    {dict.settings.general.languageTitle}
+                  </label>
                   <span className="setting-desc">{dict.settings.general.languageDesc}</span>
                 </div>
                 <div className="setting-control">
-                  <SegmentedControl<LanguageCode>
-                    ariaLabel={dict.settings.general.languageTitle}
+                  <AppSelect<LanguageCode>
+                    id="sel-app-language"
                     value={settings.language}
                     onChange={(v) => patch({ language: v })}
                     options={[
-                      { value: "tr", label: "Türkçe" },
                       { value: "en", label: "English" },
+                      { value: "de", label: "Deutsch" },
+                      { value: "es", label: "Español" },
+                      { value: "fr", label: "Français" },
+                      { value: "tr", label: "Türkçe" },
                     ]}
                   />
                 </div>
@@ -407,6 +412,16 @@ export function SettingsView({
                       />
                     </div>
                   </div>
+
+                  <SwitchRow
+                    id="sw-auto-connect-launch"
+                    title={dict.settings.general.autoConnectTitle}
+                    description={dict.settings.general.autoConnectDesc}
+                    checked={Boolean(settings.autoConnectOnLaunch)}
+                    onLabel={dict.common.on}
+                    offLabel={dict.common.off}
+                    onChange={(v) => patch({ autoConnectOnLaunch: v })}
+                  />
                 </div>
               </section>
             </>
@@ -417,58 +432,8 @@ export function SettingsView({
       {/* 2. CONNECTION */}
       {section === "settings/connection" && (
         <>
-          {!isAndroid && (
-            <section className="section-block">
-              <h1 className="section-heading">{dict.settings.connection.modeGroup}</h1>
-              <div className="setting-group">
-                <div className="setting-row">
-                  <div className="setting-copy">
-                    <span className="setting-title">{dict.settings.connection.trafficRoutingTitle}</span>
-                    <span className="setting-desc">{dict.settings.connection.trafficRoutingDesc}</span>
-                  </div>
-                  <div className="setting-control">
-                    <SegmentedControl<"system_vpn" | "local_proxy">
-                      ariaLabel={dict.settings.connection.trafficRoutingTitle}
-                      value={settings.trafficRouting}
-                      onChange={(v) => patch({ trafficRouting: v })}
-                      options={[
-                        { value: "system_vpn", label: dict.settings.connection.systemVpn },
-                        { value: "local_proxy", label: dict.settings.connection.localProxy },
-                      ]}
-                    />
-                  </div>
-                </div>
-
-                {settings.trafficRouting === "local_proxy" && (
-                  <div className="setting-row">
-                    <div className="setting-copy">
-                      <label htmlFor="inp-proxy-port" className="setting-title">
-                        {dict.settings.connection.proxyPortTitle}
-                      </label>
-                      <span className="setting-desc">{dict.settings.connection.proxyPortDesc}</span>
-                    </div>
-                    <div className="setting-control">
-                      <input
-                        id="inp-proxy-port"
-                        type="number"
-                        min={1024}
-                        max={65535}
-                        className="text-input mono"
-                        style={{ width: 110 }}
-                        value={settings.localProxyPort}
-                        onChange={(e) =>
-                          patch({ localProxyPort: Math.max(1024, Number(e.target.value) || 1080) })
-                        }
-                      />
-                    </div>
-                  </div>
-                )}
-              </div>
-            </section>
-          )}
-
           <section className="section-block">
-            <h2 className="section-heading">{dict.settings.connection.identityGroup}</h2>
+            <h1 className="section-heading">{dict.settings.connection.identityGroup}</h1>
             <div className="setting-group">
               <div className="setting-row">
                 <div className="setting-copy">
@@ -1431,7 +1396,7 @@ export function SettingsView({
               <div className="about-title-row">
                 <h1 className="about-title">{dict.appName}</h1>
                 <span className="about-version">
-                  v{envInfo?.appVersion || "1.3.0"}
+                  v{envInfo?.appVersion || "1.3.1"}
                 </span>
                 <span className="tag saved">{dict.settings.about.openSourceBadge}</span>
               </div>

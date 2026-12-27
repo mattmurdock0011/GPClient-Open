@@ -1,0 +1,133 @@
+//! Pure-Rust RFC 6238 TOTP (Time-Based One-Time Password, HMAC-SHA1, 30s period, 6 digits)
+//! and RFC 4648 Base32 / `otpauth://` URI extractor for zero-click 2FA login.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use hmac::{Hmac, Mac};
+use sha1::Sha1;
+
+type HmacSha1 = Hmac<Sha1>;
+
+/// Extracts and normalizes a Base32 TOTP secret from either raw Base32 text
+/// (e.g. `JBSW Y3DP EHPK 3PXP`) or an `otpauth://totp/...secret=...` URI.
+pub fn normalize_totp_secret(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("TOTP secret cannot be empty.".to_string());
+    }
+
+    let extracted = if trimmed.to_ascii_lowercase().starts_with("otpauth://") {
+        let query = trimmed
+            .split_once('?')
+            .map(|(_, q)| q)
+            .ok_or_else(|| "Invalid otpauth:// URI (missing query parameters).".to_string())?;
+        query
+            .split('&')
+            .find_map(|pair| {
+                let (k, v) = pair.split_once('=')?;
+                if k.eq_ignore_ascii_case("secret") {
+                    Some(
+                        urlencoding::decode(v)
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|_| v.to_string()),
+                    )
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| "Missing `secret` parameter in otpauth:// URI.".to_string())?
+    } else {
+        trimmed.to_string()
+    };
+
+    let cleaned: String = extracted
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '=')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+
+    if cleaned.len() < 8 {
+        return Err("TOTP Base32 secret is too short (minimum 8 characters).".to_string());
+    }
+    // Validate Base32 decoding right away
+    let decoded = decode_base32(&cleaned)?;
+    if decoded.is_empty() {
+        return Err("Invalid Base32 TOTP secret.".to_string());
+    }
+    Ok(cleaned)
+}
+
+/// Decodes an RFC 4648 Base32 string (A-Z, 2-7, padding optional).
+pub fn decode_base32(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity((input.len() * 5) / 8);
+    let mut buffer: u32 = 0;
+    let mut bits_left: u32 = 0;
+
+    for ch in input.chars() {
+        if ch.is_whitespace() || ch == '-' || ch == '=' {
+            continue;
+        }
+        let val: u32 = match ch.to_ascii_uppercase() {
+            'A'..='Z' => (ch.to_ascii_uppercase() as u32) - ('A' as u32),
+            '2'..='7' => (ch as u32) - ('2' as u32) + 26,
+            _ => return Err(format!("Invalid Base32 character `{ch}` in TOTP secret.")),
+        };
+        buffer = (buffer << 5) | val;
+        bits_left += 5;
+        if bits_left >= 8 {
+            bits_left -= 8;
+            out.push(((buffer >> bits_left) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// Generates a 6-digit RFC 6238 TOTP code (HMAC-SHA1, 30s step) for the given Unix timestamp.
+pub fn generate_totp_at(secret_raw: &str, unix_secs: u64) -> Result<String, String> {
+    let normalized = normalize_totp_secret(secret_raw)?;
+    let key = decode_base32(&normalized)?;
+    let counter = unix_secs / 30;
+    let mut mac = HmacSha1::new_from_slice(&key)
+        .map_err(|_| "Failed to initialize HMAC-SHA1 for TOTP.".to_string())?;
+    mac.update(&counter.to_be_bytes());
+    let digest = mac.finalize().into_bytes();
+
+    let offset = (digest[19] & 0x0F) as usize;
+    let binary = ((u32::from(digest[offset] & 0x7F)) << 24)
+        | (u32::from(digest[offset + 1]) << 16)
+        | (u32::from(digest[offset + 2]) << 8)
+        | u32::from(digest[offset + 3]);
+
+    let otp = binary % 1_000_000;
+    Ok(format!("{otp:06}"))
+}
+
+/// Generates the current 6-digit RFC 6238 TOTP code using system wall-clock time.
+pub fn generate_totp_now(secret_raw: &str) -> Result<String, String> {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| format!("System clock error: {e}"))?
+        .as_secs();
+    generate_totp_at(secret_raw, secs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_rfc6238_sha1_test_vectors() {
+        // ASCII "12345678901234567890" encoded in RFC 4648 Base32
+        let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        assert_eq!(generate_totp_at(secret, 59).unwrap(), "287082");
+        assert_eq!(generate_totp_at(secret, 1_111_111_109).unwrap(), "081804");
+        assert_eq!(generate_totp_at(secret, 1_234_567_890).unwrap(), "005924");
+    }
+
+    #[test]
+    fn parses_otpauth_uri_and_formatted_base32() {
+        let uri = "otpauth://totp/Corporate:alice@example.com?secret=gezd-gnbv-gy3t-qojq-gezd-gnbv-gy3t-qojq&issuer=Corp";
+        assert_eq!(generate_totp_at(uri, 59).unwrap(), "287082");
+        assert!(normalize_totp_secret("INVALID!189").is_err());
+    }
+}

@@ -32,7 +32,7 @@ impl UnixPtyProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("openconnect başlatılamadı ({exe_path}): {e}"))?;
+            .map_err(|e| format!("Failed to launch openconnect ({exe_path}): {e}"))?;
 
         let pid = child.id();
         let stdin = child.stdin.take();
@@ -112,7 +112,7 @@ impl UnixPtyProcess {
             stdin.flush().map_err(|e| e.to_string())?;
             Ok(())
         } else {
-            Err("stdin kapalı.".to_string())
+            Err("stdin stream is closed.".to_string())
         }
     }
 

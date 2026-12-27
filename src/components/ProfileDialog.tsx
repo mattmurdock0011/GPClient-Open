@@ -11,6 +11,7 @@ interface ProfileDialogProps {
   onClose: () => void;
   onSave: (input: SaveProfileInput) => Promise<void>;
   onClearPassword: (profileId: string) => Promise<void>;
+  onClearTotp: (profileId: string) => Promise<void>;
   onClearGatewayCache: (profileId: string) => Promise<void>;
 }
 
@@ -21,6 +22,7 @@ export function ProfileDialog({
   onClose,
   onSave,
   onClearPassword,
+  onClearTotp,
   onClearGatewayCache,
 }: ProfileDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -33,6 +35,7 @@ export function ProfileDialog({
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
+  const [totpSecret, setTotpSecret] = useState("");
   const [serverCertPin, setServerCertPin] = useState("");
   const [notes, setNotes] = useState("");
   const [customIncludeRoutes, setCustomIncludeRoutes] = useState("");
@@ -59,6 +62,7 @@ export function ProfileDialog({
     if (open) {
       setError(null);
       setPassword("");
+      setTotpSecret("");
       setShowPassword(false);
       if (editing) {
         setName(editing.name);
@@ -122,6 +126,8 @@ export function ProfileDialog({
         authGroup: authGroup.trim(),
         username: username.trim(),
         password: editing ? (password.length > 0 ? password : null) : password,
+        totpSecret: editing ? (totpSecret.trim().length > 0 ? totpSecret.trim() : null) : totpSecret.trim() || null,
+        pinned: editing?.pinned ?? false,
         serverCertPin: serverCertPin.trim(),
         notes: notes.trim(),
         customIncludeRoutes: parseList(customIncludeRoutes),
@@ -307,6 +313,33 @@ export function ProfileDialog({
           >
             <summary className="disclosure-summary">{t.advancedOptions}</summary>
             <div className="disclosure-body">
+              <div className="field">
+                <div className="field-label-row">
+                  <label htmlFor="prof-totp">{t.totpSecretLabel}</label>
+                  {editing?.hasTotpSecret && (
+                    <button
+                      type="button"
+                      className="inline-link-btn"
+                      onClick={() => onClearTotp(editing.id)}
+                    >
+                      {t.clearTotpSecret}
+                    </button>
+                  )}
+                </div>
+                <input
+                  id="prof-totp"
+                  type="password"
+                  className="text-input mono"
+                  value={totpSecret}
+                  onChange={(e) => setTotpSecret(e.target.value)}
+                  placeholder={
+                    editing?.hasTotpSecret ? t.totpSecretSavedPlaceholder : t.totpSecretPlaceholder
+                  }
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              </div>
+
               <div className="field">
                 <label htmlFor="prof-group">{t.authGroupLabel}</label>
                 <input

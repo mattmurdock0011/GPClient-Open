@@ -2,7 +2,7 @@
 
 Open-source, cross-platform **Desktop & Android** VPN client built with **Rust**, **Tauri v2**, and **React 19 / TypeScript**, supporting **Palo Alto GlobalProtect** (single-SMS auth, SAML/SSO, real HIP reporting, UDP ESP + GPST TLS), **Cisco AnyConnect** (Desktop + native Android CSTP), and **Fortinet FortiGate SSL VPN** (Desktop + native Android PPP-TLS), plus Pulse, Juniper NC, F5, and Array on Desktop.
 
-Designed for connecting cleanly to multiple corporate VPN servers with hardware-backed encrypted credential storage, PC ↔ Phone QR profile transfer, encrypted `.gpclient` multi-profile backups, live traffic & latency telemetry, one-click DNS/IPv6 leak diagnostics, native Material 3 mobile UI, and automatic OS language detection (English default globally, Turkish on Turkish locales).
+Designed for connecting cleanly to multiple corporate VPN servers with hardware-backed encrypted credential storage, **built-in RFC 6238 TOTP zero-click 2FA**, favorite pinning & auto-connect on launch, PC ↔ Phone QR profile transfer, encrypted `.gpclient` multi-profile backups, live traffic & latency telemetry, one-click DNS/IPv6 leak diagnostics, native Material 3 mobile UI, and **5-language global auto-locale** (`EN`, `DE`, `ES`, `FR`, `TR` — defaulting globally to English).
 
 **Latest Releases (Windows, macOS, Linux, Android):** [GitHub Releases](https://github.com/mattmurdock0011/GPClient-Open/releases/latest)  
 **Privacy Policy:** [PRIVACY.md](PRIVACY.md) • **Play Store & Release Guide:** [docs/PLAY_STORE_CHECKLIST.md](docs/PLAY_STORE_CHECKLIST.md)
@@ -23,7 +23,9 @@ Designed for connecting cleanly to multiple corporate VPN servers with hardware-
 
 ## Features
 
-- **Dynamic System Tray Icon, OS Autostart, Notifications & Global Hotkey (Desktop)** — State-colored 32×32 shield tray icon with one-click profile switching, real Windows/macOS/Linux login autostart & silent `--minimized` tray launch, native OS notifications, and a configurable global connect/disconnect hotkey (`Ctrl/Cmd+Alt+V`).
+- **Built-In RFC 6238 TOTP Authenticator (Zero-Click 2FA)** — Optionally store a Base32 secret or `otpauth://` URI per profile in the OS Keychain / hardware `AndroidKeyStore` vault so GPClient Open computes and submits fresh 6-digit TOTP codes automatically on both Desktop and Android (GlobalProtect, AnyConnect, Fortinet).
+- **Favorite Server Pinning, Auto-Connect & Dynamic System Tray (Desktop)** — Pin favorite profiles to the top of both the server list and the 32×32 status-colored tray switcher, enable automatic startup connection (`autoConnectOnLaunch`), real Windows/macOS/Linux login autostart & silent `--minimized` tray launch, native OS notifications, and a configurable global connect/disconnect hotkey (`Ctrl/Cmd+Alt+V`).
+- **5-Language Global Auto-Locale (`EN`, `DE`, `ES`, `FR`, `TR`)** — Automatically matches the device/OS locale across English, German, Spanish, French, and Turkish (defaulting worldwide to English), with instant switching in *Settings → General*.
 - **One-Click Connection & DNS/IPv6 Leak Test + Session History** — Inspect public IPv4 exit address, IPv6 exposure, active DNS resolvers, and gateway TCP/443 latency right inside *Diagnostics*, review the last 30 VPN sessions, and export a sanitized `.txt` diagnostics report with credentials/cookies automatically redacted.
 - **Per-Profile Custom Split Routes & Custom DNS (Desktop + Android)** — Configure custom Include CIDRs, Exclude CIDRs, and custom IPv4 DNS servers per profile under *Advanced Options*, applied natively on Android (`VpnService`) and Desktop (validated `vpnc-script` wrapper) and preserved in QR Share and `.gpclient` backups.
 - **Live Gateway Latency (`ms`) & Sleep/Wake Auto-Recovery** — Live RTT (`ms`) readout alongside `↓ Download / ↑ Upload` traffic telemetry on Desktop and Android, plus cross-platform Desktop sleep/suspend jump detection and automatic tunnel recovery.
@@ -65,7 +67,7 @@ GPClient-Open/
 ├── src/                               # React 19 + TypeScript + Vite 8 + semantic CSS tokens
 │   ├── components/                    # ConnectView, SettingsView, ProfileDialog, QrTransferDialogs, BackupDialog, AppSelect, LogsDialog
 │   ├── utils/                         # qrProfile.ts & backupVault.ts (Web Crypto AES-256-GCM)
-│   ├── i18n/                          # Turkish (tr.ts) & English (en.ts) dictionaries
+│   ├── i18n/                          # 5-language global dictionaries (en, de, es, fr, tr)
 │   ├── services/                      # Tauri IPC bridge + standalone browser preview adapter
 │   └── styles/                        # tokens.css & responsive Desktop + Material 3 Mobile CSS
 ├── scripts/
@@ -89,6 +91,7 @@ GPClient-Open/
 │       │   ├── gpst_android.rs        # Android ESP/GPST, AnyConnect CSTP & Fortinet PPP-TLS engine + JNI bridges
 │       │   ├── conpty_win.rs          # Native Win32 ConPTY runner (clean Ctrl+C teardown)
 │       │   └── pty_unix.rs            # macOS & Linux process runner (clean SIGINT teardown)
+│       ├── totp.rs                    # Pure-Rust RFC 6238 TOTP (HMAC-SHA1 + Base32 / otpauth://)
 │       ├── desktop_os.rs              # Desktop OS autostart, global shortcut & native toast notifications
 │       ├── diagnostics.rs             # Network/DNS/IPv6 leak test & sanitized diagnostics report builder
 │       ├── storage.rs                 # Config store + OS Keyring / AndroidKeyStore hardware vault
@@ -114,7 +117,7 @@ npm install
 npm run tauri dev
 npm run tauri build
 
-# Run Rust unit tests (23 tests: ESP RFC 4303, AnyConnect CSTP, Fortinet PPP-TLS, SAML, HIP/MD5, CIDR/DNS wrapper, diagnostics scrubber, OTP, semver, ConPTY)
+# Run Rust unit tests (25 tests: RFC 6238 TOTP, ESP RFC 4303, AnyConnect CSTP, Fortinet PPP-TLS, SAML, HIP/MD5, CIDR/DNS wrapper, diagnostics scrubber, OTP, semver, ConPTY)
 cd src-tauri && cargo test --lib
 ```
 

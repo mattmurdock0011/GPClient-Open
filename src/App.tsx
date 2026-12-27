@@ -244,11 +244,24 @@ export function App() {
     setStore(updated);
   };
 
+  const handleTogglePin = async (id: string) => {
+    const updated = await vpnApi.toggleProfilePin(id);
+    setStore(updated);
+  };
+
   const handleClearPassword = async (id: string) => {
     const updated = await vpnApi.clearProfilePassword(id);
     setStore(updated);
     if (editingProfile?.id === id) {
       setEditingProfile({ ...editingProfile, hasSavedPassword: false });
+    }
+  };
+
+  const handleClearTotp = async (id: string) => {
+    const updated = await vpnApi.clearProfileTotp(id);
+    setStore(updated);
+    if (editingProfile?.id === id) {
+      setEditingProfile({ ...editingProfile, hasTotpSecret: false });
     }
   };
 
@@ -377,7 +390,16 @@ export function App() {
         : s?.theme === "dark"
         ? dict.settings.general.themeDark
         : dict.settings.general.themeSystem;
-    const langName = s?.language === "en" ? "English" : "Türkçe";
+    const langName =
+      s?.language === "tr"
+        ? "Türkçe"
+        : s?.language === "de"
+        ? "Deutsch"
+        : s?.language === "es"
+        ? "Español"
+        : s?.language === "fr"
+        ? "Français"
+        : "English";
     const gwName =
       s?.gatewaySelection === "manual" ? dict.common.manual : dict.common.automatic;
 
@@ -423,7 +445,7 @@ export function App() {
       {
         id: "settings/about",
         label: dict.nav.about,
-        subtitle: `v${envInfo?.appVersion || "1.3.0"}`,
+        subtitle: `v${envInfo?.appVersion || "1.3.1"}`,
         icon: <IconInfo className="nav-icon" />,
       },
     ];
@@ -591,6 +613,7 @@ export function App() {
             setupHint={setupHint}
             dict={dict}
             onSelectProfile={handleSelectProfile}
+            onTogglePin={handleTogglePin}
             onAddProfile={() => {
               setEditingProfile(null);
               setProfileDialogOpen(true);
@@ -730,6 +753,7 @@ export function App() {
         onClose={() => setProfileDialogOpen(false)}
         onSave={handleSaveProfile}
         onClearPassword={handleClearPassword}
+        onClearTotp={handleClearTotp}
         onClearGatewayCache={handleClearGatewayCache}
       />
 

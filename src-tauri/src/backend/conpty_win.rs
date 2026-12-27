@@ -57,7 +57,7 @@ impl ConPtyProcess {
         FExit: Fn(i32) + Send + 'static,
     {
         if !Path::new(exe_path).exists() {
-            return Err(format!("openconnect yürütülebilir dosyası bulunamadı: {exe_path}"));
+            return Err(format!("OpenConnect executable not found: {exe_path}"));
         }
 
         unsafe {
@@ -67,12 +67,12 @@ impl ConPtyProcess {
             let mut out_write: HANDLE = INVALID_HANDLE_VALUE;
 
             if CreatePipe(&mut in_read, &mut in_write, null(), 0) == 0 {
-                return Err("ConPTY giriş pipe oluşturulamadı.".to_string());
+                return Err("Failed to create ConPTY input pipe.".to_string());
             }
             if CreatePipe(&mut out_read, &mut out_write, null(), 0) == 0 {
                 CloseHandle(in_read);
                 CloseHandle(in_write);
-                return Err("ConPTY çıkış pipe oluşturulamadı.".to_string());
+                return Err("Failed to create ConPTY output pipe.".to_string());
             }
 
             let size = COORD { X: 512, Y: 40 };
@@ -83,7 +83,7 @@ impl ConPtyProcess {
                 CloseHandle(in_write);
                 CloseHandle(out_read);
                 CloseHandle(out_write);
-                return Err(format!("CreatePseudoConsole başarısız: 0x{hr:08X}"));
+                return Err(format!("CreatePseudoConsole failed: 0x{hr:08X}"));
             }
 
             // Prepare PROC_THREAD_ATTRIBUTE_LIST
@@ -98,7 +98,7 @@ impl ConPtyProcess {
                 CloseHandle(in_write);
                 CloseHandle(out_read);
                 CloseHandle(out_write);
-                return Err("InitializeProcThreadAttributeList başarısız.".to_string());
+                return Err("InitializeProcThreadAttributeList failed.".to_string());
             }
 
             if UpdateProcThreadAttribute(
@@ -117,7 +117,7 @@ impl ConPtyProcess {
                 CloseHandle(in_write);
                 CloseHandle(out_read);
                 CloseHandle(out_write);
-                return Err("UpdateProcThreadAttribute başarısız.".to_string());
+                return Err("UpdateProcThreadAttribute failed.".to_string());
             }
 
             let mut si_ex: STARTUPINFOEXW = std::mem::zeroed();
@@ -166,7 +166,7 @@ impl ConPtyProcess {
                 ClosePseudoConsole(hpc);
                 CloseHandle(in_write);
                 CloseHandle(out_read);
-                return Err("openconnect.exe başlatılamadı (CreateProcessW hatası).".to_string());
+                return Err("Failed to launch openconnect.exe (CreateProcessW error).".to_string());
             }
 
             CloseHandle(pi.hThread);
@@ -240,7 +240,7 @@ impl ConPtyProcess {
             writer.flush().map_err(|e| e.to_string())?;
             Ok(())
         } else {
-            Err("ConPTY giriş akışı kapalı.".to_string())
+            Err("ConPTY input stream is closed.".to_string())
         }
     }
 

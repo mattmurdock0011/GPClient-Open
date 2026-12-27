@@ -384,6 +384,14 @@
   padding: 6px;
 }
 
+.btn-icon.pin-active {
+  color: var(--status-warning);
+}
+
+.btn-icon.pin-active:hover:not(:disabled) {
+  color: var(--status-warning);
+}
+
 /* Select & Inputs */
 .select-input,
 .text-input {
@@ -1614,6 +1622,20 @@ dialog.app-dialog::backdrop {
   .btn-icon {
     min-width: 46px;
     min-height: 46px;
+  }
+
+  .profile-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 14px 14px 10px;
+  }
+
+  .profile-actions {
+    width: 100%;
+    justify-content: flex-end;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
   }
 
   .empty-hero-actions .btn {

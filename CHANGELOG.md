@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.3.1 (2026-12-27)
+
+### Added
+- **Built-In RFC 6238 TOTP Authenticator (Zero-Click 2FA):** Save an optional Base32 secret or `otpauth://` URI per VPN profile (stored encrypted in the OS Keychain / hardware `AndroidKeyStore` vault) to automatically generate and submit 6-digit HMAC-SHA1 OTP codes during Desktop (native GlobalProtect & OpenConnect PTY) and Android (GlobalProtect, AnyConnect CSTP, Fortinet) logins.
+- **Favorite Server Pinning & Auto-Connect on Launch:** Pin favorite VPN servers to the top of both the main server list and the Desktop system tray switcher via the star button, and enable *Auto-Connect on Launch* under *Settings → General* to automatically connect the preferred saved profile at startup.
+- **5-Language Global Localization (`EN`, `DE`, `ES`, `FR`, `TR`):** Added full German, Spanish, and French UI translations alongside English and Turkish with automatic OS locale detection (defaulting globally to English), a unified searchable dropdown picker in *Settings → General*, and localized Windows NSIS installer languages.
+
+### Improved & Fixed
+- **100% Global English Backend Diagnostics:** Standardized all Rust backend connection logs, PTY prompts, Android tunnel messages, and IPC error strings to clean English across all platforms.
+- **Cleaner Connection Settings:** Removed the non-functional *Local Proxy* mode/port controls from *Settings → Connection* while keeping full backward compatibility with existing `config.json` files.
+
 ## v1.3.0 (2026-12-27)
 
 ### Added

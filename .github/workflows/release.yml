@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.3.0)"
+        description: "Release tag (e.g. v1.3.1)"
         required: true
-        default: "v1.3.0"
+        default: "v1.3.1"
 
 permissions:
   contents: write
@@ -42,11 +42,10 @@ jobs:
           Cross-platform open-source **Desktop & Android** VPN client built with **Rust (Edition 2024) + Tauri v2**.
 
           ### What's New
-          - **OS Autostart, Tray Launch, Desktop Notifications & Global Hotkey:** Real Windows/macOS/Linux login startup registration, `--minimized` silent tray launch, native OS status notifications, and configurable global connect/disconnect shortcut (`Ctrl/Cmd+Alt+V`).
-          - **One-Click Connection & DNS/IPv6 Leak Test:** Built-in diagnostics test verifying public IPv4 exit address, IPv6 exposure, active DNS resolvers, and gateway TCP/443 reachability.
-          - **Native Android Fortinet FortiGate SSL VPN Engine:** Pure-Rust rootless Fortinet FortiGate SSL VPN (`/remote/logincheck` with 2FA + `0x5050` PPP-over-TLS + LCP/IPCP) alongside GlobalProtect ESP/GPST and Cisco AnyConnect CSTP.
-          - **Session History & Sanitized Diagnostics Export:** Local history of the last 30 VPN sessions plus one-click scrubbed diagnostics report export (auto-redacting passwords, cookies, and tokens).
-          - **Global Auto-Locale:** Automatically follows OS language — English worldwide, Turkish only when the system locale is Turkish.
+          - **Built-In RFC 6238 TOTP Authenticator (Zero-Click 2FA):** Optionally store a Base32 secret or `otpauth://` URI encrypted per profile (OS Keychain / hardware `AndroidKeyStore`) for automatic 6-digit TOTP submission on Desktop and Android.
+          - **Favorite Server Pinning & Auto-Connect on Launch:** Pin preferred VPN servers to the top of the list and Desktop tray menu via the star toggle, plus optional startup auto-connect for saved profiles.
+          - **5-Language Global Localization (`EN`, `DE`, `ES`, `FR`, `TR`):** Added German, Spanish, and French UI translations with automatic OS locale detection (English default globally) and localized Windows installer options.
+          - **Globalized Backend Diagnostics & Cleaner Settings:** Standardized all Rust backend connection logs and error strings to English and removed the unwired Local Proxy UI controls while preserving `config.json` compatibility.
 
           See [`CHANGELOG.md`](https://github.com/mattmurdock0011/GPClient-Open/blob/main/CHANGELOG.md) for full details.
           EOF

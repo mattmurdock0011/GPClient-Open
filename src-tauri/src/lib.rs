@@ -5,6 +5,7 @@ mod desktop_os;
 mod diagnostics;
 mod models;
 mod storage;
+mod totp;
 
 use std::sync::{Arc, Mutex};
 #[cfg(desktop)]
@@ -362,6 +363,35 @@ pub fn run() {
 
                 let _ = tray_builder.build(app)?;
                 refresh_desktop_tray(app.handle());
+
+                if initial_settings.auto_connect_on_launch {
+                    let handle_autoconnect = app.handle().clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(1200));
+                        let Some(st) = handle_autoconnect.try_state::<AppState>() else {
+                            return;
+                        };
+                        if st.backend.status().state != VpnState::Disconnected {
+                            return;
+                        }
+                        let (prof_opt, sets) = {
+                            let store = st.store.lock().unwrap();
+                            let chosen = store
+                                .active_profile_id
+                                .as_deref()
+                                .and_then(|id| store.profiles.iter().find(|p| p.id == id))
+                                .or_else(|| store.profiles.iter().find(|p| p.pinned))
+                                .or_else(|| store.profiles.first())
+                                .cloned();
+                            (chosen, store.settings.clone())
+                        };
+                        if let Some(profile) = prof_opt {
+                            if let Some(pw) = st.storage.get_password(&profile.id) {
+                                let _ = st.backend.connect(&profile, pw, &sets);
+                            }
+                        }
+                    });
+                }
             }
 
             Ok(())
@@ -395,7 +425,9 @@ pub fn run() {
             commands::save_profile,
             commands::delete_profile,
             commands::set_active_profile,
+            commands::toggle_profile_pin,
             commands::clear_profile_password,
+            commands::clear_profile_totp,
             commands::clear_profile_gateway_cache,
             commands::update_settings,
             commands::reset_settings,
@@ -512,14 +544,15 @@ pub fn refresh_desktop_tray(app: &tauri::AppHandle) {
     };
 
     let status = st.backend.status();
-    let (profiles, active_id, is_en) = {
+    let (mut profiles, active_id, is_tr) = {
         let store = st.store.lock().unwrap();
         (
             store.profiles.clone(),
             store.active_profile_id.clone(),
-            store.settings.language.eq_ignore_ascii_case("en"),
+            store.settings.language.eq_ignore_ascii_case("tr"),
         )
     };
+    profiles.sort_by_key(|p| !p.pinned);
 
     let _ = tray.set_icon(Some(build_tray_status_icon(&status.state)));
 
@@ -529,10 +562,10 @@ pub fn refresh_desktop_tray(app: &tauri::AppHandle) {
                 .latency_ms
                 .map(|ms| format!(" • {ms} ms"))
                 .unwrap_or_default();
-            if is_en {
-                format!("GPClient Open — Connected ({}{lat})", status.assigned_ip)
-            } else {
+            if is_tr {
                 format!("GPClient Open — Bağlı ({}{lat})", status.assigned_ip)
+            } else {
+                format!("GPClient Open — Connected ({}{lat})", status.assigned_ip)
             }
         }
         VpnState::Connecting
@@ -541,24 +574,24 @@ pub fn refresh_desktop_tray(app: &tauri::AppHandle) {
         | VpnState::WaitingForGatewaySelection
         | VpnState::WaitingForSaml
         | VpnState::WaitingForCertApproval => {
-            if is_en {
-                format!("GPClient Open — Connecting ({})", status.active_server)
-            } else {
+            if is_tr {
                 format!("GPClient Open — Bağlanıyor ({})", status.active_server)
+            } else {
+                format!("GPClient Open — Connecting ({})", status.active_server)
             }
         }
         VpnState::Disconnecting => {
-            if is_en {
-                "GPClient Open — Disconnecting...".to_string()
-            } else {
+            if is_tr {
                 "GPClient Open — Kapatılıyor...".to_string()
+            } else {
+                "GPClient Open — Disconnecting...".to_string()
             }
         }
         VpnState::Error => {
-            if is_en {
-                "GPClient Open — Connection Error".to_string()
-            } else {
+            if is_tr {
                 "GPClient Open — Bağlantı Hatası".to_string()
+            } else {
+                "GPClient Open — Connection Error".to_string()
             }
         }
         VpnState::Disconnected => "GPClient Open".to_string(),
@@ -575,10 +608,10 @@ pub fn refresh_desktop_tray(app: &tauri::AppHandle) {
                 .latency_ms
                 .map(|ms| format!(" • {ms} ms"))
                 .unwrap_or_default();
-            if is_en {
-                format!("● Connected — {}{lat}", status.assigned_ip)
-            } else {
+            if is_tr {
                 format!("● Bağlı — {}{lat}", status.assigned_ip)
+            } else {
+                format!("● Connected — {}{lat}", status.assigned_ip)
             }
         }
         VpnState::Connecting
@@ -587,31 +620,31 @@ pub fn refresh_desktop_tray(app: &tauri::AppHandle) {
         | VpnState::WaitingForGatewaySelection
         | VpnState::WaitingForSaml
         | VpnState::WaitingForCertApproval => {
-            if is_en {
-                format!("◐ Connecting — {}", status.active_server)
-            } else {
+            if is_tr {
                 format!("◐ Bağlanıyor — {}", status.active_server)
+            } else {
+                format!("◐ Connecting — {}", status.active_server)
             }
         }
         VpnState::Disconnecting => {
-            if is_en {
-                "◐ Disconnecting...".to_string()
-            } else {
+            if is_tr {
                 "◐ Bağlantı kesiliyor...".to_string()
+            } else {
+                "◐ Disconnecting...".to_string()
             }
         }
         VpnState::Error => {
-            if is_en {
-                "✕ Connection Error".to_string()
-            } else {
+            if is_tr {
                 "✕ Bağlantı Hatası".to_string()
+            } else {
+                "✕ Connection Error".to_string()
             }
         }
         VpnState::Disconnected => {
-            if is_en {
-                "○ Not Connected".to_string()
-            } else {
+            if is_tr {
                 "○ Bağlı Değil".to_string()
+            } else {
+                "○ Disconnected".to_string()
             }
         }
     };
@@ -630,6 +663,8 @@ pub fn refresh_desktop_tray(app: &tauri::AppHandle) {
             let is_selected = active_id.as_deref() == Some(p.id.as_str());
             let marker = if is_connected_this {
                 "● "
+            } else if p.pinned {
+                "★ "
             } else if is_selected {
                 "▸ "
             } else {
@@ -647,12 +682,12 @@ pub fn refresh_desktop_tray(app: &tauri::AppHandle) {
     }
 
     let can_disconnect = !matches!(status.state, VpnState::Disconnected | VpnState::Error);
-    let disconnect_label = if is_en { "Disconnect" } else { "Bağlantıyı Kes" };
+    let disconnect_label = if is_tr { "Bağlantıyı Kes" } else { "Disconnect" };
     if let Ok(disc) = MenuItem::with_id(app, "disconnect", disconnect_label, can_disconnect, None::<&str>) {
         let _ = menu.append(&disc);
     }
 
-    let show_label = if is_en { "Show Window" } else { "Pencereyi Göster" };
+    let show_label = if is_tr { "Pencereyi Göster" } else { "Show Window" };
     if let Ok(show_i) = MenuItem::with_id(app, "show", show_label, true, None::<&str>) {
         let _ = menu.append(&show_i);
     }
@@ -661,7 +696,7 @@ pub fn refresh_desktop_tray(app: &tauri::AppHandle) {
         let _ = menu.append(&sep);
     }
 
-    let quit_label = if is_en { "Quit" } else { "Çıkış" };
+    let quit_label = if is_tr { "Çıkış" } else { "Quit" };
     if let Ok(quit_i) = MenuItem::with_id(app, "quit", quit_label, true, None::<&str>) {
         let _ = menu.append(&quit_i);
     }

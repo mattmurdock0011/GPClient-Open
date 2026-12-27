@@ -76,6 +76,7 @@ struct SessionRuntime {
     sms_prompt_active: bool,
     sms_submitted: bool,
     sms_submitted_at: Option<Instant>,
+    last_auto_totp_at: Option<Instant>,
     cert_prompt_active: bool,
 
     discovered_gateways: Vec<GatewayOption>,
@@ -125,6 +126,7 @@ impl Default for SessionRuntime {
             sms_prompt_active: false,
             sms_submitted: false,
             sms_submitted_at: None,
+            last_auto_totp_at: None,
             cert_prompt_active: false,
             discovered_gateways: Vec::new(),
             pre_launch_cached_gateways: Vec::new(),
@@ -213,16 +215,16 @@ impl OpenConnectDesktopBackend {
         let auth_group = profile.auth_group.trim();
 
         if server.is_empty() || !SAFE_SERVER_REGEX.is_match(server) {
-            return Err("Geçerli bir VPN sunucu adresi girin (örn: vpn.example.com).".to_string());
+            return Err("Please enter a valid VPN server address (e.g. vpn.example.com).".to_string());
         }
         if username.is_empty() || !SAFE_TOKEN_REGEX.is_match(username) {
-            return Err("Geçerli bir kullanıcı adı girin.".to_string());
+            return Err("Please enter a valid username.".to_string());
         }
         if !cert_pin.is_empty() && !SAFE_TOKEN_REGEX.is_match(cert_pin) {
-            return Err("Geçersiz sertifika parmak izi formatı.".to_string());
+            return Err("Invalid certificate fingerprint format.".to_string());
         }
         if !auth_group.is_empty() && !SAFE_TOKEN_REGEX.is_match(auth_group) {
-            return Err("Geçersiz kimlik grubu formatı.".to_string());
+            return Err("Invalid auth group format.".to_string());
         }
 
         let mut args = vec![
@@ -308,7 +310,7 @@ impl OpenConnectDesktopBackend {
     ) -> Result<Vec<String>, String> {
         let gw = gateway_host.trim();
         if gw.is_empty() || !SAFE_SERVER_REGEX.is_match(gw) {
-            return Err("Geçerli bir gateway adresi bulunamadı.".to_string());
+            return Err("No valid gateway address found.".to_string());
         }
 
         let mut args = vec![
@@ -417,7 +419,7 @@ impl OpenConnectDesktopBackend {
         self.emit_log(
             "INFO",
             format!(
-                "[GPClient Open] Profil özel ağ kuralları aktif (dahil: {}, hariç: {}, DNS: {}).",
+                "[GPClient Open] Custom profile network rules active (include: {}, exclude: {}, DNS: {}).",
                 profile.custom_include_routes.len(),
                 profile.custom_exclude_routes.len(),
                 profile.custom_dns.len()
@@ -518,18 +520,18 @@ impl OpenConnectDesktopBackend {
                             Ok(Some(ts)) => {
                                 backend.emit_log(
                                     "INFO",
-                                    format!("[GPClient Open] HIP güvenlik raporu sunucuya gönderildi ({ts})."),
+                                    format!("[GPClient Open] HIP posture report submitted ({ts})."),
                                 );
                                 backend.emit_hip_submitted(ts);
                             }
                             Ok(None) => {}
                             Err(e) => {
-                                backend.emit_log("WARN", format!("[GPClient Open] HIP raporu uyarısı: {e}"));
+                                backend.emit_log("WARN", format!("[GPClient Open] HIP report warning: {e}"));
                             }
                         }
                     }
                     Err(e) => {
-                        backend.emit_log("WARN", format!("[GPClient Open] HIP istemcisi oluşturulamadı: {e}"));
+                        backend.emit_log("WARN", format!("[GPClient Open] Failed to create HIP client: {e}"));
                     }
                 }
             });
@@ -586,7 +588,7 @@ impl OpenConnectDesktopBackend {
                 self.emit_log(
                     "INFO",
                     format!(
-                        "[GPClient Open] {count} gateway önbelleğe alındı — sonraki bağlantılarda tek SMS ile doğrudan gateway'e bağlanılacak."
+                        "[GPClient Open] Cached {count} gateways — subsequent logins will connect directly with single OTP."
                     ),
                 );
             }
@@ -605,7 +607,7 @@ impl OpenConnectDesktopBackend {
     ) -> Result<(), String> {
         let oc_path = settings.openconnect_path.trim().to_string();
         if !Path::new(&oc_path).exists() && cfg!(windows) {
-            return Err(format!("openconnect.exe bulunamadı: {oc_path}"));
+            return Err(format!("openconnect.exe not found: {oc_path}"));
         }
 
         let script_override = self.maybe_prepare_custom_vpnc_script(profile, settings);
@@ -620,7 +622,7 @@ impl OpenConnectDesktopBackend {
             if !is_portal_fallback {
                 if let Some(p) = &rt.process {
                     if p.is_running() {
-                        return Err("Zaten aktif bir VPN bağlantısı var.".to_string());
+                        return Err("A VPN connection is already active.".to_string());
                     }
                 }
             }
@@ -642,6 +644,7 @@ impl OpenConnectDesktopBackend {
             rt.sms_prompt_active = false;
             rt.sms_submitted = false;
             rt.sms_submitted_at = None;
+            rt.last_auto_totp_at = None;
             rt.cert_prompt_active = false;
 
             rt.discovered_gateways.clear();
@@ -658,14 +661,14 @@ impl OpenConnectDesktopBackend {
             rt.status = VpnStatusSnapshot {
                 state: VpnState::Connecting,
                 message: if is_portal_fallback {
-                    format!("{} Portal modunda yeniden bağlanılıyor...", profile.server)
+                    format!("Reconnecting to {} in Portal mode...", profile.server)
                 } else if using_cached_gateway {
                     match &selected_gateway_name {
-                        Some(gw) => format!("{gw} ({}) gateway'ine doğrudan bağlanılıyor...", profile.server),
-                        None => format!("{} gateway'ine doğrudan bağlanılıyor...", profile.server),
+                        Some(gw) => format!("Connecting directly to gateway {gw} ({})...", profile.server),
+                        None => format!("Connecting directly to gateway {}...", profile.server),
                     }
                 } else {
-                    format!("{} sunucusuna bağlanılıyor...", profile.server)
+                    format!("Connecting to {}...", profile.server)
                 },
                 active_profile_id: Some(profile.id.clone()),
                 active_server: profile.server.clone(),
@@ -677,7 +680,7 @@ impl OpenConnectDesktopBackend {
         self.emit_state(snap);
 
         let args_display = args.join(" ");
-        self.emit_log("INFO", format!("[GPClient Open] Başlatılıyor: openconnect {args_display}"));
+        self.emit_log("INFO", format!("[GPClient Open] Starting: openconnect {args_display}"));
 
         let backend_chunk = Arc::clone(self);
         let backend_exit = Arc::clone(self);
@@ -798,7 +801,7 @@ impl OpenConnectDesktopBackend {
                         rt.line_buffer.clear();
                     }
                     rt.status.state = VpnState::WaitingForCertApproval;
-                    rt.status.message = "Sunucu sertifika onayı bekleniyor.".to_string();
+                    rt.status.message = "Waiting for server certificate approval.".to_string();
                     rt.status.pending_cert_server = Some(rt.status.active_server.clone());
                     rt.status.pending_cert_pin = if rt.last_cert_pin.is_empty() {
                         None
@@ -872,11 +875,11 @@ impl OpenConnectDesktopBackend {
 
                         if auto_mode {
                             rt.status.state = VpnState::Connecting;
-                            rt.status.message = "En hızlı gateway otomatik seçiliyor...".to_string();
+                            rt.status.message = "Selecting fastest gateway automatically...".to_string();
                             GatewayAction::AutoPick(rt.discovered_gateways.clone())
                         } else {
                             rt.status.state = VpnState::WaitingForGatewaySelection;
-                            rt.status.message = "Bağlanılacak GlobalProtect gateway'ini seçin.".to_string();
+                            rt.status.message = "Select a GlobalProtect gateway to connect.".to_string();
                             rt.status.pending_gateways = rt.discovered_gateways.clone();
                             GatewayAction::ManualPrompt(rt.status.clone())
                         }
@@ -903,7 +906,7 @@ impl OpenConnectDesktopBackend {
                         backend.emit_log(
                             "INFO",
                             format!(
-                                "[GPClient Open] Gateway otomatik seçildi: {} ({})",
+                                "[GPClient Open] Auto-selected gateway: {} ({})",
                                 chosen.name,
                                 if chosen.host.is_empty() { "portal" } else { &chosen.host }
                             ),
@@ -928,9 +931,9 @@ impl OpenConnectDesktopBackend {
                     None
                 } else {
                     let msg = if rt.sms_submitted {
-                        "SMS / OTP doğrulama kodu reddedildi veya süresi doldu (HTTP 512).".to_string()
+                        "SMS / OTP verification code rejected or expired (HTTP 512).".to_string()
                     } else {
-                        "Kullanıcı adı veya şifre reddedildi (HTTP 512).".to_string()
+                        "Username or password rejected (HTTP 512).".to_string()
                     };
                     rt.pending_password.clear();
                     rt.session_password.clear();
@@ -985,13 +988,13 @@ impl OpenConnectDesktopBackend {
                         }
                         let pw = std::mem::take(&mut rt.pending_password);
                         rt.status.state = VpnState::Connecting;
-                        rt.status.message = "Gateway kimlik doğrulaması gönderiliyor...".to_string();
+                        rt.status.message = "Sending gateway credentials...".to_string();
                         (PasswordAction::Send(pw, rt.status.clone()), rt.process.clone())
                     } else {
                         rt.session_password.clear();
                         rt.user_requested_disconnect = true;
                         rt.status.state = VpnState::Error;
-                        rt.status.message = "Kimlik bilgileri veya OTP kodu kabul edilmedi.".to_string();
+                        rt.status.message = "Credentials or OTP code were rejected.".to_string();
                         (PasswordAction::Reject(rt.status.clone()), rt.process.clone())
                     }
                 } else if !rt.pending_password.is_empty() {
@@ -1002,7 +1005,7 @@ impl OpenConnectDesktopBackend {
                     }
                     let pw = std::mem::take(&mut rt.pending_password);
                     rt.status.state = VpnState::Connecting;
-                    rt.status.message = "Kimlik bilgileri doğrulamaya gönderiliyor...".to_string();
+                    rt.status.message = "Submitting credentials...".to_string();
                     (PasswordAction::Send(pw, rt.status.clone()), rt.process.clone())
                 } else {
                     (PasswordAction::Ignore, None)
@@ -1062,6 +1065,30 @@ impl OpenConnectDesktopBackend {
                 || (is_partial && line.ends_with(':') && !is_non_prompt_colon_line(line));
 
             if looks_like_challenge {
+                if let Some(code) = self.try_auto_generate_totp() {
+                    let (proc_opt, snap) = {
+                        let mut rt = self.runtime.lock().unwrap();
+                        if is_partial {
+                            rt.line_buffer.clear();
+                        }
+                        rt.sms_prompt_active = false;
+                        rt.sms_submitted = true;
+                        rt.sms_submitted_at = Some(Instant::now());
+                        rt.status.state = VpnState::VerifyingSms;
+                        rt.status.message = "Verifying TOTP code...".to_string();
+                        rt.status.pending_sms_prompt = None;
+                        (rt.process.clone(), rt.status.clone())
+                    };
+                    self.emit_state(snap);
+                    if let Some(proc) = proc_opt {
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(80));
+                            let _ = proc.send_line(&code);
+                        });
+                    }
+                    return;
+                }
+
                 let snap = {
                     let mut rt = self.runtime.lock().unwrap();
                     rt.sms_prompt_active = true;
@@ -1071,7 +1098,7 @@ impl OpenConnectDesktopBackend {
                     }
                     let prompt_msg = extract_challenge_message(&rt.recent_lines, line);
                     rt.status.state = VpnState::WaitingForSms;
-                    rt.status.message = "SMS / OTP doğrulama kodu bekleniyor.".to_string();
+                    rt.status.message = "Waiting for SMS / OTP code.".to_string();
                     rt.status.pending_sms_prompt = Some(prompt_msg);
                     rt.status.clone()
                 };
@@ -1107,7 +1134,7 @@ impl OpenConnectDesktopBackend {
                         rt.status.connected_at_epoch_ms = Some(Utc::now().timestamp_millis());
                     }
                     rt.status.state = VpnState::Connected;
-                    rt.status.message = format!("Bağlandı ({ip})");
+                    rt.status.message = format!("{ip}");
                     rt.status.clone()
                 };
                 self.persist_discovered_gateways_if_needed();
@@ -1129,7 +1156,7 @@ impl OpenConnectDesktopBackend {
                 }
                 rt.status.state = VpnState::Connected;
                 if rt.status.assigned_ip.is_empty() {
-                    rt.status.message = "Bağlandı (ESP)".to_string();
+                    rt.status.message = "ESP (UDP)".to_string();
                 }
                 rt.status.clone()
             };
@@ -1165,7 +1192,7 @@ impl OpenConnectDesktopBackend {
                 } else {
                     rt.status.state = VpnState::Error;
                     rt.status.message =
-                        format!("Sanal ağ adaptörü açılamadı (Yönetici yetkisi gerekir): {line}");
+                        format!("Failed to open virtual network adapter (Administrator privileges required): {line}");
                     Some(rt.status.clone())
                 }
             };
@@ -1230,14 +1257,14 @@ impl OpenConnectDesktopBackend {
                         p,
                         pw,
                         s,
-                        "[GPClient Open] Önbellekteki gateway'e ulaşılamadı; Portal üzerinden güncel gateway listesi alınıyor...",
+                        "[GPClient Open] Cached gateway unreachable; refreshing gateway list from Portal...",
                     )
                 }
                 FallbackKind::DirectGatewayToPortal(p, pw, s) => (
                     p,
                     pw,
                     s,
-                    "[GPClient Open] Bu adres doğrudan gateway değil (Portal); otomatik olarak Portal modunda yeniden deneniyor...",
+                    "[GPClient Open] Endpoint is a Portal, not a direct gateway; retrying in Portal mode...",
                 ),
             };
             self.emit_log("WARN", warn_msg.to_string());
@@ -1281,7 +1308,7 @@ impl OpenConnectDesktopBackend {
                         rt.process = None;
                         rt.telemetry_running = false;
                         rt.status.state = VpnState::Connecting;
-                        rt.status.message = "Uyku sonrası VPN bağlantısı yenileniyor...".to_string();
+                        rt.status.message = "Recovering VPN connection after sleep...".to_string();
                         rt.status.latency_ms = None;
                         Some((p, pw, sets, rt.status.clone()))
                     } else {
@@ -1298,7 +1325,7 @@ impl OpenConnectDesktopBackend {
         if let Some((prof, pw, sets, snap)) = wake_recovery {
             self.emit_log(
                 "INFO",
-                "[GPClient Open] Sistem uykusundan sonra düşen tünel otomatik olarak yeniden kuruluyor...".to_string(),
+                "[GPClient Open] Automatically restoring tunnel dropped after system sleep...".to_string(),
             );
             self.emit_state(snap);
             let backend = Arc::clone(self);
@@ -1309,7 +1336,7 @@ impl OpenConnectDesktopBackend {
             return;
         }
 
-        self.emit_log("INFO", format!("[GPClient Open] Oturum sonlandı (kod: {exit_code})."));
+        self.emit_log("INFO", format!("[GPClient Open] Session ended (code: {exit_code})."));
         let (snap, session_entry) = {
             let mut rt = self.runtime.lock().unwrap();
             let recorded = rt.status.connected_at_epoch_ms.map(|start_ms| {
@@ -1379,7 +1406,7 @@ impl OpenConnectDesktopBackend {
             if rt.user_requested_disconnect || rt.status.state == VpnState::Disconnecting {
                 if rt.status.state != VpnState::Error {
                     rt.status.state = VpnState::Disconnected;
-                    rt.status.message = "Bağlantı kesildi.".to_string();
+                    rt.status.message = "".to_string();
                     rt.status.assigned_ip.clear();
                     rt.status.tunnel_protocol.clear();
                 }
@@ -1387,10 +1414,10 @@ impl OpenConnectDesktopBackend {
                 // Keep descriptive error
             } else if rt.status.state == VpnState::Connected {
                 rt.status.state = VpnState::Error;
-                rt.status.message = format!("VPN bağlantısı beklenmedik şekilde kesildi (kod: {exit_code}).");
+                rt.status.message = format!("VPN connection dropped unexpectedly (code: {exit_code}).");
             } else {
                 rt.status.state = VpnState::Error;
-                rt.status.message = format!("Bağlantı kurulamadı (kod: {exit_code}). Günlüğü kontrol edin.");
+                rt.status.message = format!("Connection failed (code: {exit_code}). Check logs for details.");
             }
 
             (rt.status.clone(), recorded)
@@ -1415,7 +1442,7 @@ impl OpenConnectDesktopBackend {
             rt.status.pending_saml_url = None;
             if rt.user_requested_disconnect {
                 rt.status.state = VpnState::Disconnected;
-                rt.status.message = "Bağlantı iptal edildi.".to_string();
+                rt.status.message = "Connection cancelled.".to_string();
                 rt.status.pending_sms_prompt = None;
                 rt.status.pending_gateways.clear();
                 Some(rt.status.clone())
@@ -1435,7 +1462,35 @@ impl OpenConnectDesktopBackend {
         }
     }
 
+    fn try_auto_generate_totp(&self) -> Option<String> {
+        let profile_id = {
+            let rt = self.runtime.lock().unwrap();
+            let recently_sent = rt
+                .last_auto_totp_at
+                .map(|t| t.elapsed() < Duration::from_secs(25))
+                .unwrap_or(false);
+            if recently_sent {
+                return None;
+            }
+            rt.original_portal_profile
+                .as_ref()
+                .or(rt.active_profile.as_ref())
+                .map(|p| p.id.clone())?
+        };
+        let secret = self.storage.get_totp_secret(&profile_id)?;
+        let code = crate::totp::generate_totp_now(&secret).ok()?;
+        self.runtime.lock().unwrap().last_auto_totp_at = Some(Instant::now());
+        self.emit_log(
+            "INFO",
+            "[GPClient Open] Auto-submitting RFC 6238 TOTP code.".to_string(),
+        );
+        Some(code)
+    }
+
     fn wait_for_native_sms(&self, prompt: &str) -> Option<String> {
+        if let Some(code) = self.try_auto_generate_totp() {
+            return Some(code);
+        }
         let (tx, rx) = mpsc::channel::<Option<String>>();
         let snap = {
             let mut rt = self.runtime.lock().unwrap();
@@ -1446,7 +1501,7 @@ impl OpenConnectDesktopBackend {
             rt.sms_prompt_active = true;
             rt.sms_submitted = false;
             rt.status.state = VpnState::WaitingForSms;
-            rt.status.message = "SMS / OTP doğrulama kodu bekleniyor.".to_string();
+            rt.status.message = "Waiting for SMS / OTP code.".to_string();
             rt.status.pending_sms_prompt = Some(prompt.to_string());
             rt.status.clone()
         };
@@ -1491,11 +1546,11 @@ impl OpenConnectDesktopBackend {
             }
             rt.native_saml_tx = Some(tx);
             rt.status.state = VpnState::WaitingForSaml;
-            rt.status.message = "Kurumsal SSO (SAML) girişi bekleniyor...".to_string();
+            rt.status.message = "Waiting for corporate SSO (SAML) sign-in...".to_string();
             rt.status.pending_saml_url = Some(login_url.to_string());
             rt.status.clone()
         };
-        self.emit_log("INFO", "[GPClient Open] SAML / SSO oturum penceresi açılıyor...".to_string());
+        self.emit_log("INFO", "[GPClient Open] Opening SAML / SSO sign-in window...".to_string());
         self.emit_state(snap);
         rx.recv().ok().flatten()
     }
@@ -1548,7 +1603,7 @@ impl OpenConnectDesktopBackend {
                     backend.emit_log(
                         "INFO",
                         format!(
-                            "[GPClient Open] Sistem uykudan uyandı (~{secs} sn); VPN tünel sağlığı denetleniyor..."
+                            "[GPClient Open] System resumed from sleep (~{secs}s); verifying VPN tunnel health..."
                         ),
                     );
                     if auto_wake_enabled {
@@ -1608,7 +1663,7 @@ impl OpenConnectDesktopBackend {
                             if let Some((prof, pw, sets)) = rec_opt {
                                 backend.emit_log(
                                     "INFO",
-                                    "[GPClient Open] Uyku sonrası VPN oturumu otomatik olarak yenileniyor..."
+                                    "[GPClient Open] Automatically reconnecting VPN session after sleep..."
                                         .to_string(),
                                 );
                                 let _ = backend.disconnect();
@@ -1689,7 +1744,7 @@ impl OpenConnectDesktopBackend {
     ) -> Result<(), String> {
         let oc_path = settings.openconnect_path.trim().to_string();
         if !Path::new(&oc_path).exists() && cfg!(windows) {
-            return Err(format!("openconnect.exe bulunamadı: {oc_path}"));
+            return Err(format!("openconnect.exe not found: {oc_path}"));
         }
 
         let script_override = self.maybe_prepare_custom_vpnc_script(portal_profile, settings);
@@ -1733,7 +1788,7 @@ impl OpenConnectDesktopBackend {
             rt.hip_submitted = false;
             rt.status = VpnStatusSnapshot {
                 state: VpnState::Connecting,
-                message: format!("{} ({}) tüneli kuruluyor...", gateway.name, gateway.host),
+                message: format!("Establishing tunnel to {} ({})...", gateway.name, gateway.host),
                 active_profile_id: Some(portal_profile.id.clone()),
                 active_server: gateway.host.clone(),
                 ..VpnStatusSnapshot::default()
@@ -1744,7 +1799,7 @@ impl OpenConnectDesktopBackend {
         self.emit_log(
             "INFO",
             format!(
-                "[GPClient Open] Tünel başlatılıyor: openconnect --protocol=gp --usergroup=gateway --cookie-on-stdin {}",
+                "[GPClient Open] Starting tunnel: openconnect --protocol=gp --usergroup=gateway --cookie-on-stdin {}",
                 gateway.host
             ),
         );
@@ -1796,7 +1851,7 @@ impl OpenConnectDesktopBackend {
     ) {
         let username = portal_profile.username.trim().to_string();
         if username.is_empty() {
-            self.fail_native_auth("Geçerli bir kullanıcı adı girin.".to_string());
+            self.fail_native_auth("Please enter a valid username.".to_string());
             return;
         }
 
@@ -1850,18 +1905,18 @@ impl OpenConnectDesktopBackend {
                     ) {
                         Ok(GpHttpOutcome::Ready(cookie)) => Some(Ok(cookie)),
                         Ok(GpHttpOutcome::MfaChallenge { .. }) => {
-                            Some(Err("Ek doğrulama istendi; lütfen tekrar deneyin.".to_string()))
+                            Some(Err("Additional verification required; please try again.".to_string()))
                         }
                         Ok(GpHttpOutcome::FallbackToOpenConnect(r)) => Some(Err(r)),
                         Ok(GpHttpOutcome::SamlRequired(_)) => {
-                            Some(Err("Gateway ek SAML doğrulaması istedi.".to_string()))
+                            Some(Err("Gateway requested additional SAML authentication.".to_string()))
                         }
                         Err(e) => Some(Err(e)),
                     }
                 }
                 Ok(GpHttpOutcome::FallbackToOpenConnect(r)) => Some(Err(r)),
                 Ok(GpHttpOutcome::SamlRequired(_)) => {
-                    Some(Err("Gateway SAML doğrulaması istedi.".to_string()))
+                    Some(Err("Gateway requires SAML authentication.".to_string()))
                 }
                 Err(e) => Some(Err(e)),
             }
@@ -1880,17 +1935,17 @@ impl OpenConnectDesktopBackend {
                 self.emit_log(
                     "INFO",
                     format!(
-                        "[GPClient Open] Önbellekteki {} gateway hazır; seçim bekleniyor (tek SMS).",
+                        "[GPClient Open] {} cached gateways ready; waiting for selection.",
                         cached.len()
                     ),
                 );
                 match self.wait_for_native_gateway(
                     &cached,
-                    "Önbellekteki GlobalProtect gateway'ini seçin (tek SMS).",
+                    "Select a cached GlobalProtect gateway.",
                 ) {
                     Some(g) => g,
                     None => {
-                        self.fail_native_auth("Bağlantı iptal edildi.".to_string());
+                        self.fail_native_auth("Connection cancelled.".to_string());
                         return;
                     }
                 }
@@ -1907,7 +1962,7 @@ impl OpenConnectDesktopBackend {
             self.emit_log(
                 "INFO",
                 format!(
-                    "[GPClient Open] Önbellekteki gateway kullanılıyor (tek SMS): {} ({})",
+                    "[GPClient Open] Using cached gateway: {} ({})",
                     chosen.name, chosen.host
                 ),
             );
@@ -1932,7 +1987,7 @@ impl OpenConnectDesktopBackend {
                                 Ok(GpHttpOutcome::Ready(jnlp_cookie)) => {
                                     self.emit_log(
                                         "INFO",
-                                        "[GPClient Open] Kayıtlı oturum çerezi ile gateway açıldı (ek SMS gerekmedi).".to_string(),
+                                        "[GPClient Open] Gateway authenticated with saved session cookie (no OTP needed).".to_string(),
                                     );
                                     if let Err(err) = self.start_tunnel_with_cookie(
                                         &portal_profile,
@@ -1955,7 +2010,7 @@ impl OpenConnectDesktopBackend {
                     // Otherwise authenticate directly on the cached gateway (1 SMS!)
                     match run_gateway_password_login(&client, &chosen, &identity, None) {
                         None => {
-                            self.fail_native_auth("Bağlantı iptal edildi.".to_string());
+                            self.fail_native_auth("Connection cancelled.".to_string());
                             return;
                         }
                         Some(Ok(jnlp_cookie)) => {
@@ -2024,7 +2079,7 @@ impl OpenConnectDesktopBackend {
                             }
                         }
                     }
-                    self.fail_native_auth("SAML gateway doğrulaması tamamlanamadı.".to_string());
+                    self.fail_native_auth("SAML gateway authentication did not complete.".to_string());
                     return;
                 }
                 Ok(GpHttpOutcome::MfaChallenge { .. }) => {}
@@ -2032,7 +2087,7 @@ impl OpenConnectDesktopBackend {
                     self.emit_log(
                         "WARN",
                         format!(
-                            "[GPClient Open] Önbellekteki gateway'e ulaşılamadı ({err}); Portal üzerinden güncel liste alınıyor..."
+                            "[GPClient Open] Cached gateway unreachable ({err}); querying Portal..."
                         ),
                     );
                     self.emit_gateways_cached(portal_profile.id.clone(), Vec::new(), None);
@@ -2047,7 +2102,7 @@ impl OpenConnectDesktopBackend {
         self.emit_log(
             "INFO",
             format!(
-                "[GPClient Open] GlobalProtect Portal bağlantısı başlatılıyor: {}",
+                "[GPClient Open] Connecting to GlobalProtect Portal: {}",
                 portal_profile.server
             ),
         );
@@ -2057,12 +2112,12 @@ impl OpenConnectDesktopBackend {
             Ok(GpHttpOutcome::SamlRequired(saml)) => {
                 if let Some(url) = saml.login_url {
                     let Some((saml_user, prelogin_cookie)) = self.wait_for_native_saml(&url) else {
-                        self.fail_native_auth("SAML girişi iptal edildi.".to_string());
+                        self.fail_native_auth("SAML sign-in cancelled.".to_string());
                         return;
                     };
                     (saml.region, Some((saml_user, prelogin_cookie)))
                 } else {
-                    self.emit_log("INFO", "[GPClient Open] SAML POST yanıtı OpenConnect'e aktarılıyor.".to_string());
+                    self.emit_log("INFO", "[GPClient Open] Handing off SAML POST flow to OpenConnect.".to_string());
                     self.runtime.lock().unwrap().native_auth_active = false;
                     let _ = self.start_process_internal(&portal_profile, password, &settings, force_portal_discovery, false, None, None);
                     return;
@@ -2121,7 +2176,7 @@ impl OpenConnectDesktopBackend {
             Ok(GpHttpOutcome::Ready(p)) => p,
             Ok(GpHttpOutcome::MfaChallenge { message, input_str }) => {
                 let Some(otp) = self.wait_for_native_sms(&message) else {
-                    self.fail_native_auth("Bağlantı iptal edildi.".to_string());
+                    self.fail_native_auth("Connection cancelled.".to_string());
                     return;
                 };
                 match gp_auth::portal_getconfig(
@@ -2135,7 +2190,7 @@ impl OpenConnectDesktopBackend {
                 ) {
                     Ok(GpHttpOutcome::Ready(p)) => p,
                     Ok(GpHttpOutcome::MfaChallenge { .. }) | Ok(GpHttpOutcome::SamlRequired(_)) => {
-                        self.fail_native_auth("Portal ikinci doğrulama istedi; lütfen tekrar deneyin.".to_string());
+                        self.fail_native_auth("Portal requested a second verification; please retry.".to_string());
                         return;
                     }
                     Ok(GpHttpOutcome::FallbackToOpenConnect(r)) => {
@@ -2151,7 +2206,7 @@ impl OpenConnectDesktopBackend {
                 }
             }
             Ok(GpHttpOutcome::SamlRequired(_)) => {
-                self.fail_native_auth("Portal ek SAML doğrulaması istedi.".to_string());
+                self.fail_native_auth("Portal requested additional SAML authentication.".to_string());
                 return;
             }
             Ok(GpHttpOutcome::FallbackToOpenConnect(r)) => {
@@ -2176,10 +2231,10 @@ impl OpenConnectDesktopBackend {
         self.emit_log(
             "INFO",
             format!(
-                "[GPClient Open] Portal yapılandırması alındı (sürüm: {}, {} gateway, override çerezi: {}).",
+                "[GPClient Open] Portal config received (version: {}, {} gateways, override cookie: {}).",
                 policy.portal_version.as_deref().unwrap_or(&identity.client_version),
                 policy.gateways.len(),
-                if has_override_cookie { "mevcut" } else { "yok" }
+                if has_override_cookie { "present" } else { "none" }
             ),
         );
 
@@ -2192,11 +2247,11 @@ impl OpenConnectDesktopBackend {
         let chosen = if settings.gateway_selection == "manual" && policy.gateways.len() > 1 {
             match self.wait_for_native_gateway(
                 &policy.gateways,
-                "Bağlanılacak GlobalProtect gateway'ini seçin.",
+                "Select a GlobalProtect gateway to connect.",
             ) {
                 Some(g) => g,
                 None => {
-                    self.fail_native_auth("Bağlantı iptal edildi.".to_string());
+                    self.fail_native_auth("Connection cancelled.".to_string());
                     return;
                 }
             }
@@ -2205,7 +2260,7 @@ impl OpenConnectDesktopBackend {
             self.emit_log(
                 "INFO",
                 format!(
-                    "[GPClient Open] Gateway otomatik seçildi: {} ({})",
+                    "[GPClient Open] Auto-selected gateway: {} ({})",
                     best.name, best.host
                 ),
             );
@@ -2249,7 +2304,7 @@ impl OpenConnectDesktopBackend {
             self.emit_log(
                 "INFO",
                 format!(
-                    "[GPClient Open] Portal override çerezi ile {} ({}) gateway'ine tek SMS ile giriş yapılıyor...",
+                    "[GPClient Open] Authenticating gateway {} ({}) using portal override cookie...",
                     chosen.name, chosen.host
                 ),
             );
@@ -2268,7 +2323,7 @@ impl OpenConnectDesktopBackend {
                 Ok(GpHttpOutcome::Ready(jnlp_cookie)) => {
                     self.emit_log(
                         "INFO",
-                        "[GPClient Open] Gateway oturumu portal override çereziyle tek SMS ile açıldı!".to_string(),
+                        "[GPClient Open] Gateway authenticated via portal override cookie (single OTP)!".to_string(),
                     );
                     if let Err(err) = self.start_tunnel_with_cookie(
                         &portal_profile,
@@ -2284,7 +2339,7 @@ impl OpenConnectDesktopBackend {
                 Ok(GpHttpOutcome::MfaChallenge { .. }) => {
                     self.emit_log(
                         "WARN",
-                        "[GPClient Open] Gateway override çerezine rağmen ek doğrulama istedi; standart gateway girişine geçiliyor.".to_string(),
+                        "[GPClient Open] Gateway requested additional auth despite override cookie; falling back to standard gateway login.".to_string(),
                     );
                 }
                 Ok(GpHttpOutcome::FallbackToOpenConnect(_))
@@ -2292,21 +2347,21 @@ impl OpenConnectDesktopBackend {
                 | Err(_) => {
                     self.emit_log(
                         "WARN",
-                        "[GPClient Open] Portal override çerezi gateway tarafından kabul edilmedi; standart gateway girişine geçiliyor.".to_string(),
+                        "[GPClient Open] Portal override cookie not accepted by gateway; falling back to standard gateway login.".to_string(),
                     );
                 }
             }
         } else {
             self.emit_log(
                 "INFO",
-                "[GPClient Open] Sunucu portal override çerezi döndürmedi; gateway doğrulamasına geçiliyor (sonraki bağlantılar önbellekten tek SMS olacak).".to_string(),
+                "[GPClient Open] Server did not issue a portal override cookie; continuing with gateway login (future connects will use cached gateway).".to_string(),
             );
         }
 
         // Gateway login attempt 2 (only if firewall did not issue / accept override cookie)
         match run_gateway_password_login(&gw_client, &chosen, &identity, policy.connect_method.as_deref()) {
             None => {
-                self.fail_native_auth("Bağlantı iptal edildi.".to_string());
+                self.fail_native_auth("Connection cancelled.".to_string());
             }
             Some(Ok(jnlp_cookie)) => {
                 if let Err(err) = self.start_tunnel_with_cookie(
@@ -2353,7 +2408,7 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
         settings: &AppSettings,
     ) -> Result<(), String> {
         if password.is_empty() {
-            return Err("Bağlanmak için şifre girmeniz gerekir.".to_string());
+            return Err("A password is required to connect.".to_string());
         }
 
         // For GlobalProtect Portal profiles, use native official-protocol Portal/Gateway auth
@@ -2365,12 +2420,13 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
                 if rt.native_auth_active
                     || rt.process.as_ref().map(|p| p.is_running()).unwrap_or(false)
                 {
-                    return Err("Zaten aktif bir VPN bağlantısı var.".to_string());
+                    return Err("A VPN connection is already active.".to_string());
                 }
                 rt.native_auth_active = true;
                 rt.native_sms_tx = None;
                 rt.native_gw_tx = None;
                 rt.native_saml_tx = None;
+                rt.last_auto_totp_at = None;
                 rt.user_requested_disconnect = false;
                 rt.pre_launch_cached_gateways.clear();
                 rt.original_portal_profile = Some(profile.clone());
@@ -2378,7 +2434,7 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
                 rt.active_settings = Some(settings.clone());
                 rt.status = VpnStatusSnapshot {
                     state: VpnState::Connecting,
-                    message: format!("{} sunucusuna bağlanılıyor...", profile.server),
+                    message: format!("Connecting to {}...", profile.server),
                     active_profile_id: Some(profile.id.clone()),
                     active_server: profile.server.clone(),
                     ..VpnStatusSnapshot::default()
@@ -2402,24 +2458,24 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
     fn submit_sms(&self, code: &str) -> Result<(), String> {
         let trimmed = code.trim();
         if trimmed.is_empty() {
-            return Err("SMS / OTP kodu boş olamaz.".to_string());
+            return Err("SMS / OTP code cannot be empty.".to_string());
         }
 
         let (native_tx, proc_opt, snap) = {
             let mut rt = self.runtime.lock().unwrap();
             if rt.status.state != VpnState::WaitingForSms {
-                return Err("Şu an bekleyen bir SMS / OTP doğrulaması yok.".to_string());
+                return Err("No pending SMS / OTP challenge.".to_string());
             }
             rt.sms_prompt_active = false;
             rt.sms_submitted = true;
             rt.sms_submitted_at = Some(Instant::now());
             rt.status.state = VpnState::VerifyingSms;
-            rt.status.message = "Kod doğrulanıyor...".to_string();
+            rt.status.message = "Verifying code...".to_string();
             rt.status.pending_sms_prompt = None;
             (rt.native_sms_tx.take(), rt.process.clone(), rt.status.clone())
         };
 
-        self.emit_log("INFO", "[GPClient Open] SMS / OTP kodu gönderildi.".to_string());
+        self.emit_log("INFO", "[GPClient Open] SMS / OTP code submitted.".to_string());
         self.emit_state(snap);
 
         if let Some(tx) = native_tx {
@@ -2435,16 +2491,16 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
     fn submit_saml(&self, prelogin_cookie: &str, username: Option<&str>) -> Result<(), String> {
         let trimmed = prelogin_cookie.trim();
         if trimmed.is_empty() {
-            return Err("SAML oturum çerezi boş olamaz.".to_string());
+            return Err("SAML session cookie cannot be empty.".to_string());
         }
         let (tx_opt, snap) = {
             let mut rt = self.runtime.lock().unwrap();
             rt.status.state = VpnState::Connecting;
-            rt.status.message = "SAML oturumu doğrulanıyor...".to_string();
+            rt.status.message = "Verifying SAML session...".to_string();
             rt.status.pending_saml_url = None;
             (rt.native_saml_tx.take(), rt.status.clone())
         };
-        self.emit_log("INFO", "[GPClient Open] SAML oturum çerezi alındı, devam ediliyor.".to_string());
+        self.emit_log("INFO", "[GPClient Open] SAML session cookie received.".to_string());
         self.emit_state(snap);
         if let Some(tx) = tx_opt {
             let _ = tx.send(Some((username.map(|s| s.to_string()), trimmed.to_string())));
@@ -2455,7 +2511,7 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
     fn select_gateway(&self, gateway_name: &str) -> Result<(), String> {
         let trimmed = gateway_name.trim();
         if trimmed.is_empty() {
-            return Err("Gateway adı boş olamaz.".to_string());
+            return Err("Gateway name cannot be empty.".to_string());
         }
 
         // Case 0: Native GlobalProtect manual gateway selection channel
@@ -2465,7 +2521,7 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
                 rt.gateway_prompt_active = false;
                 rt.selected_gateway_name = Some(trimmed.to_string());
                 rt.status.state = VpnState::Connecting;
-                rt.status.message = format!("{trimmed} gateway'ine bağlanılıyor...");
+                rt.status.message = format!("Connecting to gateway {trimmed}...");
                 rt.status.pending_gateways.clear();
                 Some((tx, rt.status.clone()))
             } else {
@@ -2474,7 +2530,7 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
         };
 
         if let Some((tx, snap)) = native_gw {
-            self.emit_log("INFO", format!("[GPClient Open] Seçilen gateway: {trimmed}"));
+            self.emit_log("INFO", format!("[GPClient Open] Selected gateway: {trimmed}"));
             self.emit_state(snap);
             let _ = tx.send(Some(trimmed.to_string()));
             return Ok(());
@@ -2507,7 +2563,7 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
             self.emit_log(
                 "INFO",
                 format!(
-                    "[GPClient Open] Önbellekteki gateway seçildi (tek SMS): {} ({})",
+                    "[GPClient Open] Selected cached gateway: {} ({})",
                     chosen.name, chosen.host
                 ),
             );
@@ -2539,12 +2595,12 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
             rt.sms_prompt_active = false;
 
             rt.status.state = VpnState::Connecting;
-            rt.status.message = format!("{trimmed} gateway'ine bağlanılıyor...");
+            rt.status.message = format!("Connecting to gateway {trimmed}...");
             rt.status.pending_gateways.clear();
             (rt.process.clone(), rt.status.clone())
         };
 
-        self.emit_log("INFO", format!("[GPClient Open] Seçilen gateway gönderildi: {trimmed}"));
+        self.emit_log("INFO", format!("[GPClient Open] Sent selected gateway: {trimmed}"));
         self.emit_state(snap);
 
         if let Some(proc) = proc_opt {
@@ -2564,11 +2620,11 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
             rt.status.pending_cert_pin = None;
             if accept {
                 rt.status.state = VpnState::Connecting;
-                rt.status.message = "Sertifika onaylandı, giriş yapılıyor...".to_string();
+                rt.status.message = "Certificate approved; signing in...".to_string();
             } else {
                 rt.user_requested_disconnect = true;
                 rt.status.state = VpnState::Disconnecting;
-                rt.status.message = "Sertifika reddedildi, iptal ediliyor...".to_string();
+                rt.status.message = "Certificate rejected; cancelling...".to_string();
             }
             (rt.process.clone(), rt.status.clone())
         };
@@ -2601,11 +2657,11 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
             rt.status.latency_ms = None;
             if proc.as_ref().map(|p| p.is_running()).unwrap_or(false) {
                 rt.status.state = VpnState::Disconnecting;
-                rt.status.message = "Bağlantı güvenli şekilde kapatılıyor...".to_string();
+                rt.status.message = "Disconnecting cleanly...".to_string();
                 (sms_tx, gw_tx, saml_tx, proc, Some(rt.status.clone()))
             } else {
                 rt.status.state = VpnState::Disconnected;
-                rt.status.message = "Bağlı değil.".to_string();
+                rt.status.message = "".to_string();
                 (sms_tx, gw_tx, saml_tx, None, Some(rt.status.clone()))
             }
         };
@@ -2625,14 +2681,14 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
         }
 
         if let Some(proc) = proc_opt {
-            self.emit_log("INFO", "[GPClient Open] Temiz çıkış sinyali (Ctrl+C) gönderiliyor...".to_string());
+            self.emit_log("INFO", "[GPClient Open] Sending graceful disconnect signal (Ctrl+C)...".to_string());
             let clean = proc.stop_gracefully(4500);
             self.emit_log(
                 "INFO",
                 if clean {
-                    "[GPClient Open] Tünel ve ağ rotaları temiz kapatıldı.".to_string()
+                    "[GPClient Open] Tunnel and network routes closed cleanly.".to_string()
                 } else {
-                    "[GPClient Open] İşlem zaman aşımında sonlandırıldı.".to_string()
+                    "[GPClient Open] Process terminated after timeout.".to_string()
                 },
             );
         }
@@ -3022,6 +3078,8 @@ mod tests {
             auth_group: String::new(),
             username: "alice".into(),
             has_saved_password: true,
+            has_totp_secret: false,
+            pinned: false,
             server_cert_pin: String::new(),
             notes: String::new(),
             last_connected_at: None,
@@ -3055,6 +3113,8 @@ mod tests {
             auth_group: String::new(),
             username: "alice".into(),
             has_saved_password: false,
+            has_totp_secret: false,
+            pinned: false,
             server_cert_pin: String::new(),
             notes: String::new(),
             last_connected_at: None,
@@ -3079,6 +3139,8 @@ mod tests {
             auth_group: String::new(),
             username: "alice".into(),
             has_saved_password: true,
+            has_totp_secret: false,
+            pinned: false,
             server_cert_pin: "pin-sha256:PORTALPIN==".into(),
             notes: String::new(),
             last_connected_at: None,
@@ -3158,6 +3220,8 @@ mod tests {
             auth_group: String::new(),
             username: "alice".into(),
             has_saved_password: true,
+            has_totp_secret: false,
+            pinned: false,
             server_cert_pin: String::new(),
             notes: String::new(),
             last_connected_at: None,

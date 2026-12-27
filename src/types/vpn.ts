@@ -25,7 +25,7 @@ export interface GatewayOption {
   priority: number | null;
 }
 
-export type LanguageCode = "tr" | "en";
+export type LanguageCode = "en" | "de" | "es" | "fr" | "tr";
 export type ThemeMode = "light" | "system" | "dark";
 
 export interface VpnProfile {
@@ -37,6 +37,8 @@ export interface VpnProfile {
   authGroup: string;
   username: string;
   hasSavedPassword: boolean;
+  hasTotpSecret?: boolean;
+  pinned?: boolean;
   serverCertPin: string;
   notes: string;
   lastConnectedAt: string | null;
@@ -56,6 +58,8 @@ export interface SaveProfileInput {
   authGroup: string;
   username: string;
   password: string | null;
+  totpSecret?: string | null;
+  pinned?: boolean;
   serverCertPin: string;
   notes: string;
   customIncludeRoutes?: string[];
@@ -69,6 +73,7 @@ export interface AppSettings {
   systemTrayFlyout: boolean;
   atLogin: "dont_start" | "start_minimized" | "start_and_show";
   onManualLaunch: "show_main" | "minimized";
+  autoConnectOnLaunch?: boolean;
   desktopNotifications?: boolean;
   globalShortcutEnabled?: boolean;
   globalShortcut?: string;

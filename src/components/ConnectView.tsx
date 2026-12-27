@@ -18,6 +18,7 @@ import {
   IconPlus,
   IconQr,
   IconRefresh,
+  IconStar,
   IconStatusGlyph,
   IconTrash,
 } from "./Icons";
@@ -33,6 +34,7 @@ interface ConnectViewProps {
   setupHint?: string | null;
   dict: Dictionary;
   onSelectProfile: (id: string) => void;
+  onTogglePin: (id: string) => void;
   onAddProfile: () => void;
   onImportQr: () => void;
   onShareProfileQr: (profile: VpnProfile) => void;
@@ -85,6 +87,7 @@ export function ConnectView({
   setupHint = null,
   dict,
   onSelectProfile,
+  onTogglePin,
   onAddProfile,
   onImportQr,
   onShareProfileQr,
@@ -121,13 +124,15 @@ export function ConnectView({
 
   const filteredProfiles = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return profiles;
-    return profiles.filter(
-      (p) =>
-        p.name.toLowerCase().includes(q) ||
-        p.server.toLowerCase().includes(q) ||
-        p.username.toLowerCase().includes(q)
-    );
+    const list = !q
+      ? profiles
+      : profiles.filter(
+          (p) =>
+            p.name.toLowerCase().includes(q) ||
+            p.server.toLowerCase().includes(q) ||
+            p.username.toLowerCase().includes(q)
+        );
+    return [...list].sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
   }, [profiles, search]);
 
   useEffect(() => {
@@ -628,6 +633,9 @@ export function ConnectView({
                       ) : (
                         <span className="tag">{dict.connect.noPasswordBadge}</span>
                       )}
+                      {prof.hasTotpSecret && (
+                        <span className="tag saved">{dict.connect.totpBadge}</span>
+                      )}
                     </span>
                     <span className="profile-meta-row">
                       <span className="profile-meta">{prof.server}</span>
@@ -636,6 +644,16 @@ export function ConnectView({
                   </button>
 
                   <div className="profile-actions">
+                    <button
+                      type="button"
+                      className={`btn btn-ghost btn-icon ${prof.pinned ? "pin-active" : ""}`}
+                      aria-label={`${prof.pinned ? dict.connect.unpinProfileLabel : dict.connect.pinProfileLabel} ${prof.name}`}
+                      aria-pressed={Boolean(prof.pinned)}
+                      title={prof.pinned ? dict.connect.unpinProfileLabel : dict.connect.pinProfileLabel}
+                      onClick={() => onTogglePin(prof.id)}
+                    >
+                      <IconStar filled={Boolean(prof.pinned)} />
+                    </button>
                     <button
                       type="button"
                       className="btn btn-ghost btn-icon"

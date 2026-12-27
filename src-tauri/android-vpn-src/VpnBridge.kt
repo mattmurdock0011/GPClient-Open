@@ -177,8 +177,13 @@ object VpnBridge {
     @JvmStatic
     fun getSystemLanguage(): String {
         return try {
-            val lang = java.util.Locale.getDefault().language.orEmpty()
-            if (lang.equals("tr", ignoreCase = true)) "tr" else "en"
+            when (java.util.Locale.getDefault().language.orEmpty().lowercase()) {
+                "tr" -> "tr"
+                "de" -> "de"
+                "es" -> "es"
+                "fr" -> "fr"
+                else -> "en"
+            }
         } catch (_: Throwable) {
             "en"
         }

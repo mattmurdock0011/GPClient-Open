@@ -107,7 +107,7 @@ pub fn build_auth_reply_xml(
 #[allow(dead_code)]
 pub fn parse_cstp_auth_xml(xml: &str) -> CstpAuthStep {
     let Ok(doc) = Document::parse(xml) else {
-        return CstpAuthStep::Failed("AnyConnect sunucu yanıtı çözümlenemedi.".to_string());
+        return CstpAuthStep::Failed("Failed to parse AnyConnect server response.".to_string());
     };
 
     if let Some(tok) = doc
@@ -136,14 +136,14 @@ pub fn parse_cstp_auth_xml(xml: &str) -> CstpAuthStep {
 
     let Some(auth) = auth_node else {
         return CstpAuthStep::Failed(
-            err_msg.unwrap_or_else(|| "AnyConnect kimlik doğrulaması başarısız oldu.".to_string()),
+            err_msg.unwrap_or_else(|| "AnyConnect authentication failed.".to_string()),
         );
     };
 
     let auth_id = auth.attribute("id").unwrap_or("");
     if auth_id.eq_ignore_ascii_case("failure") {
         return CstpAuthStep::Failed(
-            err_msg.unwrap_or_else(|| "AnyConnect kimlik bilgileri reddedildi.".to_string()),
+            err_msg.unwrap_or_else(|| "AnyConnect credentials were rejected.".to_string()),
         );
     }
 
@@ -225,7 +225,7 @@ pub fn parse_cstp_connect_headers(raw_headers: &str) -> Result<CstpTunnelConfig,
     let mut lines = raw_headers.lines();
     let status_line = lines.next().unwrap_or("");
     if !status_line.contains(" 200") {
-        return Err(format!("AnyConnect CSTP bağlantısı reddedildi: {status_line}"));
+        return Err(format!("AnyConnect CSTP connection rejected: {status_line}"));
     }
 
     let mut ip_address = String::new();
@@ -275,7 +275,7 @@ pub fn parse_cstp_connect_headers(raw_headers: &str) -> Result<CstpTunnelConfig,
     }
 
     if ip_address.is_empty() {
-        return Err("AnyConnect sunucusu VPN IP adresi (X-CSTP-Address) döndürmedi.".to_string());
+        return Err("AnyConnect server did not return a VPN IP address (X-CSTP-Address).".to_string());
     }
     if include_routes.is_empty() {
         include_routes.push("0.0.0.0/0".to_string());

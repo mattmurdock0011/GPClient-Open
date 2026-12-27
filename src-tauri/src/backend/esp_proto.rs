@@ -55,10 +55,10 @@ impl EspSession {
             EspEncAlgo::Aes256Cbc => 32,
         };
         if params.enc_key.len() < expected_key_len {
-            return Err("ESP şifreleme anahtarı eksik veya kısa.".to_string());
+            return Err("ESP encryption key is missing or too short.".to_string());
         }
         if params.hmac_key.is_empty() {
-            return Err("ESP HMAC anahtarı eksik.".to_string());
+            return Err("ESP HMAC key is missing.".to_string());
         }
         Ok(Self { params, out_seq: 0 })
     }
@@ -110,15 +110,15 @@ impl EspSession {
         match self.params.enc_algo {
             EspEncAlgo::Aes128Cbc => {
                 let enc = Aes128CbcEnc::new_from_slices(&self.params.enc_key[..16], &iv)
-                    .map_err(|_| "AES-128-CBC başlatılamadı".to_string())?;
+                    .map_err(|_| "Failed to initialize AES-128-CBC".to_string())?;
                 enc.encrypt_padded_mut::<NoPadding>(&mut buf[pt_start..pt_end], plain_len)
-                    .map_err(|_| "ESP AES-128 şifreleme hatası".to_string())?;
+                    .map_err(|_| "ESP AES-128 encryption failed".to_string())?;
             }
             EspEncAlgo::Aes256Cbc => {
                 let enc = Aes256CbcEnc::new_from_slices(&self.params.enc_key[..32], &iv)
-                    .map_err(|_| "AES-256-CBC başlatılamadı".to_string())?;
+                    .map_err(|_| "Failed to initialize AES-256-CBC".to_string())?;
                 enc.encrypt_padded_mut::<NoPadding>(&mut buf[pt_start..pt_end], plain_len)
-                    .map_err(|_| "ESP AES-256 şifreleme hatası".to_string())?;
+                    .map_err(|_| "ESP AES-256 encryption failed".to_string())?;
             }
         }
 
@@ -131,22 +131,22 @@ impl EspSession {
     pub fn decrypt_packet(&self, datagram: &[u8]) -> Result<(u8, Vec<u8>), String> {
         let min_len = 8 + IV_LEN + 16 + ICV_LEN;
         if datagram.len() < min_len {
-            return Err("ESP paketi çok kısa".to_string());
+            return Err("ESP packet is too short".to_string());
         }
         let spi = u32::from_be_bytes([datagram[0], datagram[1], datagram[2], datagram[3]]);
         if spi != self.params.s2c_spi {
-            return Err("ESP SPI eşleşmiyor".to_string());
+            return Err("ESP SPI mismatch".to_string());
         }
 
         let ct_end = datagram.len() - ICV_LEN;
         let ct_start = 8 + IV_LEN;
         if (ct_end - ct_start) % 16 != 0 {
-            return Err("ESP şifreli blok uzunluğu geçersiz".to_string());
+            return Err("Invalid ESP ciphertext block length".to_string());
         }
 
         let expected_icv = compute_icv(self.params.hmac_algo, &self.params.hmac_key, &datagram[..ct_end])?;
         if !ct_eq(&expected_icv, &datagram[ct_end..]) {
-            return Err("ESP HMAC doğrulaması başarısız".to_string());
+            return Err("ESP HMAC authentication failed".to_string());
         }
 
         let iv = &datagram[8..ct_start];
@@ -155,22 +155,22 @@ impl EspSession {
         match self.params.enc_algo {
             EspEncAlgo::Aes128Cbc => {
                 let dec = Aes128CbcDec::new_from_slices(&self.params.enc_key[..16], iv)
-                    .map_err(|_| "AES-128-CBC çözücü başlatılamadı".to_string())?;
+                    .map_err(|_| "Failed to initialize AES-128-CBC decoder".to_string())?;
                 dec.decrypt_padded_mut::<NoPadding>(&mut plain)
-                    .map_err(|_| "ESP AES-128 çözme hatası".to_string())?;
+                    .map_err(|_| "ESP AES-128 decryption failed".to_string())?;
             }
             EspEncAlgo::Aes256Cbc => {
                 let dec = Aes256CbcDec::new_from_slices(&self.params.enc_key[..32], iv)
-                    .map_err(|_| "AES-256-CBC çözücü başlatılamadı".to_string())?;
+                    .map_err(|_| "Failed to initialize AES-256-CBC decoder".to_string())?;
                 dec.decrypt_padded_mut::<NoPadding>(&mut plain)
-                    .map_err(|_| "ESP AES-256 çözme hatası".to_string())?;
+                    .map_err(|_| "ESP AES-256 decryption failed".to_string())?;
             }
         }
 
         let pad_len = plain[plain.len() - 2] as usize;
         let next_hdr = plain[plain.len() - 1];
         if pad_len + 2 > plain.len() {
-            return Err("ESP dolgu uzunluğu geçersiz".to_string());
+            return Err("Invalid ESP padding length".to_string());
         }
         let payload_len = plain.len() - pad_len - 2;
         plain.truncate(payload_len);
@@ -183,14 +183,14 @@ fn compute_icv(algo: EspHmacAlgo, key: &[u8], data: &[u8]) -> Result<[u8; ICV_LE
     match algo {
         EspHmacAlgo::Sha1 => {
             let mut mac = <HmacSha1 as Mac>::new_from_slice(key)
-                .map_err(|_| "HMAC-SHA1 anahtar hatası".to_string())?;
+                .map_err(|_| "Invalid HMAC-SHA1 key".to_string())?;
             mac.update(data);
             let res = mac.finalize().into_bytes();
             out.copy_from_slice(&res[..ICV_LEN]);
         }
         EspHmacAlgo::Sha256 => {
             let mut mac = <HmacSha256 as Mac>::new_from_slice(key)
-                .map_err(|_| "HMAC-SHA256 anahtar hatası".to_string())?;
+                .map_err(|_| "Invalid HMAC-SHA256 key".to_string())?;
             mac.update(data);
             let res = mac.finalize().into_bytes();
             out.copy_from_slice(&res[..ICV_LEN]);

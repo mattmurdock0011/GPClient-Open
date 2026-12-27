@@ -16,9 +16,12 @@ import type {
 export function detectDefaultUiLanguage(): LanguageCode {
   if (typeof window !== "undefined") {
     const q = new URLSearchParams(window.location.search).get("lang")?.toLowerCase();
-    if (q === "tr" || q === "en") return q;
+    if (q === "en" || q === "de" || q === "es" || q === "fr" || q === "tr") return q;
     const navLang = (navigator.language || "en").toLowerCase();
     if (navLang.startsWith("tr")) return "tr";
+    if (navLang.startsWith("de")) return "de";
+    if (navLang.startsWith("es")) return "es";
+    if (navLang.startsWith("fr")) return "fr";
   }
   return "en";
 }
@@ -44,6 +47,7 @@ const previewSettings: AppSettings = {
   systemTrayFlyout: false,
   atLogin: "dont_start",
   onManualLaunch: "show_main",
+  autoConnectOnLaunch: false,
   desktopNotifications: true,
   globalShortcutEnabled: true,
   globalShortcut: "CommandOrControl+Alt+V",
@@ -99,6 +103,8 @@ let previewStore: PersistedStore = {
       authGroup: "",
       username: "user@example.com",
       hasSavedPassword: true,
+      hasTotpSecret: true,
+      pinned: true,
       serverCertPin: "",
       notes: "GlobalProtect Gateway • SMS 2FA",
       lastConnectedAt: null,
@@ -209,7 +215,7 @@ export const vpnApi = {
       {
         os: "windows",
         arch: "x86_64",
-        appVersion: "1.3.0",
+        appVersion: "1.3.1",
         openconnectPath: "C:\\Program Files\\OpenConnect\\openconnect.exe",
         openconnectAvailable: true,
         openconnectVersion: "OpenConnect version v9.12 (Browser Preview)",
@@ -243,6 +249,11 @@ export const vpnApi = {
       authGroup: input.authGroup.trim(),
       username: input.username.trim(),
       hasSavedPassword,
+      hasTotpSecret:
+        input.totpSecret === undefined || input.totpSecret === null
+          ? Boolean(existing?.hasTotpSecret)
+          : input.totpSecret.trim().length > 0,
+      pinned: input.pinned ?? Boolean(existing?.pinned),
       serverCertPin: input.serverCertPin.trim(),
       notes: input.notes.trim(),
       lastConnectedAt: existing?.lastConnectedAt ?? null,
@@ -278,12 +289,30 @@ export const vpnApi = {
     return structuredClone(previewStore);
   },
 
+  async toggleProfilePin(profileId: string): Promise<PersistedStore> {
+    if (isTauriRuntime()) {
+      return invokeTauri("toggle_profile_pin", { profileId });
+    }
+    const p = previewStore.profiles.find((x) => x.id === profileId);
+    if (p) p.pinned = !p.pinned;
+    return structuredClone(previewStore);
+  },
+
   async clearProfilePassword(profileId: string): Promise<PersistedStore> {
     if (isTauriRuntime()) {
       return invokeTauri("clear_profile_password", { profileId });
     }
     const p = previewStore.profiles.find((x) => x.id === profileId);
     if (p) p.hasSavedPassword = false;
+    return structuredClone(previewStore);
+  },
+
+  async clearProfileTotp(profileId: string): Promise<PersistedStore> {
+    if (isTauriRuntime()) {
+      return invokeTauri("clear_profile_totp", { profileId });
+    }
+    const p = previewStore.profiles.find((x) => x.id === profileId);
+    if (p) p.hasTotpSecret = false;
     return structuredClone(previewStore);
   },
 
@@ -443,7 +472,7 @@ export const vpnApi = {
       osName: "windows",
       hostName: "DESKTOP-LOCAL",
       architecture: "x86_64",
-      xmlPreview: `<?xml version="1.0" encoding="UTF-8"?>\n<hip-report name="hip-report">\n  <host-info>\n    <os>windows</os>\n    <arch>x86_64</arch>\n    <client-version>GPClient Open 1.3.0</client-version>\n  </host-info>\n</hip-report>`,
+      xmlPreview: `<?xml version="1.0" encoding="UTF-8"?>\n<hip-report name="hip-report">\n  <host-info>\n    <os>windows</os>\n    <arch>x86_64</arch>\n    <client-version>GPClient Open 1.3.1</client-version>\n  </host-info>\n</hip-report>`,
     };
   },
 
@@ -460,7 +489,7 @@ export const vpnApi = {
     return {
       os: "windows",
       arch: "x86_64",
-      appVersion: "1.3.0",
+      appVersion: "1.3.1",
       openconnectPath: "C:\\Program Files\\OpenConnect\\openconnect.exe",
       openconnectAvailable: true,
       openconnectVersion: "OpenConnect version v9.12 (Browser Preview)",
@@ -476,8 +505,8 @@ export const vpnApi = {
     }
     return {
       updateAvailable: false,
-      currentVersion: "1.3.0",
-      latestVersion: "1.3.0",
+      currentVersion: "1.3.1",
+      latestVersion: "1.3.1",
       releaseUrl: "https://github.com/mattmurdock0011/GPClient-Open/releases/latest",
       publishedAt: null,
       releaseNotes: "",

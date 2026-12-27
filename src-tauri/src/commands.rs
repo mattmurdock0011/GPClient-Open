@@ -86,11 +86,39 @@ pub fn set_active_profile(
 }
 
 #[tauri::command]
+pub fn toggle_profile_pin(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<PersistedStore, String> {
+    let mut store = state.store.lock().unwrap();
+    state.storage.toggle_profile_pin(&mut store, &profile_id)?;
+    let cloned = store.clone();
+    drop(store);
+    #[cfg(desktop)]
+    crate::refresh_desktop_tray(&app);
+    #[cfg(not(desktop))]
+    let _ = app;
+    Ok(cloned)
+}
+
+#[tauri::command]
 pub fn clear_profile_password(state: State<'_, AppState>, profile_id: String) -> Result<PersistedStore, String> {
     let mut store = state.store.lock().unwrap();
     state.storage.delete_password(&profile_id)?;
     if let Some(p) = store.profiles.iter_mut().find(|p| p.id == profile_id) {
         p.has_saved_password = false;
+    }
+    state.storage.save_store(&store)?;
+    Ok(store.clone())
+}
+
+#[tauri::command]
+pub fn clear_profile_totp(state: State<'_, AppState>, profile_id: String) -> Result<PersistedStore, String> {
+    let mut store = state.store.lock().unwrap();
+    state.storage.delete_totp_secret(&profile_id)?;
+    if let Some(p) = store.profiles.iter_mut().find(|p| p.id == profile_id) {
+        p.has_totp_secret = false;
     }
     state.storage.save_store(&store)?;
     Ok(store.clone())
@@ -164,7 +192,7 @@ pub fn connect_vpn(
             .profiles
             .iter_mut()
             .find(|p| p.id == profile_id)
-            .ok_or_else(|| "Seçili VPN profili bulunamadı.".to_string())?;
+            .ok_or_else(|| "Selected VPN profile was not found.".to_string())?;
         p.last_connected_at = Some(Utc::now().to_rfc3339());
         let p_clone: VpnProfile = p.clone();
         let s_clone = store.settings.clone();
@@ -187,7 +215,7 @@ pub fn connect_vpn(
         _ => state
             .storage
             .get_password(&profile.id)
-            .ok_or_else(|| "Bu profil için kayıtlı şifre yok. Lütfen şifrenizi girin.".to_string())?,
+            .ok_or_else(|| "No saved password for this profile. Please enter your password.".to_string())?,
     };
 
     state.backend.connect(&profile, password, &settings)
@@ -280,7 +308,7 @@ pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
     let current = env!("CARGO_PKG_VERSION").to_string();
     tauri::async_runtime::spawn_blocking(move || gp_auth::check_github_latest_release(&current))
         .await
-        .map_err(|e| format!("Güncelleme denetimi başarısız: {e}"))?
+        .map_err(|e| format!("Update check failed: {e}"))?
 }
 
 #[tauri::command]
@@ -323,7 +351,7 @@ pub async fn authenticate_biometric(title: String, subtitle: String) -> Result<b
             crate::backend::gpst_android::jni_authenticate_biometric(&title, &subtitle)
         })
         .await
-        .map_err(|e| format!("Biyometrik doğrulama hatası: {e}"))
+        .map_err(|e| format!("Biometric authentication failed: {e}"))
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -349,7 +377,7 @@ pub fn open_system_vpn_settings() -> Result<(), String> {
         Command::new("cmd.exe")
             .args(["/C", "start", "", "ms-settings:network-vpn"])
             .spawn()
-            .map_err(|e| format!("VPN ayarları açılamadı: {e}"))?;
+            .map_err(|e| format!("Failed to open system VPN settings: {e}"))?;
         Ok(())
     }
     #[cfg(not(any(target_os = "android", windows)))]
@@ -489,14 +517,14 @@ pub async fn download_and_launch_update(
     expected_sha256: Option<String>,
 ) -> Result<String, String> {
     if !url.starts_with("https://github.com/mattmurdock0011/GPClient-Open/releases/download/") {
-        return Err("Yalnızca resmi GPClient Open GitHub Release dosyaları indirilebilir.".to_string());
+        return Err("Only official GPClient Open GitHub Release assets can be downloaded.".to_string());
     }
     let safe_name: String = filename
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         .collect();
     if safe_name.is_empty() {
-        return Err("Geçersiz güncelleme dosya adı.".to_string());
+        return Err("Invalid update asset filename.".to_string());
     }
 
     tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
@@ -515,9 +543,9 @@ pub async fn download_and_launch_update(
         let mut resp = client
             .get(&url)
             .send()
-            .map_err(|e| format!("Güncelleme indirilemedi: {e}"))?;
+            .map_err(|e| format!("Update download failed: {e}"))?;
         if !resp.status().is_success() {
-            return Err(format!("Güncelleme indirme hatası (HTTP {}).", resp.status().as_u16()));
+            return Err(format!("Update download error (HTTP {}).", resp.status().as_u16()));
         }
 
         let total = resp.content_length().unwrap_or(0);
@@ -532,7 +560,7 @@ pub async fn download_and_launch_update(
         let mut last_pct: u8 = 255;
 
         loop {
-            let n = resp.read(&mut buf).map_err(|e| format!("İndirme okuma hatası: {e}"))?;
+            let n = resp.read(&mut buf).map_err(|e| format!("Download read error: {e}"))?;
             if n == 0 {
                 break;
             }
@@ -578,7 +606,7 @@ pub async fn download_and_launch_update(
             let actual: String = digest.iter().map(|b| format!("{b:02x}")).collect();
             if actual != expected {
                 let _ = std::fs::remove_file(&dest);
-                return Err("İndirilen dosyanın SHA-256 bütünlük doğrulaması başarısız oldu.".to_string());
+                return Err("SHA-256 integrity verification failed for downloaded update.".to_string());
             }
         }
 
@@ -597,14 +625,14 @@ pub async fn download_and_launch_update(
             Command::new("cmd.exe")
                 .args(["/C", "start", "", &dest.to_string_lossy()])
                 .spawn()
-                .map_err(|e| format!("Kurulum başlatılamadı: {e}"))?;
+                .map_err(|e| format!("Failed to launch installer: {e}"))?;
         }
         #[cfg(target_os = "macos")]
         {
             Command::new("open")
                 .arg(&dest)
                 .spawn()
-                .map_err(|e| format!("Paket açılamadı: {e}"))?;
+                .map_err(|e| format!("Failed to open update package: {e}"))?;
         }
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios"))))]
         {
@@ -624,7 +652,7 @@ pub async fn download_and_launch_update(
         Ok(dest.to_string_lossy().to_string())
     })
     .await
-    .map_err(|e| format!("Güncelleme görevi başarısız: {e}"))?
+    .map_err(|e| format!("Update task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -642,10 +670,10 @@ pub fn launch_openconnect_setup() -> Result<String, String> {
                 .args([
                     "-NoExit",
                     "-Command",
-                    "Write-Host 'GPClient Open — OpenConnect kurulumu başlatılıyor...' -ForegroundColor Cyan; choco install openconnect -y; Write-Host 'Kurulum tamamlandı. Uygulamada Yeniden Tara butonuna basın.' -ForegroundColor Green",
+                    "Write-Host 'GPClient Open — Installing OpenConnect...' -ForegroundColor Cyan; choco install openconnect -y; Write-Host 'Installation complete. Click Rescan in GPClient Open.' -ForegroundColor Green",
                 ])
                 .spawn()
-                .map_err(|e| format!("Kurulum terminali açılamadı: {e}"))?;
+                .map_err(|e| format!("Failed to open setup terminal: {e}"))?;
             return Ok("choco".to_string());
         }
 
@@ -742,7 +770,7 @@ fn probe_openconnect_version(path: &str) -> (bool, String) {
     #[cfg(not(target_os = "android"))]
     {
         if cfg!(windows) && !Path::new(path).exists() {
-            return (false, "Kurulu değil".to_string());
+            return (false, "Not installed".to_string());
         }
         match Command::new(path).arg("--version").output() {
             Ok(out) => {
@@ -750,7 +778,7 @@ fn probe_openconnect_version(path: &str) -> (bool, String) {
                 let first = text.lines().next().unwrap_or("OpenConnect").trim().to_string();
                 (true, first)
             }
-            Err(_) => (false, "Bulunamadı".to_string()),
+            Err(_) => (false, "Not found".to_string()),
         }
     }
 }

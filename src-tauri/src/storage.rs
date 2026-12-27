@@ -62,6 +62,7 @@ impl StorageManager {
                 }
                 for p in &mut parsed.profiles {
                     p.has_saved_password = self.has_password(&p.id);
+                    p.has_totp_secret = self.has_totp_secret(&p.id);
                 }
                 return parsed;
             }
@@ -88,10 +89,10 @@ impl StorageManager {
         let name = input.name.trim().to_string();
         let server = input.server.trim().to_string();
         if name.is_empty() {
-            return Err("Profil adı boş olamaz.".to_string());
+            return Err("Profile name cannot be empty.".to_string());
         }
         if server.is_empty() {
-            return Err("Sunucu adresi boş olamaz.".to_string());
+            return Err("Server address cannot be empty.".to_string());
         }
 
         let id = input
@@ -107,9 +108,23 @@ impl StorageManager {
             }
         }
 
+        if let Some(totp_raw) = input.totp_secret {
+            let trimmed = totp_raw.trim();
+            if trimmed.is_empty() {
+                let _ = self.delete_totp_secret(&id);
+            } else {
+                let normalized = crate::totp::normalize_totp_secret(trimmed)?;
+                self.set_totp_secret(&id, &normalized)?;
+            }
+        }
+
         let has_saved = self.has_password(&id);
+        let has_totp = self.has_totp_secret(&id);
         let existing_profile = store.profiles.iter().find(|p| p.id == id);
         let existing_last = existing_profile.and_then(|p| p.last_connected_at.clone());
+        let pinned = input
+            .pinned
+            .unwrap_or_else(|| existing_profile.map(|p| p.pinned).unwrap_or(false));
         let same_endpoint = existing_profile
             .map(|p| p.server.eq_ignore_ascii_case(&server) && p.protocol == input.protocol)
             .unwrap_or(false);
@@ -146,6 +161,8 @@ impl StorageManager {
                 String::new()
             },
             has_saved_password: has_saved,
+            has_totp_secret: has_totp,
+            pinned,
             server_cert_pin: input.server_cert_pin.trim().to_string(),
             notes: input.notes.trim().to_string(),
             last_connected_at: existing_last,
@@ -173,11 +190,20 @@ impl StorageManager {
     pub fn delete_profile(&self, store: &mut PersistedStore, profile_id: &str) -> Result<(), String> {
         let _ = self.delete_password(profile_id);
         let _ = self.delete_portal_cookie(profile_id);
+        let _ = self.delete_totp_secret(profile_id);
         store.profiles.retain(|p| p.id != profile_id);
         if store.active_profile_id.as_deref() == Some(profile_id) {
             store.active_profile_id = store.profiles.first().map(|p| p.id.clone());
         }
         self.save_store(store)
+    }
+
+    pub fn toggle_profile_pin(&self, store: &mut PersistedStore, profile_id: &str) -> Result<(), String> {
+        if let Some(p) = store.profiles.iter_mut().find(|p| p.id == profile_id) {
+            p.pinned = !p.pinned;
+            self.save_store(store)?;
+        }
+        Ok(())
     }
 
     pub fn update_profile_cached_gateways(
@@ -268,6 +294,35 @@ impl StorageManager {
         }
     }
 
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn set_totp_secret(&self, profile_id: &str, secret: &str) -> Result<(), String> {
+        let key = format!("{profile_id}:totp_secret");
+        let entry = Entry::new(KEYRING_SERVICE, &key).map_err(|e| e.to_string())?;
+        entry.set_password(secret).map_err(|e| e.to_string())
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn get_totp_secret(&self, profile_id: &str) -> Option<String> {
+        let key = format!("{profile_id}:totp_secret");
+        let entry = Entry::new(KEYRING_SERVICE, &key).ok()?;
+        entry.get_password().ok().filter(|s| !s.is_empty())
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn has_totp_secret(&self, profile_id: &str) -> bool {
+        self.get_totp_secret(profile_id).is_some()
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn delete_totp_secret(&self, profile_id: &str) -> Result<(), String> {
+        let key = format!("{profile_id}:totp_secret");
+        let entry = Entry::new(KEYRING_SERVICE, &key).map_err(|e| e.to_string())?;
+        match entry.delete_credential() {
+            Ok(_) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     // Mobile hardware-backed AndroidKeyStore AES-256-GCM vault (transparent migration from FBE JSON)
     #[cfg(any(target_os = "android", target_os = "ios"))]
     fn mobile_vault_path(&self) -> PathBuf {
@@ -345,6 +400,33 @@ impl StorageManager {
     pub fn delete_portal_cookie(&self, profile_id: &str) -> Result<(), String> {
         let mut map = self.load_mobile_vault();
         map.remove(&format!("{profile_id}:gp_portal_cookie"));
+        self.save_mobile_vault(&map)
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn set_totp_secret(&self, profile_id: &str, secret: &str) -> Result<(), String> {
+        let mut map = self.load_mobile_vault();
+        map.insert(format!("{profile_id}:totp_secret"), secret.to_string());
+        self.save_mobile_vault(&map)
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn get_totp_secret(&self, profile_id: &str) -> Option<String> {
+        self.load_mobile_vault()
+            .get(&format!("{profile_id}:totp_secret"))
+            .cloned()
+            .filter(|s| !s.is_empty())
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn has_totp_secret(&self, profile_id: &str) -> bool {
+        self.get_totp_secret(profile_id).is_some()
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn delete_totp_secret(&self, profile_id: &str) -> Result<(), String> {
+        let mut map = self.load_mobile_vault();
+        map.remove(&format!("{profile_id}:totp_secret"));
         self.save_mobile_vault(&map)
     }
 

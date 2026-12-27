@@ -50,6 +50,10 @@ pub struct VpnProfile {
     #[serde(default)]
     pub has_saved_password: bool,
     #[serde(default)]
+    pub has_totp_secret: bool,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
     pub server_cert_pin: String,
     #[serde(default)]
     pub notes: String,
@@ -79,6 +83,11 @@ pub struct SaveProfileInput {
     pub username: String,
     /// Some("") clears password, Some("secret") updates password, None leaves existing password untouched
     pub password: Option<String>,
+    /// Some("") clears TOTP secret, Some("BASE32") updates TOTP secret, None leaves existing untouched
+    #[serde(default)]
+    pub totp_secret: Option<String>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
     pub server_cert_pin: String,
     pub notes: String,
     #[serde(default)]
@@ -94,10 +103,12 @@ pub struct SaveProfileInput {
 pub struct AppSettings {
     // General
     pub theme: String,              // "light" | "system" | "dark"
-    pub language: String,           // "en" | "tr" (auto-detected from OS; "en" fallback globally)
+    pub language: String,           // "en" | "de" | "es" | "fr" | "tr" (auto-detected from OS; "en" fallback globally)
     pub system_tray_flyout: bool,
     pub at_login: String,           // "dont_start" | "start_minimized" | "start_and_show"
     pub on_manual_launch: String,   // "show_main" | "minimized"
+    #[serde(default)]
+    pub auto_connect_on_launch: bool,
     #[serde(default = "default_true")]
     pub desktop_notifications: bool,
     #[serde(default = "default_true")]
@@ -106,7 +117,9 @@ pub struct AppSettings {
     pub global_shortcut: String,
 
     // Connection
-    pub traffic_routing: String,    // "system_vpn" | "local_proxy"
+    #[serde(default = "default_traffic_routing")]
+    pub traffic_routing: String,    // legacy field kept for config compatibility
+    #[serde(default = "default_proxy_port")]
     pub local_proxy_port: u16,
     pub reported_os: String,        // "linux" | "win" | "mac"
     pub client_version: String,     // "" => default
@@ -184,6 +197,7 @@ impl Default for AppSettings {
             system_tray_flyout: false,
             at_login: "dont_start".to_string(),
             on_manual_launch: "show_main".to_string(),
+            auto_connect_on_launch: false,
             desktop_notifications: true,
             global_shortcut_enabled: true,
             global_shortcut: default_global_shortcut(),
@@ -439,18 +453,39 @@ fn default_global_shortcut() -> String {
     "CommandOrControl+Alt+V".to_string()
 }
 
-/// Detects the operating system UI language. Returns `"tr"` only when the OS
-/// locale is Turkish (`tr*`); defaults to `"en"` globally for all other locales.
+fn default_traffic_routing() -> String {
+    "system_vpn".to_string()
+}
+
+fn default_proxy_port() -> u16 {
+    1080
+}
+
+fn map_locale_to_supported(locale: &str) -> Option<String> {
+    let low = locale.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return None;
+    }
+    if low.starts_with("tr") {
+        Some("tr".to_string())
+    } else if low.starts_with("de") {
+        Some("de".to_string())
+    } else if low.starts_with("es") {
+        Some("es".to_string())
+    } else if low.starts_with("fr") {
+        Some("fr".to_string())
+    } else {
+        Some("en".to_string())
+    }
+}
+
+/// Detects the operating system UI language across supported locales
+/// (`en`, `de`, `es`, `fr`, `tr`), defaulting to `"en"` globally.
 pub fn detect_system_language() -> String {
     #[cfg(target_os = "android")]
     {
-        if crate::backend::gpst_android::jni_get_system_language()
-            .to_ascii_lowercase()
-            .starts_with("tr")
-        {
-            return "tr".to_string();
-        }
-        return "en".to_string();
+        return map_locale_to_supported(&crate::backend::gpst_android::jni_get_system_language())
+            .unwrap_or_else(|| "en".to_string());
     }
 
     #[cfg(windows)]
@@ -460,10 +495,9 @@ pub fn detect_system_language() -> String {
         let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
         if len > 1 {
             let locale = String::from_utf16_lossy(&buf[..(len as usize - 1)]);
-            if locale.to_ascii_lowercase().starts_with("tr") {
-                return "tr".to_string();
+            if let Some(code) = map_locale_to_supported(&locale) {
+                return code;
             }
-            return "en".to_string();
         }
     }
 
@@ -473,12 +507,9 @@ pub fn detect_system_language() -> String {
             .args(["read", "-g", "AppleLocale"])
             .output()
         {
-            let loc = String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase();
-            if loc.starts_with("tr") {
-                return "tr".to_string();
-            }
-            if !loc.is_empty() {
-                return "en".to_string();
+            let loc = String::from_utf8_lossy(&out.stdout);
+            if let Some(code) = map_locale_to_supported(&loc) {
+                return code;
             }
         }
     }
@@ -487,12 +518,8 @@ pub fn detect_system_language() -> String {
     {
         for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
             if let Ok(val) = std::env::var(key) {
-                let low = val.trim().to_ascii_lowercase();
-                if low.starts_with("tr") {
-                    return "tr".to_string();
-                }
-                if !low.is_empty() {
-                    return "en".to_string();
+                if let Some(code) = map_locale_to_supported(&val) {
+                    return code;
                 }
             }
         }

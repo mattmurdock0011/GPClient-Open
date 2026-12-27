@@ -149,7 +149,7 @@ pub fn build_android_rustls_config(ignore_cert_errors: bool) -> Result<rustls::C
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| format!("TLS protokol sürümü ayarlanamadı: {e}"))?;
+        .map_err(|e| format!("Failed to set minimum TLS version: {e}"))?;
 
     let mut cfg = if ignore_cert_errors {
         builder
@@ -174,7 +174,7 @@ pub fn build_http_client(identity: &GpClientIdentity, ignore_cert_errors: bool) 
         .timeout(Duration::from_secs(20))
         .danger_accept_invalid_certs(ignore_cert_errors)
         .build()
-        .map_err(|e| format!("HTTP istemcisi başlatılamadı: {e}"))
+        .map_err(|e| format!("Failed to initialize HTTP client: {e}"))
 }
 
 #[cfg(target_os = "android")]
@@ -185,7 +185,7 @@ pub fn build_http_client(identity: &GpClientIdentity, ignore_cert_errors: bool) 
         .timeout(Duration::from_secs(20))
         .tls_backend_preconfigured(tls_cfg)
         .build()
-        .map_err(|e| format!("Android HTTP istemcisi başlatılamadı: {e}"))
+        .map_err(|e| format!("Failed to initialize Android HTTP client: {e}"))
 }
 
 fn normalize_origin(host: &str) -> (String, String) {
@@ -257,20 +257,20 @@ pub fn prelogin(
         Err(e) => {
             if is_tls_or_cert_error(&e) {
                 return Ok(GpHttpOutcome::FallbackToOpenConnect(format!(
-                    "Sertifika doğrulaması OpenConnect onay akışına devrediliyor: {e}"
+                    "Delegating certificate verification to OpenConnect prompt: {e}"
                 )));
             }
-            return Err(format!("Prelogin isteği başarısız ({host}): {e}"));
+            return Err(format!("Prelogin request failed ({host}): {e}"));
         }
     };
 
     let status = resp.status();
     let body = resp.text().unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("Prelogin HTTP hatası ({}): {}", status.as_u16(), body.trim()));
+        return Err(format!("Prelogin HTTP error ({}): {}", status.as_u16(), body.trim()));
     }
 
-    let doc = Document::parse(&body).map_err(|e| format!("Prelogin XML çözümlenemedi: {e}"))?;
+    let doc = Document::parse(&body).map_err(|e| format!("Failed to parse prelogin XML: {e}"))?;
     let prelogin_status = find_descendant_text(&doc, "status").unwrap_or_default();
     if !prelogin_status.is_empty() && !prelogin_status.eq_ignore_ascii_case("success") {
         let msg = find_descendant_text(&doc, "msg").unwrap_or_else(|| prelogin_status.clone());
@@ -335,14 +335,14 @@ pub fn portal_getconfig_with_prelogin_cookie(
         .post(&url)
         .form(&form)
         .send()
-        .map_err(|e| format!("Portal SAML oturumu alınamadı: {e}"))?;
+        .map_err(|e| format!("Portal SAML session request failed: {e}"))?;
     let status = resp.status();
     let body = resp.text().unwrap_or_default();
     if status.as_u16() == 512 || status.as_u16() == 401 {
-        return Err("SAML oturum çerezi reddedildi veya süresi doldu.".to_string());
+        return Err("SAML session cookie was rejected or expired.".to_string());
     }
     if !status.is_success() {
-        return Err(format!("Portal SAML hatası (HTTP {}).", status.as_u16()));
+        return Err(format!("Portal SAML error (HTTP {}).", status.as_u16()));
     }
     if let Some(err_msg) = parse_gp_error(&body) {
         return Err(err_msg);
@@ -395,21 +395,21 @@ pub fn portal_getconfig(
         .post(&url)
         .form(&form)
         .send()
-        .map_err(|e| format!("Portal getconfig isteği başarısız: {e}"))?;
+        .map_err(|e| format!("Portal getconfig request failed: {e}"))?;
 
     let status = resp.status();
     let body = resp.text().unwrap_or_default();
 
     if status.as_u16() == 512 || status.as_u16() == 401 || status.as_u16() == 403 {
         let msg = if input_str.is_empty() {
-            "Kullanıcı adı veya şifre reddedildi (HTTP 512)."
+            "Username or password rejected (HTTP 512)."
         } else {
-            "SMS / OTP doğrulama kodu reddedildi veya süresi doldu (HTTP 512)."
+            "SMS / OTP verification code rejected or expired (HTTP 512)."
         };
         return Err(msg.to_string());
     }
     if !status.is_success() {
-        return Err(format!("Portal yapılandırması alınamadı (HTTP {}).", status.as_u16()));
+        return Err(format!("Failed to fetch portal configuration (HTTP {}).", status.as_u16()));
     }
 
     if let Some((message, next_input_str)) = parse_mfa_challenge(&body) {
@@ -532,26 +532,26 @@ pub fn gateway_login(
         .post(&url)
         .form(&form)
         .send()
-        .map_err(|e| format!("Gateway login isteği başarısız ({}): {e}", gateway.host))?;
+        .map_err(|e| format!("Gateway login request failed ({}): {e}", gateway.host))?;
 
     let status = resp.status();
     let body = resp.text().unwrap_or_default();
 
     if status.as_u16() == 512 || status.as_u16() == 401 || status.as_u16() == 403 {
         let msg = match auth {
-            GatewayLoginAuth::PortalCookie { .. } => "Portal override çerezi gateway tarafından kabul edilmedi (HTTP 512).",
+            GatewayLoginAuth::PortalCookie { .. } => "Portal override cookie not accepted by gateway (HTTP 512).",
             GatewayLoginAuth::Password { input_str, .. } if !input_str.is_empty() => {
-                "SMS / OTP doğrulama kodu reddedildi veya süresi doldu (HTTP 512)."
+                "SMS / OTP verification code rejected or expired (HTTP 512)."
             }
-            GatewayLoginAuth::Password { .. } => "Kullanıcı adı veya şifre reddedildi (HTTP 512).",
+            GatewayLoginAuth::Password { .. } => "Username or password rejected (HTTP 512).",
             GatewayLoginAuth::PreloginCookie { .. } => {
-                "SAML oturum çerezi gateway tarafından kabul edilmedi (HTTP 512)."
+                "SAML session cookie rejected by gateway (HTTP 512)."
             }
         };
         return Err(msg.to_string());
     }
     if !status.is_success() {
-        return Err(format!("Gateway oturumu açılamadı (HTTP {}).", status.as_u16()));
+        return Err(format!("Gateway authentication failed (HTTP {}).", status.as_u16()));
     }
 
     if let Some((message, next_input_str)) = parse_mfa_challenge(&body) {
@@ -659,7 +659,7 @@ fn extract_js_var(body: &str, key: &str) -> Option<String> {
 }
 
 pub fn parse_portal_policy_xml(xml: &str, region: &str) -> Result<PortalPolicyResult, String> {
-    let doc = Document::parse(xml).map_err(|e| format!("Portal XML çözümlenemedi: {e}"))?;
+    let doc = Document::parse(xml).map_err(|e| format!("Failed to parse portal XML: {e}"))?;
 
     let portal_version = find_descendant_text(&doc, "version").filter(|s| !s.trim().is_empty());
     let connect_method = find_descendant_text(&doc, "connect-method").filter(|s| !s.trim().is_empty());
@@ -726,7 +726,7 @@ pub fn parse_portal_policy_xml(xml: &str, region: &str) -> Result<PortalPolicyRe
     if gateways.is_empty() {
         let root_tag = doc.root_element().tag_name().name();
         return Err(format!(
-            "GlobalProtect portal yapılandırmasında dış gateway bulunamadı (kök etiket: <{root_tag}>)."
+            "No external gateway found in GlobalProtect portal config (root tag: <{root_tag}>)."
         ));
     }
 
@@ -742,24 +742,24 @@ pub fn parse_portal_policy_xml(xml: &str, region: &str) -> Result<PortalPolicyRe
 /// Parses GlobalProtect `<jnlp><application-desc><argument>...</argument>` into the exact
 /// query-string cookie consumed by `openconnect --protocol=gp --usergroup=gateway --cookie-on-stdin`.
 pub fn parse_jnlp_gateway_cookie(xml: &str, computer: &str) -> Result<String, String> {
-    let doc = Document::parse(xml).map_err(|e| format!("Gateway JNLP yanıtı çözümlenemedi: {e}"))?;
+    let doc = Document::parse(xml).map_err(|e| format!("Failed to parse gateway JNLP response: {e}"))?;
     let root = doc.root_element();
     if !root.has_tag_name("jnlp") {
         let err_msg = find_descendant_text(&doc, "msg")
             .or_else(|| find_descendant_text(&doc, "error"))
-            .unwrap_or_else(|| "Gateway geçerli bir oturum yanıtı döndürmedi.".to_string());
+            .unwrap_or_else(|| "Gateway did not return a valid session response.".to_string());
         return Err(err_msg);
     }
     if let Some(st) = root.attribute("status") {
         if !st.eq_ignore_ascii_case("success") {
-            return Err(format!("Gateway kimlik doğrulamayı reddetti (status={st})."));
+            return Err(format!("Gateway rejected authentication (status={st})."));
         }
     }
 
     let app_desc = root
         .children()
         .find(|n| n.has_tag_name("application-desc"))
-        .ok_or_else(|| "Gateway yanıtında application-desc eksik.".to_string())?;
+        .ok_or_else(|| "Gateway response missing application-desc.".to_string())?;
 
     let args: Vec<&str> = app_desc
         .children()
@@ -771,17 +771,17 @@ pub fn parse_jnlp_gateway_cookie(xml: &str, computer: &str) -> Result<String, St
     let push_arg = |pairs: &mut Vec<(&str, String)>, idx: usize, key: &'static str, required: bool| -> Result<(), String> {
         let raw = args.get(idx).copied().unwrap_or("");
         let decoded = decode(raw)
-            .map_err(|e| format!("Gateway argümanı ({key}) çözümlenemedi: {e}"))?
+            .map_err(|e| format!("Failed to decode gateway argument ({key}): {e}"))?
             .into_owned();
         let cleaned = decoded.trim().to_string();
         if cleaned.is_empty() || cleaned == "(null)" || cleaned == "-1" {
             if required {
-                return Err(format!("Gateway yanıtında zorunlu {key} alanı eksik."));
+                return Err(format!("Gateway response missing required field {key}."));
             }
             return Ok(());
         }
         if cleaned.chars().any(char::is_control) {
-            return Err(format!("Gateway argümanı ({key}) geçersiz karakter içeriyor."));
+            return Err(format!("Gateway argument ({key}) contains invalid characters."));
         }
         pairs.push((key, cleaned));
         Ok(())
@@ -842,12 +842,12 @@ pub fn gateway_getconfig(
         .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .body(body)
         .send()
-        .map_err(|e| format!("Gateway getconfig isteği başarısız: {e}"))?;
+        .map_err(|e| format!("Gateway getconfig request failed: {e}"))?;
 
     let status = resp.status();
     let text = resp.text().unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("Gateway yapılandırması alınamadı (HTTP {}).", status.as_u16()));
+        return Err(format!("Failed to fetch gateway configuration (HTTP {}).", status.as_u16()));
     }
     if let Some(err_msg) = parse_gp_error(&text) {
         return Err(err_msg);
@@ -869,11 +869,11 @@ pub fn gateway_logout(client: &Client, gateway_host: &str, jnlp_cookie: &str) {
 }
 
 pub fn parse_gateway_config_xml(xml: &str) -> Result<GatewayTunnelConfig, String> {
-    let doc = Document::parse(xml).map_err(|e| format!("Gateway yapılandırma XML hatası: {e}"))?;
+    let doc = Document::parse(xml).map_err(|e| format!("Gateway configuration XML error: {e}"))?;
 
     let ip_address = find_descendant_text_ci(&doc, "ip-address")
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Gateway yapılandırmasında VPN IP adresi (ip-address) bulunamadı.".to_string())?;
+        .ok_or_else(|| "Gateway configuration did not include a VPN IP address (ip-address).".to_string())?;
 
     let mtu = find_descendant_text_ci(&doc, "mtu")
         .and_then(|s| s.parse::<u32>().ok())
@@ -1089,7 +1089,7 @@ pub fn extract_tunnel_query_params(jnlp_cookie: &str) -> Result<String, String> 
         }
     }
     if parts.len() < 2 {
-        return Err("Oturum çerezinde user veya authcookie alanı eksik.".to_string());
+        return Err("Session cookie missing user or authcookie field.".to_string());
     }
     Ok(parts.join("&"))
 }
@@ -1458,7 +1458,7 @@ pub fn submit_hip_report_if_needed(
         .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .body(submit_body)
         .send()
-        .map_err(|e| format!("HIP raporu gönderilemedi: {e}"))?;
+        .map_err(|e| format!("Failed to submit HIP report: {e}"))?;
 
     let status = resp.status();
     let body_text = resp.text().unwrap_or_default();
@@ -1504,15 +1504,15 @@ pub fn check_github_latest_release(
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
-        .map_err(|e| format!("Güncelleme sunucusuna ulaşılamadı: {e}"))?;
+        .map_err(|e| format!("Could not reach update server: {e}"))?;
 
     if !resp.status().is_success() {
-        return Err(format!("GitHub sürüm denetimi başarısız (HTTP {}).", resp.status().as_u16()));
+        return Err(format!("GitHub update check failed (HTTP {}).", resp.status().as_u16()));
     }
 
     let raw_body = resp.text().unwrap_or_default();
     let json: serde_json::Value = serde_json::from_str(&raw_body)
-        .map_err(|e| format!("Sürüm yanıtı çözümlenemedi: {e}"))?;
+        .map_err(|e| format!("Failed to parse release response: {e}"))?;
 
     let raw_tag = json
         .get("tag_name")
