@@ -94,10 +94,16 @@ pub struct SaveProfileInput {
 pub struct AppSettings {
     // General
     pub theme: String,              // "light" | "system" | "dark"
-    pub language: String,           // "tr" | "en"
+    pub language: String,           // "en" | "tr" (auto-detected from OS; "en" fallback globally)
     pub system_tray_flyout: bool,
     pub at_login: String,           // "dont_start" | "start_minimized" | "start_and_show"
     pub on_manual_launch: String,   // "show_main" | "minimized"
+    #[serde(default = "default_true")]
+    pub desktop_notifications: bool,
+    #[serde(default = "default_true")]
+    pub global_shortcut_enabled: bool,
+    #[serde(default = "default_global_shortcut")]
+    pub global_shortcut: String,
 
     // Connection
     pub traffic_routing: String,    // "system_vpn" | "local_proxy"
@@ -174,10 +180,13 @@ impl Default for AppSettings {
 
         Self {
             theme: "system".to_string(),
-            language: "tr".to_string(),
+            language: detect_system_language(),
             system_tray_flyout: false,
             at_login: "dont_start".to_string(),
             on_manual_launch: "show_main".to_string(),
+            desktop_notifications: true,
+            global_shortcut_enabled: true,
+            global_shortcut: default_global_shortcut(),
 
             traffic_routing: "system_vpn".to_string(),
             local_proxy_port: 1080,
@@ -229,10 +238,43 @@ impl Default for AppSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SessionHistoryEntry {
+    pub id: String,
+    pub profile_name: String,
+    pub server: String,
+    pub protocol: String,
+    pub started_at: String,
+    pub ended_at: String,
+    pub duration_secs: u64,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub latency_ms: Option<u32>,
+    pub outcome: String, // "disconnected" | "error"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkDiagnosticsResult {
+    pub checked_at: String,
+    pub vpn_connected: bool,
+    pub assigned_vpn_ip: String,
+    pub public_ipv4: Option<String>,
+    pub public_ipv6: Option<String>,
+    pub ipv6_exposed: bool,
+    pub dns_servers: Vec<String>,
+    pub gateway_host: String,
+    pub gateway_tcp_ms: Option<u32>,
+    pub dns_resolve_ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PersistedStore {
     pub active_profile_id: Option<String>,
     pub profiles: Vec<VpnProfile>,
     pub settings: AppSettings,
+    #[serde(default)]
+    pub session_history: Vec<SessionHistoryEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -391,6 +433,71 @@ fn default_wifi_action() -> String {
 
 fn default_host_id() -> String {
     uuid::Uuid::new_v4().to_string()
+}
+
+fn default_global_shortcut() -> String {
+    "CommandOrControl+Alt+V".to_string()
+}
+
+/// Detects the operating system UI language. Returns `"tr"` only when the OS
+/// locale is Turkish (`tr*`); defaults to `"en"` globally for all other locales.
+pub fn detect_system_language() -> String {
+    #[cfg(target_os = "android")]
+    {
+        if crate::backend::gpst_android::jni_get_system_language()
+            .to_ascii_lowercase()
+            .starts_with("tr")
+        {
+            return "tr".to_string();
+        }
+        return "en".to_string();
+    }
+
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
+        let mut buf = [0u16; 85];
+        let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+        if len > 1 {
+            let locale = String::from_utf16_lossy(&buf[..(len as usize - 1)]);
+            if locale.to_ascii_lowercase().starts_with("tr") {
+                return "tr".to_string();
+            }
+            return "en".to_string();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("defaults")
+            .args(["read", "-g", "AppleLocale"])
+            .output()
+        {
+            let loc = String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase();
+            if loc.starts_with("tr") {
+                return "tr".to_string();
+            }
+            if !loc.is_empty() {
+                return "en".to_string();
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Ok(val) = std::env::var(key) {
+                let low = val.trim().to_ascii_lowercase();
+                if low.starts_with("tr") {
+                    return "tr".to_string();
+                }
+                if !low.is_empty() {
+                    return "en".to_string();
+                }
+            }
+        }
+        "en".to_string()
+    }
 }
 
 pub fn resolve_openconnect_binary() -> String {

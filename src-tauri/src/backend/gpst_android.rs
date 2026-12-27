@@ -20,13 +20,17 @@ use crate::backend::cstp_proto::{
     CSTP_PKT_DPD_REQ, CSTP_PKT_DPD_RESP, CSTP_PKT_KEEPALIVE,
 };
 use crate::backend::esp_proto::{EspParams, EspSession};
+use crate::backend::fortinet_proto::{
+    self, FortiAuthStep, LCP_CONF_ACK, LCP_CONF_NAK, LCP_CONF_REJ, LCP_CONF_REQ, LCP_ECHO_REPLY,
+    LCP_ECHO_REQ, LCP_TERM_ACK, LCP_TERM_REQ, PPP_PROTO_IPCP, PPP_PROTO_IPV4, PPP_PROTO_LCP,
+};
 use crate::backend::gp_auth::{
     self, GatewayLoginAuth, GatewayTunnelConfig, GpClientIdentity, GpHttpOutcome,
 };
 use crate::backend::VpnBackend;
 use crate::models::{
-    AppSettings, GatewayOption, InstalledAppInfo, LogEntry, VpnProfile, VpnProtocol, VpnState,
-    VpnStatusSnapshot,
+    AppSettings, GatewayOption, InstalledAppInfo, LogEntry, SessionHistoryEntry, VpnProfile,
+    VpnProtocol, VpnState, VpnStatusSnapshot,
 };
 use crate::storage::StorageManager;
 
@@ -43,6 +47,7 @@ pub type LogCallback = Arc<dyn Fn(LogEntry) + Send + Sync>;
 pub type GatewayCacheCallback =
     Arc<dyn Fn(String, Vec<GatewayOption>, Option<String>) + Send + Sync>;
 pub type HipSubmittedCallback = Arc<dyn Fn(String) + Send + Sync>;
+pub type SessionRecordedCallback = Arc<dyn Fn(SessionHistoryEntry) + Send + Sync>;
 
 struct AndroidRuntime {
     status: VpnStatusSnapshot,
@@ -85,6 +90,7 @@ pub struct AndroidVpnBackend {
     on_log: Mutex<Option<LogCallback>>,
     on_gateways_cached: Mutex<Option<GatewayCacheCallback>>,
     on_hip_submitted: Mutex<Option<HipSubmittedCallback>>,
+    on_session_recorded: Mutex<Option<SessionRecordedCallback>>,
 }
 
 impl AndroidVpnBackend {
@@ -96,6 +102,7 @@ impl AndroidVpnBackend {
             on_log: Mutex::new(None),
             on_gateways_cached: Mutex::new(None),
             on_hip_submitted: Mutex::new(None),
+            on_session_recorded: Mutex::new(None),
         })
     }
 
@@ -110,6 +117,10 @@ impl AndroidVpnBackend {
 
     pub fn set_hip_callback(&self, cb: HipSubmittedCallback) {
         *self.on_hip_submitted.lock().unwrap() = Some(cb);
+    }
+
+    pub fn set_session_callback(&self, cb: SessionRecordedCallback) {
+        *self.on_session_recorded.lock().unwrap() = Some(cb);
     }
 
     pub fn get_logs(&self) -> Vec<LogEntry> {
@@ -127,6 +138,41 @@ impl AndroidVpnBackend {
     fn emit_hip_submitted(&self, timestamp: String) {
         if let Some(cb) = self.on_hip_submitted.lock().unwrap().as_ref() {
             cb(timestamp);
+        }
+    }
+
+    fn emit_session_recorded(&self, entry: SessionHistoryEntry) {
+        if let Some(cb) = self.on_session_recorded.lock().unwrap().as_ref() {
+            cb(entry);
+        }
+    }
+
+    fn snapshot_and_record_session(&self, profile_name: &str, outcome: &str) {
+        let entry_opt = {
+            let rt = self.runtime.lock().unwrap();
+            rt.status.connected_at_epoch_ms.map(|start_ms| {
+                let end_ms = Utc::now().timestamp_millis();
+                let dur = ((end_ms - start_ms).max(0) / 1000) as u64;
+                let started_str = chrono::DateTime::from_timestamp_millis(start_ms)
+                    .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
+                    .unwrap_or_default();
+                SessionHistoryEntry {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    profile_name: profile_name.to_string(),
+                    server: rt.status.active_server.clone(),
+                    protocol: rt.status.tunnel_protocol.clone(),
+                    started_at: started_str,
+                    ended_at: Local::now().format("%Y-%m-%d %H:%M").to_string(),
+                    duration_secs: dur,
+                    rx_bytes: rt.status.rx_bytes,
+                    tx_bytes: rt.status.tx_bytes,
+                    latency_ms: rt.status.latency_ms,
+                    outcome: outcome.to_string(),
+                }
+            })
+        };
+        if let Some(entry) = entry_opt {
+            self.emit_session_recorded(entry);
         }
     }
 
@@ -298,9 +344,13 @@ impl AndroidVpnBackend {
             self.run_android_cstp_session(profile, password, settings);
             return;
         }
+        if profile.protocol == VpnProtocol::Fortinet {
+            self.run_android_fortinet_session(profile, password, settings);
+            return;
+        }
         if profile.protocol != VpnProtocol::Gp {
             self.fail_with(
-                "Android yerleşik motoru şu anda Palo Alto GlobalProtect ve Cisco AnyConnect profillerini destekler.".to_string(),
+                "Android built-in engine currently supports GlobalProtect, Cisco AnyConnect, and Fortinet FortiGate profiles.".to_string(),
             );
             return;
         }
@@ -808,6 +858,7 @@ impl AndroidVpnBackend {
 
         match tunnel_result {
             Ok(()) => {
+                self.snapshot_and_record_session(&profile.name, "disconnected");
                 self.emit_log("INFO", "[GPClient Open] Android VPN tüneli temiz kapatıldı.".to_string());
                 let snap = {
                     let mut rt = self.runtime.lock().unwrap();
@@ -826,6 +877,7 @@ impl AndroidVpnBackend {
                 self.emit_state(snap);
             }
             Err(e) => {
+                self.snapshot_and_record_session(&profile.name, "error");
                 self.fail_with(e);
             }
         }
@@ -1728,12 +1780,514 @@ X-CSTP-Address-Type: IPv4\r\n\r\n"
             rt.active = false;
         }
         if let Some(e) = err_msg {
+            self.snapshot_and_record_session(&profile.name, "error");
             self.fail_with(e);
         } else {
+            self.snapshot_and_record_session(&profile.name, "disconnected");
             let snap = {
                 let mut rt = self.runtime.lock().unwrap();
                 rt.status.state = VpnState::Disconnected;
                 rt.status.message = "Bağlantı kesildi.".to_string();
+                rt.status.assigned_ip.clear();
+                rt.status.tunnel_protocol.clear();
+                rt.status.connected_at_epoch_ms = None;
+                rt.status.rx_bytes = 0;
+                rt.status.tx_bytes = 0;
+                rt.status.rx_bps = 0;
+                rt.status.tx_bps = 0;
+                rt.status.latency_ms = None;
+                rt.status.clone()
+            };
+            self.emit_state(snap);
+        }
+    }
+
+    /// Pure-Rust Fortinet FortiGate SSL VPN Android engine:
+    /// `/remote/logincheck` (incl. 2FA) -> `/remote/fortisslvpn_xml` -> `/remote/fortisslvpn_ppp` (0x5050 PPP-over-TLS + LCP/IPCP).
+    fn run_android_fortinet_session(
+        self: &Arc<Self>,
+        profile: VpnProfile,
+        password: String,
+        settings: AppSettings,
+    ) {
+        let username = profile.username.trim().to_string();
+        if username.is_empty() {
+            self.fail_with("Please enter a valid username.".to_string());
+            return;
+        }
+        let stop_flag = self.runtime.lock().unwrap().stop_flag.clone();
+        let identity = GpClientIdentity::from_settings(&settings);
+        let client = match gp_auth::build_http_client(&identity, settings.ignore_cert_errors) {
+            Ok(c) => c,
+            Err(e) => {
+                self.fail_with(e);
+                return;
+            }
+        };
+
+        let bare = profile
+            .server
+            .trim()
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/');
+        let origin = format!("https://{bare}");
+        self.emit_log("INFO", format!("[GPClient Open] Fortinet FortiGate SSL VPN connecting: {bare}"));
+
+        let login_url = format!("{origin}/remote/logincheck");
+        let resp = match client
+            .post(&login_url)
+            .form(&[
+                ("ajax", "1"),
+                ("username", username.as_str()),
+                ("realm", profile.auth_group.trim()),
+                ("credential", password.as_str()),
+            ])
+            .send()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                self.fail_with(format!("FortiGate login request failed: {e}"));
+                return;
+            }
+        };
+        let cookie_vals: Vec<String> = resp
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
+            .collect();
+        let svpn_hdr = fortinet_proto::extract_svpn_cookie(cookie_vals.iter().map(|s| s.as_str()));
+        let login_body = resp.text().unwrap_or_default();
+
+        let svpn_cookie = match fortinet_proto::parse_logincheck_response(&login_body, svpn_hdr.as_deref()) {
+            FortiAuthStep::Authenticated { svpn_cookie } => svpn_cookie,
+            FortiAuthStep::NeedsOtp {
+                prompt,
+                reqid,
+                polid,
+                grp,
+                magic,
+                tokeninfo,
+            } => {
+                let Some(otp) = self.wait_for_sms(&prompt) else {
+                    self.fail_with("Connection cancelled.".to_string());
+                    return;
+                };
+                let otp_resp = match client
+                    .post(&login_url)
+                    .form(&[
+                        ("ajax", "1"),
+                        ("username", username.as_str()),
+                        ("realm", profile.auth_group.trim()),
+                        ("code", otp.trim()),
+                        ("code2", ""),
+                        ("reqid", reqid.as_str()),
+                        ("polid", polid.as_str()),
+                        ("grp", grp.as_str()),
+                        ("magic", magic.as_str()),
+                        ("tokeninfo", tokeninfo.as_str()),
+                    ])
+                    .send()
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.fail_with(format!("FortiGate 2FA verification failed: {e}"));
+                        return;
+                    }
+                };
+                let otp_cookies: Vec<String> = otp_resp
+                    .headers()
+                    .get_all(reqwest::header::SET_COOKIE)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
+                    .collect();
+                let otp_hdr =
+                    fortinet_proto::extract_svpn_cookie(otp_cookies.iter().map(|s| s.as_str()));
+                let otp_body = otp_resp.text().unwrap_or_default();
+                match fortinet_proto::parse_logincheck_response(&otp_body, otp_hdr.as_deref()) {
+                    FortiAuthStep::Authenticated { svpn_cookie } => svpn_cookie,
+                    FortiAuthStep::Failed(msg) => {
+                        self.fail_with(msg);
+                        return;
+                    }
+                    FortiAuthStep::NeedsOtp { .. } => {
+                        self.fail_with("Additional 2FA challenge rejected.".to_string());
+                        return;
+                    }
+                }
+            }
+            FortiAuthStep::Failed(msg) => {
+                self.fail_with(msg);
+                return;
+            }
+        };
+
+        let cookie_header = format!("SVPNCOOKIE={svpn_cookie}");
+        let xml_body = match client
+            .get(format!("{origin}/remote/fortisslvpn_xml"))
+            .header(reqwest::header::COOKIE, &cookie_header)
+            .send()
+        {
+            Ok(r) => r.text().unwrap_or_default(),
+            Err(e) => {
+                self.fail_with(format!("FortiGate XML config fetch failed: {e}"));
+                return;
+            }
+        };
+
+        let mut forti_cfg = match fortinet_proto::parse_fortisslvpn_xml(&xml_body) {
+            Ok(c) => c,
+            Err(e) => {
+                self.fail_with(e);
+                return;
+            }
+        };
+        if let Some(custom_mtu) = settings.mtu {
+            if (576..=1500).contains(&custom_mtu) {
+                forti_cfg.mtu = custom_mtu;
+            }
+        }
+        apply_profile_custom_network(
+            &mut forti_cfg.include_routes,
+            &mut forti_cfg.exclude_routes,
+            &mut forti_cfg.dns_servers,
+            &profile,
+        );
+
+        let (host_only, port) = match bare.rsplit_once(':') {
+            Some((h, p)) => (h, p.parse::<u16>().unwrap_or(443)),
+            None => (bare, 443),
+        };
+        let Some(addr) = (host_only, port)
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut it| it.next())
+        else {
+            self.fail_with(format!("FortiGate DNS resolution failed ({host_only})."));
+            return;
+        };
+
+        let tcp = match TcpStream::connect_timeout(&addr, Duration::from_secs(12)) {
+            Ok(s) => s,
+            Err(e) => {
+                self.fail_with(format!("FortiGate TCP connection failed: {e}"));
+                return;
+            }
+        };
+        let _ = tcp.set_nodelay(true);
+        let _ = tcp.set_read_timeout(Some(Duration::from_millis(250)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
+
+        let tls_cfg = match gp_auth::build_android_rustls_config(settings.ignore_cert_errors) {
+            Ok(c) => Arc::new(c),
+            Err(e) => {
+                self.fail_with(e);
+                return;
+            }
+        };
+        let Ok(sni) = ServerName::try_from(host_only.to_string()) else {
+            self.fail_with("Invalid FortiGate server hostname.".to_string());
+            return;
+        };
+        let Ok(conn) = ClientConnection::new(tls_cfg, sni) else {
+            self.fail_with("FortiGate TLS handshake initialization failed.".to_string());
+            return;
+        };
+        let mut tls = StreamOwned::new(conn, tcp);
+
+        let ppp_req = format!(
+            "GET /remote/fortisslvpn_ppp HTTP/1.1\r\n\
+Host: {host_only}\r\n\
+Cookie: SVPNCOOKIE={svpn_cookie}\r\n\
+User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n"
+        );
+        if tls.write_all(ppp_req.as_bytes()).is_err() || tls.flush().is_err() {
+            self.fail_with("FortiGate PPP tunnel handshake send failed.".to_string());
+            return;
+        }
+
+        // Negotiate LCP + IPCP over Fortinet 0x5050 PPP-over-TLS frames
+        let mut assigned_ip = forti_cfg
+            .ip_address
+            .parse::<Ipv4Addr>()
+            .unwrap_or(Ipv4Addr::UNSPECIFIED);
+        let mut lcp_id: u8 = 1;
+        let mut ipcp_id: u8 = 1;
+        let _ = tls.write_all(&fortinet_proto::encode_forti_ppp_frame(
+            PPP_PROTO_LCP,
+            &fortinet_proto::build_lcp_conf_req(lcp_id, forti_cfg.mtu as u16),
+        ));
+        let _ = tls.flush();
+
+        let mut hdr = [0u8; 6];
+        let mut frame_buf = vec![0u8; 65536];
+        let mut lcp_up = false;
+        let mut ipcp_up = false;
+        let nego_deadline = Instant::now() + Duration::from_secs(12);
+
+        while (!lcp_up || !ipcp_up) && Instant::now() < nego_deadline && !stop_flag.load(Ordering::SeqCst) {
+            if read_exact_interruptible(&mut tls, &mut hdr, &stop_flag).is_err() {
+                break;
+            }
+            let Some(ppp_len) = fortinet_proto::decode_forti_ppp_header(&hdr) else {
+                break;
+            };
+            if read_exact_interruptible(&mut tls, &mut frame_buf[..ppp_len], &stop_flag).is_err() {
+                break;
+            }
+            let proto = u16::from_be_bytes([frame_buf[0], frame_buf[1]]);
+            let payload = &frame_buf[2..ppp_len];
+            if payload.len() < 4 {
+                continue;
+            }
+            let code = payload[0];
+            let id = payload[1];
+            let body = &payload[4..];
+
+            if proto == PPP_PROTO_LCP {
+                match code {
+                    LCP_CONF_REQ => {
+                        let ack = fortinet_proto::build_ppp_ctrl_packet(LCP_CONF_ACK, id, body);
+                        let _ = tls.write_all(&fortinet_proto::encode_forti_ppp_frame(PPP_PROTO_LCP, &ack));
+                        let _ = tls.flush();
+                    }
+                    LCP_CONF_ACK => {
+                        lcp_up = true;
+                        let req = fortinet_proto::build_ipcp_conf_req(ipcp_id, assigned_ip);
+                        let _ = tls.write_all(&fortinet_proto::encode_forti_ppp_frame(PPP_PROTO_IPCP, &req));
+                        let _ = tls.flush();
+                    }
+                    LCP_CONF_NAK | LCP_CONF_REJ => {
+                        lcp_id = lcp_id.wrapping_add(1);
+                        let req = fortinet_proto::build_ppp_ctrl_packet(LCP_CONF_REQ, lcp_id, &[]);
+                        let _ = tls.write_all(&fortinet_proto::encode_forti_ppp_frame(PPP_PROTO_LCP, &req));
+                        let _ = tls.flush();
+                    }
+                    LCP_ECHO_REQ => {
+                        let rep = fortinet_proto::build_ppp_ctrl_packet(LCP_ECHO_REPLY, id, body);
+                        let _ = tls.write_all(&fortinet_proto::encode_forti_ppp_frame(PPP_PROTO_LCP, &rep));
+                        let _ = tls.flush();
+                    }
+                    _ => {}
+                }
+            } else if proto == PPP_PROTO_IPCP {
+                match code {
+                    LCP_CONF_REQ => {
+                        let ack = fortinet_proto::build_ppp_ctrl_packet(LCP_CONF_ACK, id, body);
+                        let _ = tls.write_all(&fortinet_proto::encode_forti_ppp_frame(PPP_PROTO_IPCP, &ack));
+                        let _ = tls.flush();
+                    }
+                    LCP_CONF_NAK => {
+                        if let Some(ip) = fortinet_proto::parse_ipcp_ip_option(body) {
+                            assigned_ip = ip;
+                        }
+                        ipcp_id = ipcp_id.wrapping_add(1);
+                        let req = fortinet_proto::build_ipcp_conf_req(ipcp_id, assigned_ip);
+                        let _ = tls.write_all(&fortinet_proto::encode_forti_ppp_frame(PPP_PROTO_IPCP, &req));
+                        let _ = tls.flush();
+                    }
+                    LCP_CONF_ACK => {
+                        ipcp_up = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if assigned_ip == Ipv4Addr::UNSPECIFIED {
+            self.fail_with("FortiGate IPCP did not assign a VPN IPv4 address.".to_string());
+            return;
+        }
+        let ip_str = assigned_ip.to_string();
+
+        let tun_fd = match jni_establish_vpn_tunnel(
+            &ip_str,
+            forti_cfg.mtu,
+            &forti_cfg.dns_servers,
+            &forti_cfg.include_routes,
+            &forti_cfg.exclude_routes,
+            host_only,
+            &settings.split_tunnel_mode,
+            &settings.split_tunnel_apps,
+            settings.android_kill_switch,
+        ) {
+            Ok(fd) if fd >= 0 => fd,
+            _ => {
+                let _ = client
+                    .get(format!("{origin}/remote/logout"))
+                    .header(reqwest::header::COOKIE, &cookie_header)
+                    .send();
+                self.fail_with("Android VPN permission denied or TUN interface failed.".to_string());
+                return;
+            }
+        };
+
+        unsafe {
+            let flags = libc::fcntl(tun_fd, libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(tun_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+
+        let snap = {
+            let mut rt = self.runtime.lock().unwrap();
+            rt.tun_fd = tun_fd;
+            rt.status.state = VpnState::Connected;
+            rt.status.active_server = bare.to_string();
+            rt.status.assigned_ip = ip_str.clone();
+            rt.status.tunnel_protocol = "Fortinet (PPP-TLS)".to_string();
+            rt.status.connected_at_epoch_ms = Some(Utc::now().timestamp_millis());
+            rt.status.message = format!("Connected ({ip_str})");
+            rt.status.clone()
+        };
+        self.emit_log("INFO", format!("[GPClient Open] Android Fortinet PPP-TLS tunnel active ({ip_str})"));
+        self.emit_state(snap);
+
+        let mut tun_buf = vec![0u8; 4096];
+        let mut last_echo = Instant::now();
+        let mut last_stats = Instant::now();
+        let mut total_rx: u64 = 0;
+        let mut total_tx: u64 = 0;
+        let mut prev_rx: u64 = 0;
+        let mut prev_tx: u64 = 0;
+        let mut err_msg: Option<String> = None;
+        let latency_atomic = spawn_android_latency_probe(host_only.to_string(), stop_flag.clone());
+
+        while !stop_flag.load(Ordering::SeqCst) {
+            loop {
+                let n = unsafe {
+                    libc::read(tun_fd, tun_buf.as_mut_ptr() as *mut libc::c_void, tun_buf.len())
+                };
+                if n > 0 {
+                    let pkt_len = n as usize;
+                    if pkt_len >= 20 && (tun_buf[0] >> 4) == 4 && pkt_len <= 16384 {
+                        let wire = fortinet_proto::encode_forti_ppp_frame(PPP_PROTO_IPV4, &tun_buf[..pkt_len]);
+                        if let Err(e) = tls.write_all(&wire) {
+                            err_msg = Some(format!("Fortinet write error: {e}"));
+                            break;
+                        }
+                        total_tx = total_tx.saturating_add(pkt_len as u64);
+                    }
+                } else {
+                    break;
+                }
+            }
+            if err_msg.is_some() {
+                break;
+            }
+
+            if last_echo.elapsed() >= Duration::from_secs(20) {
+                lcp_id = lcp_id.wrapping_add(1);
+                let echo = fortinet_proto::build_ppp_ctrl_packet(LCP_ECHO_REQ, lcp_id, &[0, 0, 0, 0]);
+                let _ = tls.write_all(&fortinet_proto::encode_forti_ppp_frame(PPP_PROTO_LCP, &echo));
+                let _ = tls.flush();
+                last_echo = Instant::now();
+            }
+
+            match tls.read(&mut hdr[..1]) {
+                Ok(0) => {
+                    if !stop_flag.load(Ordering::SeqCst) {
+                        err_msg = Some("FortiGate gateway closed tunnel.".to_string());
+                    }
+                    break;
+                }
+                Ok(1) => {
+                    if let Err(e) = read_exact_interruptible(&mut tls, &mut hdr[1..], &stop_flag) {
+                        if !stop_flag.load(Ordering::SeqCst) {
+                            err_msg = Some(format!("Fortinet header read error: {e}"));
+                        }
+                        break;
+                    }
+                    let Some(ppp_len) = fortinet_proto::decode_forti_ppp_header(&hdr) else {
+                        err_msg = Some("Fortinet PPP frame framing desynced.".to_string());
+                        break;
+                    };
+                    if let Err(e) = read_exact_interruptible(&mut tls, &mut frame_buf[..ppp_len], &stop_flag) {
+                        if !stop_flag.load(Ordering::SeqCst) {
+                            err_msg = Some(format!("Fortinet payload read error: {e}"));
+                        }
+                        break;
+                    }
+                    let proto = u16::from_be_bytes([frame_buf[0], frame_buf[1]]);
+                    let payload = &frame_buf[2..ppp_len];
+                    if proto == PPP_PROTO_IPV4 && !payload.is_empty() {
+                        total_rx = total_rx.saturating_add(payload.len() as u64);
+                        unsafe {
+                            libc::write(tun_fd, payload.as_ptr() as *const libc::c_void, payload.len());
+                        }
+                    } else if proto == PPP_PROTO_LCP && payload.len() >= 4 {
+                        match payload[0] {
+                            LCP_ECHO_REQ => {
+                                let rep = fortinet_proto::build_ppp_ctrl_packet(
+                                    LCP_ECHO_REPLY,
+                                    payload[1],
+                                    &payload[4..],
+                                );
+                                let _ = tls.write_all(&fortinet_proto::encode_forti_ppp_frame(
+                                    PPP_PROTO_LCP,
+                                    &rep,
+                                ));
+                                let _ = tls.flush();
+                            }
+                            LCP_TERM_REQ => {
+                                let ack = fortinet_proto::build_ppp_ctrl_packet(LCP_TERM_ACK, payload[1], &[]);
+                                let _ = tls.write_all(&fortinet_proto::encode_forti_ppp_frame(
+                                    PPP_PROTO_LCP,
+                                    &ack,
+                                ));
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(e) => {
+                    if !stop_flag.load(Ordering::SeqCst) {
+                        err_msg = Some(format!("Fortinet read error: {e}"));
+                    }
+                    break;
+                }
+            }
+
+            let elapsed_ms = last_stats.elapsed().as_millis() as u64;
+            if elapsed_ms >= 2000 {
+                let rx_bps = total_rx.saturating_sub(prev_rx).saturating_mul(1000) / elapsed_ms;
+                let tx_bps = total_tx.saturating_sub(prev_tx).saturating_mul(1000) / elapsed_ms;
+                prev_rx = total_rx;
+                prev_tx = total_tx;
+                last_stats = Instant::now();
+                let lat = read_atomic_latency(&latency_atomic);
+                self.update_live_telemetry(total_rx, total_tx, rx_bps, tx_bps, lat);
+            }
+        }
+
+        unsafe {
+            libc::close(tun_fd);
+        }
+        let _ = jni_stop_vpn_service();
+        let _ = client
+            .get(format!("{origin}/remote/logout"))
+            .header(reqwest::header::COOKIE, &cookie_header)
+            .send();
+        {
+            let mut rt = self.runtime.lock().unwrap();
+            rt.tun_fd = -1;
+            rt.active = false;
+        }
+        if let Some(e) = err_msg {
+            self.snapshot_and_record_session(&profile.name, "error");
+            self.fail_with(e);
+        } else {
+            self.snapshot_and_record_session(&profile.name, "disconnected");
+            let snap = {
+                let mut rt = self.runtime.lock().unwrap();
+                rt.status.state = VpnState::Disconnected;
+                rt.status.message = "Disconnected.".to_string();
                 rt.status.assigned_ip.clear();
                 rt.status.tunnel_protocol.clear();
                 rt.status.connected_at_epoch_ms = None;
@@ -2134,6 +2688,62 @@ fn jni_establish_vpn_tunnel(
 
     std::mem::forget(context_obj);
     Ok(fd)
+}
+
+pub fn jni_get_system_language() -> String {
+    let ctx = ndk_context::android_context();
+    let Ok(vm) = (unsafe { JavaVM::from_raw(ctx.vm().cast()) }) else {
+        return "en".to_string();
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return "en".to_string();
+    };
+    let context_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
+    let lang = (|| -> Option<String> {
+        let cls = jni_load_bridge_class(&mut env, &context_obj, "org.gpclientopen.desktop.VpnBridge")?;
+        let out_obj = env
+            .call_static_method(cls, "getSystemLanguage", "()Ljava/lang/String;", &[])
+            .ok()?
+            .l()
+            .ok()?;
+        let j_str = JString::from(out_obj);
+        env.get_string(&j_str).ok().map(|s| s.to_string_lossy().into_owned())
+    })()
+    .unwrap_or_else(|| "en".to_string());
+    std::mem::forget(context_obj);
+    lang
+}
+
+pub fn jni_get_active_dns_servers() -> Vec<String> {
+    let ctx = ndk_context::android_context();
+    let Ok(vm) = (unsafe { JavaVM::from_raw(ctx.vm().cast()) }) else {
+        return Vec::new();
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return Vec::new();
+    };
+    let context_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
+    let csv = (|| -> Option<String> {
+        let cls = jni_load_bridge_class(&mut env, &context_obj, "org.gpclientopen.desktop.VpnBridge")?;
+        let out_obj = env
+            .call_static_method(
+                cls,
+                "getActiveDnsServers",
+                "(Landroid/content/Context;)Ljava/lang/String;",
+                &[JValue::Object(&context_obj)],
+            )
+            .ok()?
+            .l()
+            .ok()?;
+        let j_str = JString::from(out_obj);
+        env.get_string(&j_str).ok().map(|s| s.to_string_lossy().into_owned())
+    })()
+    .unwrap_or_default();
+    std::mem::forget(context_obj);
+    csv.split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 pub fn jni_open_system_vpn_settings() -> Result<(), String> {

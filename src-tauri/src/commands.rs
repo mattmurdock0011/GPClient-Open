@@ -7,9 +7,11 @@ use chrono::Utc;
 use tauri::{AppHandle, State};
 
 use crate::backend::{gp_auth, PlatformBackend, VpnBackend};
+use crate::diagnostics;
 use crate::models::{
-    AppSettings, EnvironmentInfo, HipPreviewReport, InstalledAppInfo, LogEntry, PersistedStore,
-    SaveProfileInput, UpdateCheckResult, UpdateProgressEvent, VpnProfile, VpnStatusSnapshot,
+    AppSettings, EnvironmentInfo, HipPreviewReport, InstalledAppInfo, LogEntry,
+    NetworkDiagnosticsResult, PersistedStore, SaveProfileInput, UpdateCheckResult,
+    UpdateProgressEvent, VpnProfile, VpnStatusSnapshot,
 };
 use crate::storage::StorageManager;
 use tauri::Emitter;
@@ -18,6 +20,7 @@ pub struct AppState {
     pub storage: Arc<StorageManager>,
     pub store: Mutex<PersistedStore>,
     pub backend: Arc<PlatformBackend>,
+    pub latest_diagnostics: Mutex<Option<NetworkDiagnosticsResult>>,
 }
 
 #[tauri::command]
@@ -113,16 +116,39 @@ pub fn update_settings(
     state.storage.save_store(&store)?;
     drop(store);
     #[cfg(desktop)]
-    crate::refresh_desktop_tray(&app);
+    {
+        let _ = crate::desktop_os::sync_autostart(&settings.at_login);
+        crate::desktop_os::sync_global_shortcut(
+            &app,
+            settings.global_shortcut_enabled,
+            &settings.global_shortcut,
+        );
+        crate::refresh_desktop_tray(&app);
+    }
     #[cfg(not(desktop))]
     let _ = app;
     Ok(settings)
 }
 
 #[tauri::command]
-pub fn reset_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
-    let mut store = state.store.lock().unwrap();
-    state.storage.reset_settings_preserving_data(&mut store)
+pub fn reset_settings(app: AppHandle, state: State<'_, AppState>) -> Result<AppSettings, String> {
+    let fresh = {
+        let mut store = state.store.lock().unwrap();
+        state.storage.reset_settings_preserving_data(&mut store)?
+    };
+    #[cfg(desktop)]
+    {
+        let _ = crate::desktop_os::sync_autostart(&fresh.at_login);
+        crate::desktop_os::sync_global_shortcut(
+            &app,
+            fresh.global_shortcut_enabled,
+            &fresh.global_shortcut,
+        );
+        crate::refresh_desktop_tray(&app);
+    }
+    #[cfg(not(desktop))]
+    let _ = app;
+    Ok(fresh)
 }
 
 #[tauri::command]
@@ -330,6 +356,60 @@ pub fn open_system_vpn_settings() -> Result<(), String> {
     {
         Ok(())
     }
+}
+
+#[tauri::command]
+pub async fn run_network_diagnostics(
+    state: State<'_, AppState>,
+) -> Result<NetworkDiagnosticsResult, String> {
+    let status = state.backend.status();
+    let active_server = if !status.active_server.trim().is_empty() {
+        status.active_server.clone()
+    } else {
+        let store = state.store.lock().unwrap();
+        store
+            .active_profile_id
+            .as_deref()
+            .and_then(|id| store.profiles.iter().find(|p| p.id == id))
+            .or_else(|| store.profiles.first())
+            .map(|p| p.server.clone())
+            .unwrap_or_default()
+    };
+    let vpn_connected = status.state == crate::models::VpnState::Connected;
+    let assigned_ip = status.assigned_ip.clone();
+
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        diagnostics::run_network_diagnostics(&active_server, vpn_connected, &assigned_ip)
+    })
+    .await
+    .map_err(|e| format!("Network diagnostics failed: {e}"))?;
+
+    *state.latest_diagnostics.lock().unwrap() = Some(result.clone());
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn clear_session_history(state: State<'_, AppState>) -> Result<PersistedStore, String> {
+    let mut store = state.store.lock().unwrap();
+    store.session_history.clear();
+    state.storage.save_store(&store)?;
+    Ok(store.clone())
+}
+
+#[tauri::command]
+pub fn export_sanitized_diagnostics(state: State<'_, AppState>) -> Result<String, String> {
+    let store = state.store.lock().unwrap().clone();
+    let status = state.backend.status();
+    let env_info = build_env_info(&state, &store.settings);
+    let logs = state.backend.get_logs();
+    let latest_diag = state.latest_diagnostics.lock().unwrap().clone();
+    Ok(diagnostics::build_sanitized_diagnostics_report(
+        &store,
+        &status,
+        &env_info,
+        &logs,
+        latest_diag.as_ref(),
+    ))
 }
 
 pub fn detect_current_wifi_ssid() -> Option<String> {

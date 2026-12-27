@@ -10,7 +10,7 @@ use regex::Regex;
 use crate::backend::gp_auth::{self, GatewayLoginAuth, GpClientIdentity, GpHttpOutcome};
 use crate::backend::VpnBackend;
 use crate::models::{
-    AppSettings, GatewayOption, LogEntry, VpnProfile, VpnProtocol, VpnState,
+    AppSettings, GatewayOption, LogEntry, SessionHistoryEntry, VpnProfile, VpnProtocol, VpnState,
     VpnStatusSnapshot,
 };
 use crate::storage::StorageManager;
@@ -47,6 +47,7 @@ pub type LogCallback = Arc<dyn Fn(LogEntry) + Send + Sync>;
 pub type GatewayCacheCallback =
     Arc<dyn Fn(String, Vec<GatewayOption>, Option<String>) + Send + Sync>;
 pub type HipSubmittedCallback = Arc<dyn Fn(String) + Send + Sync>;
+pub type SessionRecordedCallback = Arc<dyn Fn(SessionHistoryEntry) + Send + Sync>;
 
 struct SessionRuntime {
     #[cfg(windows)]
@@ -155,6 +156,7 @@ pub struct OpenConnectDesktopBackend {
     on_log: Mutex<Option<LogCallback>>,
     on_gateways_cached: Mutex<Option<GatewayCacheCallback>>,
     on_hip_submitted: Mutex<Option<HipSubmittedCallback>>,
+    on_session_recorded: Mutex<Option<SessionRecordedCallback>>,
 }
 
 impl OpenConnectDesktopBackend {
@@ -166,6 +168,7 @@ impl OpenConnectDesktopBackend {
             on_log: Mutex::new(None),
             on_gateways_cached: Mutex::new(None),
             on_hip_submitted: Mutex::new(None),
+            on_session_recorded: Mutex::new(None),
         })
     }
 
@@ -180,6 +183,10 @@ impl OpenConnectDesktopBackend {
 
     pub fn set_hip_callback(&self, cb: HipSubmittedCallback) {
         *self.on_hip_submitted.lock().unwrap() = Some(cb);
+    }
+
+    pub fn set_session_callback(&self, cb: SessionRecordedCallback) {
+        *self.on_session_recorded.lock().unwrap() = Some(cb);
     }
 
     pub fn get_logs(&self) -> Vec<LogEntry> {
@@ -459,6 +466,12 @@ impl OpenConnectDesktopBackend {
     fn emit_hip_submitted(&self, timestamp: String) {
         if let Some(cb) = self.on_hip_submitted.lock().unwrap().as_ref() {
             cb(timestamp);
+        }
+    }
+
+    fn emit_session_recorded(&self, entry: SessionHistoryEntry) {
+        if let Some(cb) = self.on_session_recorded.lock().unwrap().as_ref() {
+            cb(entry);
         }
     }
 
@@ -1297,8 +1310,48 @@ impl OpenConnectDesktopBackend {
         }
 
         self.emit_log("INFO", format!("[GPClient Open] Oturum sonlandı (kod: {exit_code})."));
-        let snap = {
+        let (snap, session_entry) = {
             let mut rt = self.runtime.lock().unwrap();
+            let recorded = rt.status.connected_at_epoch_ms.map(|start_ms| {
+                let end_ms = Utc::now().timestamp_millis();
+                let dur = ((end_ms - start_ms).max(0) / 1000) as u64;
+                let prof_ref = rt
+                    .original_portal_profile
+                    .as_ref()
+                    .or(rt.active_profile.as_ref());
+                let outcome = if rt.user_requested_disconnect
+                    || rt.status.state == VpnState::Disconnecting
+                {
+                    "disconnected"
+                } else {
+                    "error"
+                };
+                let started_str = chrono::DateTime::from_timestamp_millis(start_ms)
+                    .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
+                    .unwrap_or_default();
+                SessionHistoryEntry {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    profile_name: prof_ref
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| rt.status.active_server.clone()),
+                    server: rt.status.active_server.clone(),
+                    protocol: if !rt.status.tunnel_protocol.is_empty() {
+                        rt.status.tunnel_protocol.clone()
+                    } else {
+                        prof_ref
+                            .map(|p| p.protocol.as_cli_arg().to_string())
+                            .unwrap_or_else(|| "vpn".to_string())
+                    },
+                    started_at: started_str,
+                    ended_at: Local::now().format("%Y-%m-%d %H:%M").to_string(),
+                    duration_secs: dur,
+                    rx_bytes: rt.status.rx_bytes,
+                    tx_bytes: rt.status.tx_bytes,
+                    latency_ms: rt.status.latency_ms,
+                    outcome: outcome.to_string(),
+                }
+            });
+
             rt.pending_password.clear();
             rt.session_password.clear();
             rt.sms_prompt_active = false;
@@ -1340,9 +1393,12 @@ impl OpenConnectDesktopBackend {
                 rt.status.message = format!("Bağlantı kurulamadı (kod: {exit_code}). Günlüğü kontrol edin.");
             }
 
-            rt.status.clone()
+            (rt.status.clone(), recorded)
         };
 
+        if let Some(entry) = session_entry {
+            self.emit_session_recorded(entry);
+        }
         self.emit_state(snap);
     }
     fn fail_native_auth(&self, message: String) {

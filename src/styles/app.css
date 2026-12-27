@@ -660,6 +660,13 @@
   border-top: 1px solid var(--status-connected-border);
 }
 
+.diag-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 20px;
+  width: 100%;
+}
+
 .status-bar.connected {
   border-color: var(--status-connected-border);
   background-color: var(--status-connected-bg);
@@ -1620,6 +1627,11 @@ dialog.app-dialog::backdrop {
   .telemetry-inline {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 10px 16px;
+  }
+
+  .diag-grid {
+    grid-template-columns: 1fr;
+    gap: 10px;
   }
 
   /* Bottom-anchored Material sheet dialogs on mobile */

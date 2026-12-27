@@ -3,13 +3,25 @@ import type {
   EnvironmentInfo,
   HipPreviewReport,
   InstalledAppInfo,
+  LanguageCode,
   LogEntry,
+  NetworkDiagnosticsResult,
   PersistedStore,
   SaveProfileInput,
   UpdateCheckResult,
   UpdateProgressEvent,
   VpnStatusSnapshot,
 } from "../types/vpn";
+
+export function detectDefaultUiLanguage(): LanguageCode {
+  if (typeof window !== "undefined") {
+    const q = new URLSearchParams(window.location.search).get("lang")?.toLowerCase();
+    if (q === "tr" || q === "en") return q;
+    const navLang = (navigator.language || "en").toLowerCase();
+    if (navLang.startsWith("tr")) return "tr";
+  }
+  return "en";
+}
 
 declare global {
   interface Window {
@@ -28,10 +40,13 @@ async function invokeTauri<T>(cmd: string, args?: Record<string, unknown>): Prom
 // Browser-only in-memory fallback (used strictly when running Vite standalone for UI/Unslop preview)
 const previewSettings: AppSettings = {
   theme: "dark",
-  language: "tr",
+  language: detectDefaultUiLanguage(),
   systemTrayFlyout: false,
   atLogin: "dont_start",
   onManualLaunch: "show_main",
+  desktopNotifications: true,
+  globalShortcutEnabled: true,
+  globalShortcut: "CommandOrControl+Alt+V",
   trafficRouting: "system_vpn",
   localProxyPort: 1080,
   reportedOs: "win",
@@ -113,6 +128,34 @@ let previewStore: PersistedStore = {
     },
   ],
   settings: { ...previewSettings },
+  sessionHistory: [
+    {
+      id: "hist-1",
+      profileName: "Corporate GlobalProtect",
+      server: "vpn.example.com",
+      protocol: "ESP (UDP)",
+      startedAt: "2026-12-27 09:15",
+      endedAt: "2026-12-27 11:42",
+      durationSecs: 8820,
+      rxBytes: 148_920_320,
+      txBytes: 24_510_400,
+      latencyMs: 22,
+      outcome: "disconnected",
+    },
+    {
+      id: "hist-2",
+      profileName: "Branch Office (AnyConnect)",
+      server: "anyconnect.example.com",
+      protocol: "CSTP (TLS)",
+      startedAt: "2026-12-26 14:10",
+      endedAt: "2026-12-26 15:05",
+      durationSecs: 3300,
+      rxBytes: 42_180_000,
+      txBytes: 8_940_120,
+      latencyMs: 31,
+      outcome: "disconnected",
+    },
+  ],
 };
 
 let previewStatus: VpnStatusSnapshot = {
@@ -166,7 +209,7 @@ export const vpnApi = {
       {
         os: "windows",
         arch: "x86_64",
-        appVersion: "1.2.0",
+        appVersion: "1.3.0",
         openconnectPath: "C:\\Program Files\\OpenConnect\\openconnect.exe",
         openconnectAvailable: true,
         openconnectVersion: "OpenConnect version v9.12 (Browser Preview)",
@@ -400,7 +443,7 @@ export const vpnApi = {
       osName: "windows",
       hostName: "DESKTOP-LOCAL",
       architecture: "x86_64",
-      xmlPreview: `<?xml version="1.0" encoding="UTF-8"?>\n<hip-report name="hip-report">\n  <host-info>\n    <os>windows</os>\n    <arch>x86_64</arch>\n    <client-version>GPClient Open 1.2.0</client-version>\n  </host-info>\n</hip-report>`,
+      xmlPreview: `<?xml version="1.0" encoding="UTF-8"?>\n<hip-report name="hip-report">\n  <host-info>\n    <os>windows</os>\n    <arch>x86_64</arch>\n    <client-version>GPClient Open 1.3.0</client-version>\n  </host-info>\n</hip-report>`,
     };
   },
 
@@ -417,7 +460,7 @@ export const vpnApi = {
     return {
       os: "windows",
       arch: "x86_64",
-      appVersion: "1.2.0",
+      appVersion: "1.3.0",
       openconnectPath: "C:\\Program Files\\OpenConnect\\openconnect.exe",
       openconnectAvailable: true,
       openconnectVersion: "OpenConnect version v9.12 (Browser Preview)",
@@ -433,8 +476,8 @@ export const vpnApi = {
     }
     return {
       updateAvailable: false,
-      currentVersion: "1.2.0",
-      latestVersion: "1.2.0",
+      currentVersion: "1.3.0",
+      latestVersion: "1.3.0",
       releaseUrl: "https://github.com/mattmurdock0011/GPClient-Open/releases/latest",
       publishedAt: null,
       releaseNotes: "",
@@ -506,6 +549,39 @@ export const vpnApi = {
     if (isTauriRuntime()) {
       return invokeTauri("open_system_vpn_settings");
     }
+  },
+
+  async runNetworkDiagnostics(): Promise<NetworkDiagnosticsResult> {
+    if (isTauriRuntime()) {
+      return invokeTauri("run_network_diagnostics");
+    }
+    return {
+      checkedAt: new Date().toISOString().slice(0, 19).replace("T", " ") + " UTC",
+      vpnConnected: previewStatus.state === "connected",
+      assignedVpnIp: previewStatus.assignedIp,
+      publicIpv4: "198.51.100.42",
+      publicIpv6: null,
+      ipv6Exposed: false,
+      dnsServers: ["10.0.0.53", "1.1.1.1"],
+      gatewayHost: previewStatus.activeServer || "vpn.example.com",
+      gatewayTcpMs: 24,
+      dnsResolveOk: true,
+    };
+  },
+
+  async clearSessionHistory(): Promise<PersistedStore> {
+    if (isTauriRuntime()) {
+      return invokeTauri("clear_session_history");
+    }
+    previewStore.sessionHistory = [];
+    return structuredClone(previewStore);
+  },
+
+  async exportSanitizedDiagnostics(): Promise<string> {
+    if (isTauriRuntime()) {
+      return invokeTauri("export_sanitized_diagnostics");
+    }
+    return "=== GPClient Open Sanitized Diagnostics Report ===\nApp Version: 1.3.0\nPlatform: windows/x86_64\nLogs scrubbed: 0 sensitive tokens.\n";
   },
 
   async getProfilePasswordForExport(profileId: string): Promise<string | null> {

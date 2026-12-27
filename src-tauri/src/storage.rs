@@ -72,6 +72,7 @@ impl StorageManager {
             active_profile_id: None,
             profiles: Vec::new(),
             settings: AppSettings::default(),
+            session_history: Vec::new(),
         };
         let _ = self.save_store(&store);
         store

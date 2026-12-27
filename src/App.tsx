@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getDictionary } from "./i18n";
-import { vpnApi } from "./services/tauriApi";
+import { detectDefaultUiLanguage, vpnApi } from "./services/tauriApi";
 import type {
   AppSettings,
   EnvironmentInfo,
@@ -224,7 +224,7 @@ export function App() {
   }, [store?.settings.language]);
 
   const dict = useMemo(
-    () => getDictionary(store?.settings.language ?? "tr"),
+    () => getDictionary(store?.settings.language ?? detectDefaultUiLanguage()),
     [store?.settings.language]
   );
 
@@ -268,6 +268,11 @@ export function App() {
   const handleResetSettings = async () => {
     const saved = await vpnApi.resetSettings();
     setStore((prev) => (prev ? { ...prev, settings: saved } : prev));
+  };
+
+  const handleClearSessionHistory = async () => {
+    const updated = await vpnApi.clearSessionHistory();
+    setStore(updated);
   };
 
   const handleRevokePin = async (profile: VpnProfile) => {
@@ -418,7 +423,7 @@ export function App() {
       {
         id: "settings/about",
         label: dict.nav.about,
-        subtitle: `v${envInfo?.appVersion || "1.2.0"}`,
+        subtitle: `v${envInfo?.appVersion || "1.3.0"}`,
         icon: <IconInfo className="nav-icon" />,
       },
     ];
@@ -657,6 +662,7 @@ export function App() {
             section={route}
             settings={store.settings}
             profiles={store.profiles}
+            sessionHistory={store.sessionHistory ?? []}
             envInfo={envInfo}
             updateInfo={updateInfo}
             checkingUpdate={checkingUpdate}
@@ -667,6 +673,7 @@ export function App() {
             dict={dict}
             onUpdateSettings={handleUpdateSettings}
             onResetSettings={handleResetSettings}
+            onClearSessionHistory={handleClearSessionHistory}
             onRevokePin={handleRevokePin}
             onOpenLogs={() => setLogsDialogOpen(true)}
             onOpenBackup={() => setBackupDialogOpen(true)}

@@ -1,0 +1,302 @@
+use std::net::{Ipv4Addr, Ipv6Addr, TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use regex::Regex;
+use std::sync::LazyLock;
+
+use crate::backend::gp_auth::{self, GpClientIdentity};
+use crate::models::{
+    EnvironmentInfo, LogEntry, NetworkDiagnosticsResult, PersistedStore, VpnStatusSnapshot,
+};
+
+static SCRUB_SECRET_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(authcookie|portal-userauthcookie|prelogin-cookie|SVPNCOOKIE|webvpn|password|credential|Authorization|Bearer)\s*([=:])\s*([^\s&;\r\n]+)",
+    )
+    .unwrap()
+});
+
+pub fn run_network_diagnostics(
+    active_server: &str,
+    vpn_connected: bool,
+    assigned_vpn_ip: &str,
+) -> NetworkDiagnosticsResult {
+    let checked_at = Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string();
+    let gateway_host = extract_bare_host(active_server);
+
+    let (dns_resolve_ok, gateway_tcp_ms) = if !gateway_host.is_empty() {
+        match (gateway_host.as_str(), 443u16).to_socket_addrs() {
+            Ok(mut addrs) => {
+                if let Some(addr) = addrs.next() {
+                    let start = Instant::now();
+                    let rtt = TcpStream::connect_timeout(&addr, Duration::from_millis(2000))
+                        .ok()
+                        .map(|_| start.elapsed().as_millis().max(1) as u32);
+                    (true, rtt)
+                } else {
+                    (false, None)
+                }
+            }
+            Err(_) => (false, None),
+        }
+    } else {
+        (false, None)
+    };
+
+    let identity = GpClientIdentity {
+        client_os: "Generic",
+        os_version: std::env::consts::OS.to_string(),
+        client_version: env!("CARGO_PKG_VERSION").to_string(),
+        user_agent: format!("GPClient-Open/{}", env!("CARGO_PKG_VERSION")),
+        computer: String::new(),
+        host_id: String::new(),
+    };
+
+    let public_ipv4 = probe_public_ip(&identity, "https://api4.ipify.org?format=text")
+        .filter(|s| s.parse::<Ipv4Addr>().is_ok());
+    let public_ipv6 = probe_public_ip(&identity, "https://api6.ipify.org?format=text")
+        .filter(|s| s.parse::<Ipv6Addr>().is_ok());
+
+    let dns_servers = detect_system_dns_servers();
+
+    NetworkDiagnosticsResult {
+        checked_at,
+        vpn_connected,
+        assigned_vpn_ip: assigned_vpn_ip.to_string(),
+        ipv6_exposed: public_ipv6.is_some(),
+        public_ipv4,
+        public_ipv6,
+        dns_servers,
+        gateway_host,
+        gateway_tcp_ms,
+        dns_resolve_ok,
+    }
+}
+
+fn probe_public_ip(identity: &GpClientIdentity, url: &str) -> Option<String> {
+    let client = gp_auth::build_http_client(identity, false).ok()?;
+    let resp = client
+        .get(url)
+        .timeout(Duration::from_secs(4))
+        .send()
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let text = resp.text().ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn extract_bare_host(server: &str) -> String {
+    let bare = server
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    bare.split('/')
+        .next()
+        .unwrap_or(bare)
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(bare)
+        .to_string()
+}
+
+fn detect_system_dns_servers() -> Vec<String> {
+    let mut out = Vec::new();
+
+    #[cfg(target_os = "android")]
+    {
+        for s in crate::backend::gpst_android::jni_get_active_dns_servers() {
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        if let Ok(res) = Command::new("netsh")
+            .args(["interface", "ip", "show", "dnsservers"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let text = String::from_utf8_lossy(&res.stdout);
+            for line in text.lines() {
+                for token in line.split_whitespace() {
+                    let clean = token.trim_matches(|c| c == ',' || c == ';');
+                    if clean.parse::<Ipv4Addr>().is_ok() && !out.contains(&clean.to_string()) {
+                        out.push(clean.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(res) = std::process::Command::new("scutil").arg("--dns").output() {
+            let text = String::from_utf8_lossy(&res.stdout);
+            for line in text.lines() {
+                if let Some((_, val)) = line.split_once("nameserver[") {
+                    if let Some((_, ip)) = val.split_once(':') {
+                        let clean = ip.trim();
+                        if (clean.parse::<Ipv4Addr>().is_ok() || clean.parse::<Ipv6Addr>().is_ok())
+                            && !out.contains(&clean.to_string())
+                        {
+                            out.push(clean.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios"))))]
+    {
+        if let Ok(raw) = std::fs::read_to_string("/etc/resolv.conf") {
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("nameserver") {
+                    let ip = rest.trim().split_whitespace().next().unwrap_or("");
+                    if (ip.parse::<Ipv4Addr>().is_ok() || ip.parse::<Ipv6Addr>().is_ok())
+                        && !out.contains(&ip.to_string())
+                    {
+                        out.push(ip.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    out.truncate(8);
+    out
+}
+
+pub fn scrub_sensitive_line(line: &str) -> String {
+    SCRUB_SECRET_REGEX
+        .replace_all(line, "$1$2[REDACTED]")
+        .into_owned()
+}
+
+pub fn build_sanitized_diagnostics_report(
+    store: &PersistedStore,
+    status: &VpnStatusSnapshot,
+    env_info: &EnvironmentInfo,
+    logs: &[LogEntry],
+    latest_diag: Option<&NetworkDiagnosticsResult>,
+) -> String {
+    let mut out = String::with_capacity(4096);
+    out.push_str("=== GPClient Open Sanitized Diagnostics Report ===\n");
+    out.push_str(&format!(
+        "Generated At : {}\n",
+        Utc::now().format("%Y-%m-%d %H:%M:%S UTC")
+    ));
+    out.push_str(&format!("App Version  : {}\n", env_info.app_version));
+    out.push_str(&format!("Platform     : {}/{}\n", env_info.os, env_info.arch));
+    out.push_str(&format!("Backend      : {}\n", env_info.backend_kind));
+    out.push_str(&format!(
+        "Engine       : {} (available={})\n",
+        env_info.openconnect_version, env_info.openconnect_available
+    ));
+    out.push_str(&format!(
+        "VPN State    : {:?} (protocol={}, latency_ms={:?})\n\n",
+        status.state, status.tunnel_protocol, status.latency_ms
+    ));
+
+    out.push_str("--- Settings Summary ---\n");
+    out.push_str(&format!(
+        "Language={}, Theme={}, ReportedOS={}, GatewaySelection={}, ForceTCP={}, HIP={}, IgnoreCertErrors={}, LogLevel={}, AutoReconnectOnWake={}, AndroidKillSwitch={}, SplitMode={}\n\n",
+        store.settings.language,
+        store.settings.theme,
+        store.settings.reported_os,
+        store.settings.gateway_selection,
+        store.settings.force_tcp_transport,
+        store.settings.hip_enabled,
+        store.settings.ignore_cert_errors,
+        store.settings.log_level,
+        store.settings.auto_reconnect_on_wake,
+        store.settings.android_kill_switch,
+        store.settings.split_tunnel_mode,
+    ));
+
+    out.push_str(&format!("--- Profiles ({}) ---\n", store.profiles.len()));
+    for (idx, p) in store.profiles.iter().enumerate() {
+        out.push_str(&format!(
+            "#{}: protocol={:?}, directGateway={}, hasSavedPassword={}, cachedGateways={}, customInc={}, customExc={}, customDns={}\n",
+            idx + 1,
+            p.protocol,
+            p.use_direct_gateway,
+            p.has_saved_password,
+            p.cached_gateways.len(),
+            p.custom_include_routes.len(),
+            p.custom_exclude_routes.len(),
+            p.custom_dns.len(),
+        ));
+    }
+    out.push('\n');
+
+    if let Some(d) = latest_diag {
+        out.push_str("--- Latest Network & Leak Test ---\n");
+        out.push_str(&format!(
+            "CheckedAt={}, VpnConnected={}, PublicIPv4={}, PublicIPv6={}, IPv6Exposed={}, GatewayTcpMs={:?}, DnsResolveOk={}, ActiveDNS=[{}]\n\n",
+            d.checked_at,
+            d.vpn_connected,
+            d.public_ipv4.as_deref().unwrap_or("none"),
+            d.public_ipv6.as_deref().unwrap_or("none"),
+            d.ipv6_exposed,
+            d.gateway_tcp_ms,
+            d.dns_resolve_ok,
+            d.dns_servers.join(", "),
+        ));
+    }
+
+    out.push_str(&format!(
+        "--- Recent Session History ({}) ---\n",
+        store.session_history.len()
+    ));
+    for s in store.session_history.iter().take(15) {
+        out.push_str(&format!(
+            "{} -> {} | proto={} | dur={}s | rx={}B | tx={}B | rtt={:?}ms | outcome={}\n",
+            s.started_at, s.ended_at, s.protocol, s.duration_secs, s.rx_bytes, s.tx_bytes, s.latency_ms, s.outcome
+        ));
+    }
+    out.push('\n');
+
+    let start = logs.len().saturating_sub(200);
+    out.push_str(&format!("--- Scrubbed Logs (last {}) ---\n", logs.len() - start));
+    for entry in &logs[start..] {
+        out.push_str(&format!(
+            "[{}] [{}] {}\n",
+            entry.timestamp,
+            entry.level,
+            scrub_sensitive_line(&entry.message)
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrubs_cookies_passwords_and_bearer_tokens_from_logs() {
+        let raw = "POST /ssl-vpn/login.esp authcookie=SECRET123&portal-userauthcookie=XYZ999 SVPNCOOKIE=forti_tok Authorization: Bearer eyJhbGciOi";
+        let scrubbed = scrub_sensitive_line(raw);
+        assert!(!scrubbed.contains("SECRET123"));
+        assert!(!scrubbed.contains("XYZ999"));
+        assert!(!scrubbed.contains("forti_tok"));
+        assert!(scrubbed.contains("authcookie=[REDACTED]"));
+        assert!(scrubbed.contains("SVPNCOOKIE=[REDACTED]"));
+    }
+}

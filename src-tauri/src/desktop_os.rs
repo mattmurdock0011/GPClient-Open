@@ -1,0 +1,157 @@
+#![cfg(desktop)]
+
+use std::str::FromStr;
+use tauri::AppHandle;
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+use tauri_plugin_notification::NotificationExt;
+
+/// Registers or removes GPClient Open from the current OS login startup items.
+/// Supports `"dont_start"`, `"start_minimized"`, and `"start_and_show"`.
+pub fn sync_autostart(at_login: &str) -> Result<(), String> {
+    let exe_path = std::env::current_exe()
+        .map_err(|e| format!("Failed to locate executable: {e}"))?;
+    let exe_str = exe_path.to_string_lossy().to_string();
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        const VALUE_NAME: &str = "GPClientOpen";
+
+        if at_login == "dont_start" {
+            let _ = Command::new("reg.exe")
+                .args(["delete", RUN_KEY, "/v", VALUE_NAME, "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            return Ok(());
+        }
+
+        let cmd_val = if at_login == "start_minimized" {
+            format!("\"{exe_str}\" --minimized")
+        } else {
+            format!("\"{exe_str}\"")
+        };
+
+        let out = Command::new("reg.exe")
+            .args(["add", RUN_KEY, "/v", VALUE_NAME, "/t", "REG_SZ", "/d", &cmd_val, "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Failed to update Windows startup registry: {e}"))?;
+
+        if !out.status.success() {
+            return Err(format!(
+                "Startup registry update failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let home = dirs::home_dir().ok_or_else(|| "Home directory not found.".to_string())?;
+        let agents_dir = home.join("Library").join("LaunchAgents");
+        let plist_path = agents_dir.join("org.gpclientopen.desktop.plist");
+
+        if at_login == "dont_start" {
+            let _ = std::fs::remove_file(&plist_path);
+            return Ok(());
+        }
+
+        std::fs::create_dir_all(&agents_dir).map_err(|e| e.to_string())?;
+        let escaped_exe = exe_str
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let args_xml = if at_login == "start_minimized" {
+            format!("    <string>{escaped_exe}</string>\n    <string>--minimized</string>")
+        } else {
+            format!("    <string>{escaped_exe}</string>")
+        };
+        let plist = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+<plist version=\"1.0\">\n\
+<dict>\n\
+  <key>Label</key>\n\
+  <string>org.gpclientopen.desktop</string>\n\
+  <key>ProgramArguments</key>\n\
+  <array>\n\
+{args_xml}\n\
+  </array>\n\
+  <key>RunAtLoad</key>\n\
+  <true/>\n\
+</dict>\n\
+</plist>\n"
+        );
+        std::fs::write(&plist_path, plist).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let config_home = dirs::config_dir().ok_or_else(|| "Config directory not found.".to_string())?;
+        let autostart_dir = config_home.join("autostart");
+        let desktop_file = autostart_dir.join("gpclient-open.desktop");
+
+        if at_login == "dont_start" {
+            let _ = std::fs::remove_file(&desktop_file);
+            return Ok(());
+        }
+
+        std::fs::create_dir_all(&autostart_dir).map_err(|e| e.to_string())?;
+        let exec_line = if at_login == "start_minimized" {
+            format!("\"{exe_str}\" --minimized")
+        } else {
+            format!("\"{exe_str}\"")
+        };
+        let entry = format!(
+            "[Desktop Entry]\n\
+Type=Application\n\
+Name=GPClient Open\n\
+Comment=Open-source multi-protocol VPN client\n\
+Exec={exec_line}\n\
+Terminal=false\n\
+X-GNOME-Autostart-enabled=true\n"
+        );
+        std::fs::write(&desktop_file, entry).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+/// Registers (or unregisters) the desktop global hotkey to toggle the active VPN profile.
+pub fn sync_global_shortcut(app: &AppHandle, enabled: bool, shortcut_str: &str) {
+    let gs = app.global_shortcut();
+    let _ = gs.unregister_all();
+
+    if !enabled {
+        return;
+    }
+
+    let trimmed = shortcut_str.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+
+    let Ok(parsed) = Shortcut::from_str(trimmed) else {
+        return;
+    };
+
+    let _ = gs.on_shortcut(parsed, |app_handle, _shortcut, event| {
+        if event.state == ShortcutState::Pressed {
+            crate::toggle_active_vpn_from_shortcut(app_handle);
+        }
+    });
+}
+
+/// Sends a native OS desktop notification if permitted by the OS.
+pub fn send_desktop_notification(app: &AppHandle, title: &str, body: &str) {
+    let _ = app
+        .notification()
+        .builder()
+        .title(title)
+        .body(body)
+        .show();
+}

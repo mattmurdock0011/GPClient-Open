@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.3.0 (2026-12-27)
+
+### Added
+- **Real OS Autostart & Minimized Tray Launch (Desktop):** Wired *At Login* (`HKCU\...\Run` on Windows, `LaunchAgents` plist on macOS, `~/.config/autostart` on Linux) and `--minimized` / *Start in Tray* silent launch behavior.
+- **Native Desktop Notifications & Global Hotkey:** Added OS-native desktop toast notifications for connect/unexpected drop/tray disconnect events and a configurable global VPN toggle shortcut (`Ctrl/Cmd+Alt+V`, `Ctrl/Cmd+Shift+V`, `Alt+Shift+V`).
+- **One-Click Connection & DNS / IPv6 Leak Test:** Added built-in diagnostics checking public IPv4 exit address, IPv6 leak exposure, active system DNS resolvers, and gateway TCP/443 latency on both Desktop and Android.
+- **Android Built-In Fortinet FortiGate SSL VPN Engine (`fortinet_proto.rs`):** Added pure-Rust rootless Fortinet FortiGate SSL VPN support (`/remote/logincheck` including 2FA/FortiToken/SMS, `/remote/fortisslvpn_xml` route/DNS parsing, `0x5050` PPP-over-TLS framing, and RFC 1661 LCP + RFC 1332 IPCP negotiation).
+- **Session History & Sanitized Diagnostics Export:** Records the last 30 completed VPN sessions (duration, `↓/↑` bytes, latency, outcome) and exports a scrubbed `.txt` diagnostics report with passwords, session cookies, and tokens automatically redacted.
+
+### Improved
+- **Global Automatic System Locale:** Defaults to **English** worldwide and switches to **Turkish** automatically only when the device/OS locale is Turkish (`tr*`).
+- **English-First Documentation & Releases:** Switched README screenshots and all GitHub Release notes to clean global English.
+
 ## v1.2.0 (2026-12-27)
 
 ### Added

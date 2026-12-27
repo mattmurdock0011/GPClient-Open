@@ -6,7 +6,9 @@ import type {
   HipPreviewReport,
   InstalledAppInfo,
   LanguageCode,
+  NetworkDiagnosticsResult,
   RouteId,
+  SessionHistoryEntry,
   ThemeMode,
   UpdateCheckResult,
   UpdateProgressEvent,
@@ -31,6 +33,7 @@ interface SettingsViewProps {
   section: Exclude<RouteId, "connect" | "logs" | "settings">;
   settings: AppSettings;
   profiles: VpnProfile[];
+  sessionHistory: SessionHistoryEntry[];
   envInfo: EnvironmentInfo | null;
   updateInfo: UpdateCheckResult | null;
   checkingUpdate: boolean;
@@ -41,6 +44,7 @@ interface SettingsViewProps {
   dict: Dictionary;
   onUpdateSettings: (next: AppSettings) => Promise<void>;
   onResetSettings: () => Promise<void>;
+  onClearSessionHistory: () => Promise<void>;
   onRevokePin: (profile: VpnProfile) => Promise<void>;
   onOpenLogs: () => void;
   onOpenBackup: () => void;
@@ -50,10 +54,27 @@ interface SettingsViewProps {
   onLaunchSetup: () => Promise<void>;
 }
 
+function formatSessionDuration(secs: number): string {
+  const h = Math.floor(secs / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  const s = secs % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+function formatCompactBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
 export function SettingsView({
   section,
   settings,
   profiles,
+  sessionHistory,
   envInfo,
   updateInfo,
   checkingUpdate,
@@ -64,6 +85,7 @@ export function SettingsView({
   dict,
   onUpdateSettings,
   onResetSettings,
+  onClearSessionHistory,
   onRevokePin,
   onOpenLogs,
   onOpenBackup,
@@ -76,6 +98,9 @@ export function SettingsView({
   const [tunablesOpen, setTunablesOpen] = useState(false);
   const [hipPreview, setHipPreview] = useState<HipPreviewReport | null>(null);
   const [resetMessage, setResetMessage] = useState<string | null>(null);
+  const [diagResult, setDiagResult] = useState<NetworkDiagnosticsResult | null>(null);
+  const [diagRunning, setDiagRunning] = useState(false);
+  const [diagError, setDiagError] = useState<string | null>(null);
   const [installedApps, setInstalledApps] = useState<InstalledAppInfo[]>([]);
   const [appsLoading, setAppsLoading] = useState(false);
   const [appFilter, setAppFilter] = useState("");
@@ -156,6 +181,39 @@ export function SettingsView({
   const handlePreviewHip = async () => {
     const report = await vpnApi.previewHipReport();
     setHipPreview(report);
+  };
+
+  const handleRunDiagnostics = async () => {
+    setDiagRunning(true);
+    setDiagError(null);
+    try {
+      const res = await vpnApi.runNetworkDiagnostics();
+      setDiagResult(res);
+    } catch (err) {
+      setDiagError(String(err));
+    } finally {
+      setDiagRunning(false);
+    }
+  };
+
+  const handleExportDiagnostics = async () => {
+    try {
+      const text = await vpnApi.exportSanitizedDiagnostics();
+      const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const stamp = new Date().toISOString().slice(0, 10);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `gpclient-diagnostics-${stamp}.txt`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setResetMessage(dict.settings.diagnostics.exportDiagDone);
+      window.setTimeout(() => setResetMessage(null), 3000);
+    } catch (err) {
+      setDiagError(String(err));
+    }
   };
 
   const isAndroid = envInfo?.os === "android";
@@ -261,6 +319,48 @@ export function SettingsView({
                     offLabel={dict.common.off}
                     onChange={(v) => patch({ systemTrayFlyout: v })}
                   />
+
+                  <SwitchRow
+                    id="sw-desktop-notifs"
+                    title={dict.settings.general.notificationsTitle}
+                    description={dict.settings.general.notificationsDesc}
+                    checked={settings.desktopNotifications ?? true}
+                    onLabel={dict.common.on}
+                    offLabel={dict.common.off}
+                    onChange={(v) => patch({ desktopNotifications: v })}
+                  />
+
+                  <SwitchRow
+                    id="sw-global-hotkey"
+                    title={dict.settings.general.hotkeyTitle}
+                    description={dict.settings.general.hotkeyDesc}
+                    checked={settings.globalShortcutEnabled ?? true}
+                    onLabel={dict.common.on}
+                    offLabel={dict.common.off}
+                    onChange={(v) => patch({ globalShortcutEnabled: v })}
+                  />
+
+                  <div className="setting-row">
+                    <div className="setting-copy">
+                      <label htmlFor="sel-hotkey-combo" className="setting-title">
+                        {dict.settings.general.hotkeyKeyTitle}
+                      </label>
+                      <span className="setting-desc">{dict.settings.general.hotkeyKeyDesc}</span>
+                    </div>
+                    <div className="setting-control">
+                      <AppSelect<string>
+                        id="sel-hotkey-combo"
+                        disabled={!(settings.globalShortcutEnabled ?? true)}
+                        value={settings.globalShortcut || "CommandOrControl+Alt+V"}
+                        onChange={(v) => patch({ globalShortcut: v })}
+                        options={[
+                          { value: "CommandOrControl+Alt+V", label: "Ctrl / Cmd + Alt + V" },
+                          { value: "CommandOrControl+Shift+V", label: "Ctrl / Cmd + Shift + V" },
+                          { value: "Alt+Shift+V", label: "Alt + Shift + V" },
+                        ]}
+                      />
+                    </div>
+                  </div>
                 </div>
               </section>
 
@@ -1113,6 +1213,121 @@ export function SettingsView({
           </section>
 
           <section className="section-block">
+            <h2 className="section-heading">{dict.settings.diagnostics.selfTestGroup}</h2>
+            <div className="setting-group">
+              <div className="setting-row setting-row-inline">
+                <div className="setting-copy">
+                  <span className="setting-title">{dict.settings.diagnostics.selfTestTitle}</span>
+                  <span className="setting-desc">{dict.settings.diagnostics.selfTestDesc}</span>
+                </div>
+                <div className="setting-control setting-control-inline">
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={diagRunning}
+                    onClick={() => void handleRunDiagnostics()}
+                  >
+                    <IconRefresh size={14} />
+                    <span>
+                      {diagRunning
+                        ? dict.settings.diagnostics.runningTestBtn
+                        : dict.settings.diagnostics.runTestBtn}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {diagError && (
+                <div className="setting-row">
+                  <span className="field-error">{diagError}</span>
+                </div>
+              )}
+
+              {diagResult && (
+                <div className="setting-row setting-row-stack">
+                  <div className="diag-grid">
+                    <div className="telemetry-item">
+                      <span className="telemetry-label">{dict.settings.diagnostics.publicIpv4Label}</span>
+                      <span className="telemetry-value">
+                        {diagResult.publicIpv4 || dict.settings.diagnostics.notDetected}
+                      </span>
+                    </div>
+                    <div className="telemetry-item">
+                      <span className="telemetry-label">{dict.settings.diagnostics.ipv6StatusLabel}</span>
+                      <span className="telemetry-value">
+                        {diagResult.ipv6Exposed
+                          ? `${dict.settings.diagnostics.ipv6Exposed} (${diagResult.publicIpv6})`
+                          : dict.settings.diagnostics.ipv6Safe}
+                      </span>
+                    </div>
+                    <div className="telemetry-item">
+                      <span className="telemetry-label">{dict.settings.diagnostics.gatewayReachLabel}</span>
+                      <span className="telemetry-value">
+                        {diagResult.gatewayTcpMs != null
+                          ? `${diagResult.gatewayTcpMs} ms`
+                          : dict.settings.diagnostics.notDetected}
+                      </span>
+                    </div>
+                    <div className="telemetry-item">
+                      <span className="telemetry-label">{dict.settings.diagnostics.activeDnsLabel}</span>
+                      <span className="telemetry-value">
+                        {diagResult.dnsServers.length > 0
+                          ? diagResult.dnsServers.slice(0, 3).join(", ")
+                          : dict.settings.diagnostics.notDetected}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </section>
+
+          <section className="section-block">
+            <div className="profiles-header">
+              <h2 className="section-heading">
+                {dict.settings.diagnostics.historyGroup} ({sessionHistory.length})
+              </h2>
+              {sessionHistory.length > 0 && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => void onClearSessionHistory()}
+                >
+                  {dict.settings.diagnostics.clearHistoryBtn}
+                </button>
+              )}
+            </div>
+            <div className="setting-group">
+              {sessionHistory.length === 0 ? (
+                <div className="setting-row">
+                  <span className="setting-desc">{dict.settings.diagnostics.historyEmpty}</span>
+                </div>
+              ) : (
+                sessionHistory.slice(0, 12).map((item) => (
+                  <div key={item.id} className="setting-row">
+                    <div className="setting-copy">
+                      <span className="profile-name-line">
+                        <span className="setting-title">{item.profileName}</span>
+                        <span className="tag">{item.protocol}</span>
+                        {item.latencyMs != null && <span className="tag">{item.latencyMs} ms</span>}
+                      </span>
+                      <span className="setting-mono">
+                        {item.startedAt} • {formatSessionDuration(item.durationSecs)} • ↓{" "}
+                        {formatCompactBytes(item.rxBytes)} / ↑ {formatCompactBytes(item.txBytes)}
+                      </span>
+                    </div>
+                    <span className={`tag ${item.outcome === "disconnected" ? "saved" : ""}`}>
+                      {item.outcome === "disconnected"
+                        ? dict.settings.diagnostics.outcomeNormal
+                        : dict.settings.diagnostics.outcomeError}
+                    </span>
+                  </div>
+                ))
+              )}
+            </div>
+          </section>
+
+          <section className="section-block">
             <h2 className="section-heading">{dict.settings.diagnostics.engineGroup}</h2>
             <div className="setting-group">
               {isAndroid ? (
@@ -1169,6 +1384,18 @@ export function SettingsView({
             <div className="setting-group">
               <div className="setting-row setting-row-inline">
                 <div className="setting-copy">
+                  <span className="setting-title">{dict.settings.diagnostics.exportDiagTitle}</span>
+                  <span className="setting-desc">{dict.settings.diagnostics.exportDiagDesc}</span>
+                </div>
+                <div className="setting-control setting-control-inline">
+                  <button type="button" className="btn" onClick={() => void handleExportDiagnostics()}>
+                    {dict.settings.diagnostics.exportDiagBtn}
+                  </button>
+                </div>
+              </div>
+
+              <div className="setting-row setting-row-inline">
+                <div className="setting-copy">
                   <span className="setting-title">{dict.settings.diagnostics.backupTitle}</span>
                   <span className="setting-desc">{dict.settings.diagnostics.backupDesc}</span>
                 </div>
@@ -1204,7 +1431,7 @@ export function SettingsView({
               <div className="about-title-row">
                 <h1 className="about-title">{dict.appName}</h1>
                 <span className="about-version">
-                  v{envInfo?.appVersion || "1.2.0"}
+                  v{envInfo?.appVersion || "1.3.0"}
                 </span>
                 <span className="tag saved">{dict.settings.about.openSourceBadge}</span>
               </div>

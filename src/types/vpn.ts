@@ -69,6 +69,9 @@ export interface AppSettings {
   systemTrayFlyout: boolean;
   atLogin: "dont_start" | "start_minimized" | "start_and_show";
   onManualLaunch: "show_main" | "minimized";
+  desktopNotifications?: boolean;
+  globalShortcutEnabled?: boolean;
+  globalShortcut?: string;
 
   trafficRouting: "system_vpn" | "local_proxy";
   localProxyPort: number;
@@ -116,10 +119,38 @@ export interface AppSettings {
   featureHighlights: boolean;
 }
 
+export interface SessionHistoryEntry {
+  id: string;
+  profileName: string;
+  server: string;
+  protocol: string;
+  startedAt: string;
+  endedAt: string;
+  durationSecs: number;
+  rxBytes: number;
+  txBytes: number;
+  latencyMs: number | null;
+  outcome: "disconnected" | "error" | string;
+}
+
+export interface NetworkDiagnosticsResult {
+  checkedAt: string;
+  vpnConnected: boolean;
+  assignedVpnIp: string;
+  publicIpv4: string | null;
+  publicIpv6: string | null;
+  ipv6Exposed: boolean;
+  dnsServers: string[];
+  gatewayHost: string;
+  gatewayTcpMs: number | null;
+  dnsResolveOk: boolean;
+}
+
 export interface PersistedStore {
   activeProfileId: string | null;
   profiles: VpnProfile[];
   settings: AppSettings;
+  sessionHistory?: SessionHistoryEntry[];
 }
 
 export interface VpnStatusSnapshot {

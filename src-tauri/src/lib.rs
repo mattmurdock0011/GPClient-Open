@@ -1,5 +1,8 @@
 mod backend;
 mod commands;
+#[cfg(desktop)]
+mod desktop_os;
+mod diagnostics;
 mod models;
 mod storage;
 
@@ -24,7 +27,14 @@ use storage::StorageManager;
 pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_opener::init());
+
+    #[cfg(desktop)]
+    let builder = builder
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build());
+
+    let builder = builder
         .setup(move |app| {
             #[cfg(any(target_os = "android", target_os = "ios"))]
             let storage = {
@@ -39,14 +49,35 @@ pub fn run() {
             let storage = Arc::new(StorageManager::new());
 
             let persisted = storage.load_store();
+            #[cfg(desktop)]
+            let initial_settings = persisted.settings.clone();
             let backend = PlatformBackend::new(Arc::clone(&storage));
 
             let app_state = AppState {
                 storage,
                 store: Mutex::new(persisted),
                 backend: Arc::clone(&backend),
+                latest_diagnostics: Mutex::new(None),
             };
             app.manage(app_state);
+
+            #[cfg(desktop)]
+            {
+                let args: Vec<String> = std::env::args().collect();
+                let start_hidden = args.iter().any(|a| a == "--minimized")
+                    || (initial_settings.on_manual_launch == "minimized"
+                        && !args.iter().any(|a| a == "--show"));
+                if start_hidden {
+                    if let Some(win) = app.get_webview_window("main") {
+                        let _ = win.hide();
+                    }
+                }
+                desktop_os::sync_global_shortcut(
+                    app.handle(),
+                    initial_settings.global_shortcut_enabled,
+                    &initial_settings.global_shortcut,
+                );
+            }
 
             #[cfg(target_os = "android")]
             backend::gpst_android::register_sms_app_handle(app.handle().clone());
@@ -55,9 +86,70 @@ pub fn run() {
             let handle_log = app.handle().clone();
             let handle_cache = app.handle().clone();
             let handle_hip = app.handle().clone();
+            let handle_session = app.handle().clone();
+            #[cfg(desktop)]
+            let prev_vpn_state = Mutex::new(VpnState::Disconnected);
 
             backend.set_callbacks(
                 Arc::new(move |snapshot| {
+                    #[cfg(desktop)]
+                    {
+                        let prev = {
+                            let mut guard = prev_vpn_state.lock().unwrap();
+                            let old = guard.clone();
+                            *guard = snapshot.state.clone();
+                            old
+                        };
+
+                        if prev != snapshot.state {
+                            if let Some(st) = handle_state.try_state::<AppState>() {
+                                let (notify_enabled, is_tr) = {
+                                    let store = st.store.lock().unwrap();
+                                    (
+                                        store.settings.desktop_notifications,
+                                        store.settings.language.eq_ignore_ascii_case("tr"),
+                                    )
+                                };
+                                if notify_enabled {
+                                    match (&prev, &snapshot.state) {
+                                        (_, VpnState::Connected) => {
+                                            let body = if is_tr {
+                                                format!("Bağlandı: {} ({})", snapshot.active_server, snapshot.assigned_ip)
+                                            } else {
+                                                format!("Connected: {} ({})", snapshot.active_server, snapshot.assigned_ip)
+                                            };
+                                            desktop_os::send_desktop_notification(&handle_state, "GPClient Open", &body);
+                                        }
+                                        (VpnState::Connected, VpnState::Error) => {
+                                            let body = if is_tr {
+                                                "VPN bağlantısı beklenmedik şekilde kesildi.".to_string()
+                                            } else {
+                                                "VPN connection dropped unexpectedly.".to_string()
+                                            };
+                                            desktop_os::send_desktop_notification(&handle_state, "GPClient Open", &body);
+                                        }
+                                        (VpnState::Connected, VpnState::Disconnected) => {
+                                            let hidden = handle_state
+                                                .get_webview_window("main")
+                                                .and_then(|w| w.is_visible().ok())
+                                                .map(|v| !v)
+                                                .unwrap_or(false);
+                                            if hidden {
+                                                let body = if is_tr {
+                                                    "VPN bağlantısı kapatıldı.".to_string()
+                                                } else {
+                                                    "VPN disconnected.".to_string()
+                                                };
+                                                desktop_os::send_desktop_notification(&handle_state, "GPClient Open", &body);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     #[cfg(desktop)]
                     if matches!(
                         snapshot.state,
@@ -153,6 +245,18 @@ pub fn run() {
                     store.clone()
                 };
                 let _ = handle_hip.emit("vpn://store", next_store);
+            }));
+
+            backend.set_session_callback(Arc::new(move |entry| {
+                let st = handle_session.state::<AppState>();
+                let next_store = {
+                    let mut store = st.store.lock().unwrap();
+                    store.session_history.insert(0, entry);
+                    store.session_history.truncate(30);
+                    let _ = st.storage.save_store(&store);
+                    store.clone()
+                };
+                let _ = handle_session.emit("vpn://store", next_store);
             }));
 
             // Trusted Wi-Fi automation background monitor (polls only when rule is active)
@@ -313,6 +417,9 @@ pub fn run() {
             commands::authenticate_biometric,
             commands::get_current_wifi_ssid,
             commands::open_system_vpn_settings,
+            commands::run_network_diagnostics,
+            commands::clear_session_history,
+            commands::export_sanitized_diagnostics,
             commands::launch_openconnect_setup,
             commands::reveal_log_file,
             commands::quit_app,
@@ -612,6 +719,48 @@ fn handle_tray_profile_click(app: &tauri::AppHandle, profile_id: String) {
             let _ = backend.connect(&profile, pw, &settings);
         });
     } else if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+#[cfg(desktop)]
+pub fn toggle_active_vpn_from_shortcut(app: &tauri::AppHandle) {
+    let Some(st) = app.try_state::<AppState>() else {
+        return;
+    };
+    let cur = st.backend.status();
+    if !matches!(cur.state, VpnState::Disconnected | VpnState::Error) {
+        let b = Arc::clone(&st.backend);
+        std::thread::spawn(move || {
+            let _ = b.disconnect();
+        });
+        return;
+    }
+
+    let (profile_opt, settings) = {
+        let store = st.store.lock().unwrap();
+        let prof = store
+            .active_profile_id
+            .as_deref()
+            .and_then(|id| store.profiles.iter().find(|p| p.id == id))
+            .or_else(|| store.profiles.first())
+            .cloned();
+        (prof, store.settings.clone())
+    };
+
+    if let Some(profile) = profile_opt {
+        if let Some(pw) = st.storage.get_password(&profile.id) {
+            let b = Arc::clone(&st.backend);
+            std::thread::spawn(move || {
+                let _ = b.connect(&profile, pw, &settings);
+            });
+            return;
+        }
+    }
+
+    if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();

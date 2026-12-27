@@ -1,5 +1,6 @@
 pub mod cstp_proto;
 pub mod esp_proto;
+pub mod fortinet_proto;
 pub mod gp_auth;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]

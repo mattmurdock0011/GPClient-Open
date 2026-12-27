@@ -175,6 +175,28 @@ object VpnBridge {
     }
 
     @JvmStatic
+    fun getSystemLanguage(): String {
+        return try {
+            val lang = java.util.Locale.getDefault().language.orEmpty()
+            if (lang.equals("tr", ignoreCase = true)) "tr" else "en"
+        } catch (_: Throwable) {
+            "en"
+        }
+    }
+
+    @JvmStatic
+    fun getActiveDnsServers(context: Context): String {
+        return try {
+            val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val active = cm?.activeNetwork ?: return ""
+            val lp = cm.getLinkProperties(active) ?: return ""
+            lp.dnsServers.mapNotNull { it.hostAddress?.trim() }.distinct().joinToString(",")
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    @JvmStatic
     fun openSystemVpnSettings(context: Context) {
         try {
             val intent = Intent(android.provider.Settings.ACTION_VPN_SETTINGS).apply {
