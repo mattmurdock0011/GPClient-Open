@@ -1,7 +1,10 @@
+pub mod array_proto;
 pub mod cstp_proto;
 pub mod esp_proto;
+pub mod f5_proto;
 pub mod fortinet_proto;
 pub mod gp_auth;
+pub mod nc_proto;
 pub mod pulse_proto;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]

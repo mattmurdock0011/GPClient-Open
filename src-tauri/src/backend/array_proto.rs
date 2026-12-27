@@ -1,0 +1,404 @@
+#![allow(dead_code)]
+
+//! Pure-Rust Array Networks SSL VPN (`--protocol=array`) protocol helpers:
+//! - `/prx/000/http/localhost/login` form + 2FA challenge parser (`AN_global_var_cookie`)
+//! - `/prx/000/http/localhost/addrcfg` tunnel config parser (IPv4, netmask, MTU, DNS, split routes)
+//! - Framed Array TLS tunnel (`/vpntunnel`) 4-byte `[flags: u16 BE][len: u16 BE]` packet codec
+
+use std::net::Ipv4Addr;
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+pub const ARRAY_FLAG_DATA: u16 = 0x0000;
+pub const ARRAY_FLAG_DATA_ALT: u16 = 0x0001;
+pub const ARRAY_FLAG_KEEPALIVE: u16 = 0x0002;
+pub const ARRAY_FLAG_DISCONNECT: u16 = 0x0003;
+
+static ARRAY_COOKIE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\b(?:AN_global_var_cookie|an_session|AN_SESSION)=([^;\s]+)"#).unwrap()
+});
+static FORM_ACTION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)<form[^>]+action\s*=\s*["']([^"']+)["']"#).unwrap()
+});
+static INPUT_TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?is)<input\b[^>]*>"#).unwrap());
+static ATTR_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)([a-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).unwrap()
+});
+static ERR_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)(?:class\s*=\s*["'][^"']*(?:err|alert|warn)[^"']*["'][^>]*>|error_msg\s*=\s*["'])([^<"']{4,180})"#).unwrap()
+});
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArrayLoginOutcome {
+    Authenticated {
+        session_cookie: String,
+    },
+    Challenge {
+        prompt: String,
+        form_action: String,
+        code_field: String,
+        hidden_fields: Vec<(String, String)>,
+    },
+    Error(String),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ArrayTunnelConfig {
+    pub ip_address: String,
+    pub netmask: String,
+    pub mtu: u32,
+    pub dns_servers: Vec<String>,
+    pub include_routes: Vec<String>,
+    pub exclude_routes: Vec<String>,
+    pub tunnel_path: String,
+}
+
+/// Extracts `AN_global_var_cookie` / `an_session` from HTTP `Set-Cookie` headers or response body.
+pub fn extract_array_session_cookie(set_cookies: &[String], body: &str) -> Option<String> {
+    for raw in set_cookies {
+        if let Some(cap) = ARRAY_COOKIE_RE.captures(raw) {
+            if let Some(val) = cap.get(1) {
+                let s = val.as_str().trim();
+                if !s.is_empty() && !s.eq_ignore_ascii_case("deleted") && s != "0" {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+    if let Some(cap) = ARRAY_COOKIE_RE.captures(body) {
+        if let Some(val) = cap.get(1) {
+            let s = val.as_str().trim().trim_matches('"').trim_matches('\'');
+            if !s.is_empty() && !s.eq_ignore_ascii_case("deleted") && s != "0" {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_tag_attrs(tag: &str) -> Vec<(String, String)> {
+    ATTR_RE
+        .captures_iter(tag)
+        .filter_map(|c| {
+            let k = c.get(1)?.as_str().to_ascii_lowercase();
+            let v = c
+                .get(2)
+                .or_else(|| c.get(3))
+                .or_else(|| c.get(4))
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_default();
+            Some((k, v))
+        })
+        .collect()
+}
+
+/// Parses an Array Networks SSL VPN `/prx/000/http/localhost/login` response.
+pub fn parse_array_login_response(
+    status: u16,
+    set_cookies: &[String],
+    body: &str,
+) -> ArrayLoginOutcome {
+    if let Some(session_cookie) = extract_array_session_cookie(set_cookies, body) {
+        return ArrayLoginOutcome::Authenticated { session_cookie };
+    }
+
+    let lower = body.to_ascii_lowercase();
+    let looks_like_2fa = lower.contains("passcode")
+        || lower.contains("otp")
+        || lower.contains("token")
+        || lower.contains("sms")
+        || lower.contains("challenge")
+        || lower.contains("pwd2")
+        || lower.contains("verification code");
+
+    if looks_like_2fa {
+        let form_action = FORM_ACTION_RE
+            .captures(body)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/prx/000/http/localhost/login".to_string());
+
+        let mut hidden_fields = Vec::new();
+        let mut code_field = String::new();
+
+        for m in INPUT_TAG_RE.find_iter(body) {
+            let attrs = parse_tag_attrs(m.as_str());
+            let itype = attrs
+                .iter()
+                .find(|(k, _)| k == "type")
+                .map(|(_, v)| v.to_ascii_lowercase())
+                .unwrap_or_else(|| "text".to_string());
+            let name = attrs
+                .iter()
+                .find(|(k, _)| k == "name")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            let value = attrs
+                .iter()
+                .find(|(k, _)| k == "value")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
+            if itype == "hidden" || itype == "submit" {
+                hidden_fields.push((name, value));
+            } else if (itype == "password" || itype == "text" || itype == "tel" || itype == "number")
+                && code_field.is_empty()
+            {
+                code_field = name;
+            }
+        }
+
+        if code_field.is_empty() {
+            code_field = "pwd2".to_string();
+        }
+        return ArrayLoginOutcome::Challenge {
+            prompt: "Enter your Array Networks verification code".to_string(),
+            form_action,
+            code_field,
+            hidden_fields,
+        };
+    }
+
+    if let Some(cap) = ERR_RE.captures(body) {
+        if let Some(msg) = cap.get(1) {
+            let clean = msg.as_str().trim();
+            if !clean.is_empty() {
+                return ArrayLoginOutcome::Error(format!("Array VPN login failed: {clean}"));
+            }
+        }
+    }
+
+    if status >= 400 {
+        return ArrayLoginOutcome::Error(format!("Array VPN authentication failed (HTTP {status})."));
+    }
+
+    ArrayLoginOutcome::Error(
+        "Array VPN login did not return a session cookie (verify username, password, or method)."
+            .to_string(),
+    )
+}
+
+/// Parses Array Networks `/prx/000/http/localhost/addrcfg` configuration body
+/// (handles `key=value`, colon-separated headers, and XML-like elements).
+pub fn parse_array_addrcfg(body: &str) -> Result<ArrayTunnelConfig, String> {
+    let mut cfg = ArrayTunnelConfig {
+        mtu: 1380,
+        tunnel_path: "/vpntunnel".to_string(),
+        ..Default::default()
+    };
+
+    for raw_line in body.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let pair = line
+            .split_once('=')
+            .or_else(|| line.split_once(':'));
+        let Some((k, v)) = pair else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "ip" | "assign_ip" | "client_ip" | "ipaddr" | "x-an-ip" => {
+                if val.parse::<Ipv4Addr>().is_ok() {
+                    cfg.ip_address = val.to_string();
+                }
+            }
+            "netmask" | "mask" | "x-an-netmask" => {
+                if val.parse::<Ipv4Addr>().is_ok() {
+                    cfg.netmask = val.to_string();
+                }
+            }
+            "mtu" | "x-an-mtu" => {
+                if let Ok(m) = val.parse::<u32>() {
+                    if (576..=1500).contains(&m) {
+                        cfg.mtu = m;
+                    }
+                }
+            }
+            "tunnel" | "tunnel_path" | "x-an-tunnel" => {
+                if val.starts_with('/') {
+                    cfg.tunnel_path = val.to_string();
+                }
+            }
+            "dns" | "dns1" | "dns2" | "dns_server" | "x-an-dns" => {
+                for tok in val.split([',', ' ', ';']) {
+                    let t = tok.trim();
+                    if t.parse::<Ipv4Addr>().is_ok() && !cfg.dns_servers.contains(&t.to_string()) {
+                        cfg.dns_servers.push(t.to_string());
+                    }
+                }
+            }
+            "route" | "include" | "split_include" | "x-an-include" => {
+                for tok in val.split([',', ';']) {
+                    if let Some(cidr) = normalize_route(tok) {
+                        if !cfg.include_routes.contains(&cidr) {
+                            cfg.include_routes.push(cidr);
+                        }
+                    }
+                }
+            }
+            "exclude" | "split_exclude" | "x-an-exclude" => {
+                for tok in val.split([',', ';']) {
+                    if let Some(cidr) = normalize_route(tok) {
+                        if !cfg.exclude_routes.contains(&cidr) {
+                            cfg.exclude_routes.push(cidr);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if cfg.ip_address.is_empty() {
+        return Err("Array VPN addrcfg response did not include an assigned IPv4 address.".to_string());
+    }
+    if cfg.include_routes.is_empty() {
+        cfg.include_routes.push("0.0.0.0/0".to_string());
+    }
+    Ok(cfg)
+}
+
+fn normalize_route(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (ip_str, mask_part) = if let Some((a, b)) = trimmed.split_once('/') {
+        (a.trim(), b.trim())
+    } else {
+        let mut parts = trimmed.split_whitespace();
+        let ip = parts.next()?;
+        let mask = parts.next().unwrap_or("32");
+        (ip, mask)
+    };
+    let ip: Ipv4Addr = ip_str.parse().ok()?;
+    let prefix = if let Ok(p) = mask_part.parse::<u8>() {
+        if p > 32 {
+            return None;
+        }
+        p
+    } else if let Ok(mask_ip) = mask_part.parse::<Ipv4Addr>() {
+        u32::from(mask_ip).count_ones() as u8
+    } else {
+        return None;
+    };
+    Some(format!("{ip}/{prefix}"))
+}
+
+/// Builds the Array Networks TLS tunnel HTTP handshake request (`GET /vpntunnel`).
+pub fn build_array_tunnel_request(host_port: &str, tunnel_path: &str, session_cookie: &str) -> String {
+    let path = if tunnel_path.starts_with('/') {
+        tunnel_path
+    } else {
+        "/vpntunnel"
+    };
+    format!(
+        "GET {path} HTTP/1.1\r\n\
+Host: {host_port}\r\n\
+Cookie: AN_global_var_cookie={session_cookie}\r\n\
+X-AN-Session: {session_cookie}\r\n\
+User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\
+Connection: Keep-Alive\r\n\r\n"
+    )
+}
+
+/// Encodes an Array Networks framed TLS tunnel packet:
+/// `[flags: u16 BE][payload_len: u16 BE][payload...]`
+pub fn encode_array_frame(flags: u16, payload: &[u8]) -> Vec<u8> {
+    let len = payload.len() as u16;
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.extend_from_slice(&flags.to_be_bytes());
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Decodes a 4-byte Array Networks TLS tunnel header -> `(flags, payload_len)`.
+pub fn decode_array_header(hdr: &[u8; 4]) -> Option<(u16, usize)> {
+    let flags = u16::from_be_bytes([hdr[0], hdr[1]]);
+    let plen = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
+    if plen > 65535 {
+        return None;
+    }
+    Some((flags, plen))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_array_login_cookie_2fa_and_addrcfg() {
+        let cookies = vec!["AN_global_var_cookie=arr_tok_987654; Path=/; Secure".to_string()];
+        assert_eq!(
+            parse_array_login_response(200, &cookies, ""),
+            ArrayLoginOutcome::Authenticated {
+                session_cookie: "arr_tok_987654".to_string()
+            }
+        );
+
+        let html = r#"
+<form action="/prx/000/http/localhost/login" method="post">
+  <input type="hidden" name="state" value="step2" />
+  <input type="password" name="pwd2" placeholder="OTP passcode" />
+</form>"#;
+        match parse_array_login_response(200, &[], html) {
+            ArrayLoginOutcome::Challenge {
+                form_action,
+                code_field,
+                hidden_fields,
+                ..
+            } => {
+                assert_eq!(form_action, "/prx/000/http/localhost/login");
+                assert_eq!(code_field, "pwd2");
+                assert!(hidden_fields.contains(&("state".to_string(), "step2".to_string())));
+            }
+            other => panic!("Expected Challenge, got {other:?}"),
+        }
+
+        let cfg_text = "\
+assign_ip=10.88.14.22\n\
+netmask=255.255.255.0\n\
+mtu=1364\n\
+dns=10.88.0.53, 8.8.8.8\n\
+split_include=10.88.0.0/16, 172.22.0.0 255.255.0.0\n\
+split_exclude=192.168.0.0/24\n\
+tunnel_path=/vpntunnel\n";
+        let cfg = parse_array_addrcfg(cfg_text).unwrap();
+        assert_eq!(cfg.ip_address, "10.88.14.22");
+        assert_eq!(cfg.netmask, "255.255.255.0");
+        assert_eq!(cfg.mtu, 1364);
+        assert_eq!(cfg.dns_servers, vec!["10.88.0.53", "8.8.8.8"]);
+        assert_eq!(cfg.include_routes, vec!["10.88.0.0/16", "172.22.0.0/16"]);
+        assert_eq!(cfg.exclude_routes, vec!["192.168.0.0/24"]);
+        assert_eq!(cfg.tunnel_path, "/vpntunnel");
+    }
+
+    #[test]
+    fn round_trips_array_tunnel_frames() {
+        let mut fake_ip = vec![0x45, 0x00, 0x00, 0x18];
+        fake_ip.resize(24, 0x55);
+        let wire = encode_array_frame(ARRAY_FLAG_DATA, &fake_ip);
+        let hdr: [u8; 4] = wire[..4].try_into().unwrap();
+        let (flags, plen) = decode_array_header(&hdr).unwrap();
+        assert_eq!(flags, ARRAY_FLAG_DATA);
+        assert_eq!(plen, fake_ip.len());
+        assert_eq!(&wire[4..], fake_ip.as_slice());
+
+        let ka = encode_array_frame(ARRAY_FLAG_KEEPALIVE, &[]);
+        let ka_hdr: [u8; 4] = ka[..4].try_into().unwrap();
+        assert_eq!(decode_array_header(&ka_hdr), Some((ARRAY_FLAG_KEEPALIVE, 0)));
+    }
+}

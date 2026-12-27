@@ -1,0 +1,426 @@
+#![allow(dead_code)]
+
+//! Pure-Rust F5 BIG-IP APM (`--protocol=f5`) SSL VPN protocol helpers:
+//! - `/my.policy` form login + secondary 2FA/OTP challenge parser (`MRHSession` cookie)
+//! - `/vdesk/vpn/index.php3?outform=xml&client_version=2.0` XML profile/route/DNS parser
+//! - HDLC-free PPP-over-TLS (`/myvpn?sess=...&hdlc_framing=no&ipv4=1`) frame codec
+//!   (reuses RFC 1661 LCP / RFC 1332 IPCP helpers from `fortinet_proto`)
+
+use std::net::Ipv4Addr;
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+static MRHSESSION_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)\bMRHSession=([^;\s]+)"#).unwrap());
+static FORM_ACTION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)<form[^>]+action\s*=\s*["']([^"']+)["']"#).unwrap()
+});
+static INPUT_TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?is)<input\b[^>]*>"#).unwrap());
+static ATTR_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)([a-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).unwrap()
+});
+static ERR_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)id\s*=\s*["'](?:credentials_table_postheader|error|auth_error)["'][^>]*>\s*([^<]{4,180})"#).unwrap()
+});
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum F5LoginOutcome {
+    Authenticated {
+        mrh_session: String,
+    },
+    Challenge {
+        prompt: String,
+        form_action: String,
+        code_field: String,
+        hidden_fields: Vec<(String, String)>,
+    },
+    Error(String),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct F5TunnelProfile {
+    pub session_id: String,
+    pub resource_z: String,
+    pub ip_address: String,
+    pub mtu: u32,
+    pub dns_servers: Vec<String>,
+    pub include_routes: Vec<String>,
+    pub exclude_routes: Vec<String>,
+}
+
+/// Extracts `MRHSession=<token>` from HTTP `Set-Cookie` headers.
+pub fn extract_mrh_session(set_cookies: &[String]) -> Option<String> {
+    for raw in set_cookies {
+        if let Some(cap) = MRHSESSION_RE.captures(raw) {
+            if let Some(val) = cap.get(1) {
+                let s = val.as_str().trim();
+                if !s.is_empty() && !s.eq_ignore_ascii_case("deleted") && s != "0" {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_tag_attrs(tag: &str) -> Vec<(String, String)> {
+    ATTR_RE
+        .captures_iter(tag)
+        .filter_map(|c| {
+            let k = c.get(1)?.as_str().to_ascii_lowercase();
+            let v = c
+                .get(2)
+                .or_else(|| c.get(3))
+                .or_else(|| c.get(4))
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_default();
+            Some((k, v))
+        })
+        .collect()
+}
+
+/// Evaluates an F5 BIG-IP APM `/my.policy` response:
+/// - Redirect (`302`) to `/vdesk/...` or presence of `F5_ST` / webtop indicates login succeeded.
+/// - HTML containing OTP/passcode/`_F5_challenge` form triggers `F5LoginOutcome::Challenge`.
+pub fn parse_f5_login_response(
+    status: u16,
+    location: Option<&str>,
+    set_cookies: &[String],
+    body: &str,
+    existing_session: Option<&str>,
+) -> F5LoginOutcome {
+    let session = extract_mrh_session(set_cookies)
+        .or_else(|| existing_session.map(|s| s.to_string()).filter(|s| !s.is_empty()));
+
+    let loc_lower = location.unwrap_or("").to_ascii_lowercase();
+    let lower = body.to_ascii_lowercase();
+
+    if loc_lower.contains("/vdesk/")
+        || loc_lower.contains("webtop")
+        || lower.contains("/vdesk/webtop")
+        || lower.contains("/vdesk/vpn/")
+    {
+        if let Some(mrh_session) = session {
+            return F5LoginOutcome::Authenticated { mrh_session };
+        }
+        return F5LoginOutcome::Error(
+            "F5 BIG-IP login redirected to webtop without an MRHSession cookie.".to_string(),
+        );
+    }
+
+    let looks_like_2fa = lower.contains("_f5_challenge")
+        || lower.contains("passcode")
+        || lower.contains("otp")
+        || lower.contains("verification code")
+        || lower.contains("token code")
+        || lower.contains("sms")
+        || lower.contains("two-factor")
+        || lower.contains("mfa");
+
+    if looks_like_2fa {
+        let form_action = FORM_ACTION_RE
+            .captures(body)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/my.policy".to_string());
+
+        let mut hidden_fields = Vec::new();
+        let mut code_field = String::new();
+
+        for m in INPUT_TAG_RE.find_iter(body) {
+            let attrs = parse_tag_attrs(m.as_str());
+            let itype = attrs
+                .iter()
+                .find(|(k, _)| k == "type")
+                .map(|(_, v)| v.to_ascii_lowercase())
+                .unwrap_or_else(|| "text".to_string());
+            let name = attrs
+                .iter()
+                .find(|(k, _)| k == "name")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            let value = attrs
+                .iter()
+                .find(|(k, _)| k == "value")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
+            if itype == "hidden" || itype == "submit" {
+                hidden_fields.push((name, value));
+            } else if (itype == "password" || itype == "text" || itype == "tel" || itype == "number")
+                && code_field.is_empty()
+            {
+                code_field = name;
+            }
+        }
+
+        if code_field.is_empty() {
+            code_field = "_F5_challenge".to_string();
+        }
+        return F5LoginOutcome::Challenge {
+            prompt: "Enter your F5 BIG-IP APM verification code".to_string(),
+            form_action,
+            code_field,
+            hidden_fields,
+        };
+    }
+
+    if let Some(cap) = ERR_RE.captures(body) {
+        if let Some(msg) = cap.get(1) {
+            let clean = msg.as_str().trim();
+            if !clean.is_empty() {
+                return F5LoginOutcome::Error(format!("F5 BIG-IP login failed: {clean}"));
+            }
+        }
+    }
+
+    if status >= 400 {
+        return F5LoginOutcome::Error(format!("F5 BIG-IP authentication failed (HTTP {status})."));
+    }
+
+    F5LoginOutcome::Error(
+        "F5 BIG-IP login did not reach webtop (verify username, password, or APM policy)."
+            .to_string(),
+    )
+}
+
+/// Parses F5 BIG-IP `/vdesk/vpn/index.php3?outform=xml&client_version=2.0` XML profile.
+pub fn parse_f5_vpn_profile_xml(xml: &str, fallback_session: &str) -> Result<F5TunnelProfile, String> {
+    let doc = roxmltree::Document::parse(xml)
+        .map_err(|e| format!("F5 VPN profile XML parse failed: {e}"))?;
+
+    let mut prof = F5TunnelProfile {
+        session_id: fallback_session.to_string(),
+        mtu: 1380,
+        ..Default::default()
+    };
+
+    for node in doc.descendants().filter(|n| n.is_element()) {
+        let tag = node.tag_name().name();
+        let text = node.text().map(str::trim).unwrap_or("");
+
+        match tag {
+            "Session_ID" | "session_id" if !text.is_empty() => {
+                prof.session_id = text.to_string();
+            }
+            "ur_Z" | "Z" if !text.is_empty() => {
+                prof.resource_z = text.to_string();
+            }
+            "object" | "favorite" => {
+                if prof.resource_z.is_empty() {
+                    if let Some(id) = node.attribute("ID").or_else(|| node.attribute("id")) {
+                        if !id.trim().is_empty() {
+                            prof.resource_z = id.trim().to_string();
+                        }
+                    }
+                }
+            }
+            "client_ip" | "assigned_ip" | "ipv4" if text.parse::<Ipv4Addr>().is_ok() => {
+                prof.ip_address = text.to_string();
+            }
+            "MTU" | "mtu" => {
+                if let Ok(m) = text.parse::<u32>() {
+                    if (576..=1500).contains(&m) {
+                        prof.mtu = m;
+                    }
+                }
+            }
+            t if t.starts_with("DNS") || t.eq_ignore_ascii_case("dns") => {
+                for tok in text.split([',', ' ', ';']) {
+                    let clean = tok.trim();
+                    if clean.parse::<Ipv4Addr>().is_ok() && !prof.dns_servers.contains(&clean.to_string()) {
+                        prof.dns_servers.push(clean.to_string());
+                    }
+                }
+            }
+            t if t.starts_with("LAN") && !t.to_ascii_lowercase().contains("exclude") => {
+                parse_f5_route_list(text, &mut prof.include_routes);
+            }
+            t if t.to_ascii_lowercase().contains("exclude") => {
+                parse_f5_route_list(text, &mut prof.exclude_routes);
+            }
+            _ => {}
+        }
+    }
+
+    if prof.include_routes.is_empty() {
+        prof.include_routes.push("0.0.0.0/0".to_string());
+    }
+    Ok(prof)
+}
+
+fn parse_f5_route_list(raw: &str, dest: &mut Vec<String>) {
+    // Supports mixed "10.0.0.0/255.0.0.0", "10.0.0.0/8", and space-separated pairs "10.0.0.0 255.0.0.0"
+    for entry in raw.split([',', ';', '\n', '\r']) {
+        let parts: Vec<&str> = entry.split_whitespace().collect();
+        let mut i = 0;
+        while i < parts.len() {
+            if let Some((ip_str, mask_str)) = parts[i].split_once('/') {
+                if let Some(cidr) = pair_to_cidr(ip_str.trim(), mask_str.trim()) {
+                    if !dest.contains(&cidr) {
+                        dest.push(cidr);
+                    }
+                }
+                i += 1;
+            } else if i + 1 < parts.len() && parts[i + 1].parse::<Ipv4Addr>().is_ok() {
+                if let Some(cidr) = pair_to_cidr(parts[i], parts[i + 1]) {
+                    if !dest.contains(&cidr) {
+                        dest.push(cidr);
+                    }
+                }
+                i += 2;
+            } else {
+                if let Some(cidr) = pair_to_cidr(parts[i], "32") {
+                    if !dest.contains(&cidr) {
+                        dest.push(cidr);
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+}
+
+fn pair_to_cidr(ip_str: &str, mask_part: &str) -> Option<String> {
+    let ip: Ipv4Addr = ip_str.parse().ok()?;
+    let prefix = if let Ok(p) = mask_part.parse::<u8>() {
+        if p > 32 {
+            return None;
+        }
+        p
+    } else if let Ok(mask_ip) = mask_part.parse::<Ipv4Addr>() {
+        u32::from(mask_ip).count_ones() as u8
+    } else {
+        return None;
+    };
+    Some(format!("{ip}/{prefix}"))
+}
+
+/// Builds the F5 BIG-IP `/myvpn` HDLC-free PPP-over-TLS upgrade request.
+pub fn build_f5_myvpn_request(host_port: &str, session_id: &str, resource_z: &str) -> String {
+    let z_param = if resource_z.trim().is_empty() {
+        String::new()
+    } else {
+        format!("&Z={}", urlencoding::encode(resource_z.trim()))
+    };
+    format!(
+        "GET /myvpn?sess={}&hdlc_framing=no&ipv4=1&ipv6=0{z_param} HTTP/1.1\r\n\
+Host: {host_port}\r\n\
+Cookie: MRHSession={session_id}\r\n\
+User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\
+Connection: Keep-Alive\r\n\r\n",
+        urlencoding::encode(session_id)
+    )
+}
+
+/// Encodes a raw PPP frame for F5 BIG-IP `hdlc_framing=no` TLS transport:
+/// `[frame_len: u16 BE][ppp_proto: u16 BE][payload...]`
+pub fn encode_f5_ppp_frame(ppp_protocol: u16, payload: &[u8]) -> Vec<u8> {
+    let frame_len = (2 + payload.len()) as u16;
+    let mut out = Vec::with_capacity(2 + frame_len as usize);
+    out.extend_from_slice(&frame_len.to_be_bytes());
+    out.extend_from_slice(&ppp_protocol.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Decodes an F5 `hdlc_framing=no` PPP frame body (stripping optional `0xFF 0x03` HDLC address/control bytes)
+/// into `(ppp_protocol, payload)`.
+pub fn decode_f5_ppp_body(body: &[u8]) -> Option<(u16, &[u8])> {
+    let slice = if body.len() >= 4 && body[0] == 0xFF && body[1] == 0x03 {
+        &body[2..]
+    } else {
+        body
+    };
+    if slice.len() < 2 {
+        return None;
+    }
+    // Single-byte compressed PPP protocol (odd byte, e.g. 0x21 for IPv4)
+    if (slice[0] & 0x01) != 0 {
+        return Some((slice[0] as u16, &slice[1..]));
+    }
+    let proto = u16::from_be_bytes([slice[0], slice[1]]);
+    Some((proto, &slice[2..]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::fortinet_proto::PPP_PROTO_IPV4;
+
+    #[test]
+    fn parses_f5_login_mrhsession_and_2fa_form() {
+        let cookies = vec!["MRHSession=0123456789abcdef0123456789abcdef; path=/; secure".to_string()];
+        assert_eq!(
+            parse_f5_login_response(302, Some("/vdesk/webtop.eui?webtop=/Common/corp"), &cookies, "", None),
+            F5LoginOutcome::Authenticated {
+                mrh_session: "0123456789abcdef0123456789abcdef".to_string()
+            }
+        );
+
+        let html = r#"
+<form id="auth_form" action="/my.policy" method="post">
+  <input type="hidden" name="vhost" value="standard" />
+  <input type="password" name="_F5_challenge" />
+</form>"#;
+        match parse_f5_login_response(200, None, &[], html, Some("sess1")) {
+            F5LoginOutcome::Challenge {
+                form_action,
+                code_field,
+                hidden_fields,
+                ..
+            } => {
+                assert_eq!(form_action, "/my.policy");
+                assert_eq!(code_field, "_F5_challenge");
+                assert!(hidden_fields.contains(&("vhost".to_string(), "standard".to_string())));
+            }
+            other => panic!("Expected Challenge, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_f5_vpn_profile_xml_routes_and_dns() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<favorite>
+  <object ID="/Common/corp_na">
+    <Session_ID>abcdef123456</Session_ID>
+    <ur_Z>res-z-99</ur_Z>
+    <DNS0>10.50.0.53</DNS0>
+    <DNS1>10.50.0.54</DNS1>
+    <MTU>1360</MTU>
+    <LAN0>10.50.0.0/255.255.0.0 172.18.0.0 255.255.0.0</LAN0>
+    <LAN_exclude>192.168.1.0/24</LAN_exclude>
+  </object>
+</favorite>"#;
+        let prof = parse_f5_vpn_profile_xml(xml, "fallback").unwrap();
+        assert_eq!(prof.session_id, "abcdef123456");
+        assert_eq!(prof.resource_z, "res-z-99");
+        assert_eq!(prof.mtu, 1360);
+        assert_eq!(prof.dns_servers, vec!["10.50.0.53", "10.50.0.54"]);
+        assert_eq!(prof.include_routes, vec!["10.50.0.0/16", "172.18.0.0/16"]);
+        assert_eq!(prof.exclude_routes, vec!["192.168.1.0/24"]);
+    }
+
+    #[test]
+    fn round_trips_f5_ppp_frames_with_optional_addr_ctrl() {
+        let payload = [0x45u8, 0x00, 0x00, 0x14, 0x11, 0x22];
+        let wire = encode_f5_ppp_frame(PPP_PROTO_IPV4, &payload);
+        let len = u16::from_be_bytes([wire[0], wire[1]]) as usize;
+        assert_eq!(len, wire.len() - 2);
+        let (proto, body) = decode_f5_ppp_body(&wire[2..]).unwrap();
+        assert_eq!(proto, PPP_PROTO_IPV4);
+        assert_eq!(body, &payload);
+
+        // Also handle optional 0xFF 0x03 HDLC prefix
+        let mut with_ac = vec![0xFF, 0x03];
+        with_ac.extend_from_slice(&wire[2..]);
+        let (proto2, body2) = decode_f5_ppp_body(&with_ac).unwrap();
+        assert_eq!(proto2, PPP_PROTO_IPV4);
+        assert_eq!(body2, &payload);
+    }
+}

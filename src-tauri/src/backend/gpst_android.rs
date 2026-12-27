@@ -15,11 +15,16 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 use tauri::{Emitter, Manager};
 
+use crate::backend::array_proto::{
+    self, ArrayLoginOutcome, ARRAY_FLAG_DATA, ARRAY_FLAG_DATA_ALT, ARRAY_FLAG_DISCONNECT,
+    ARRAY_FLAG_KEEPALIVE,
+};
 use crate::backend::cstp_proto::{
     self, CstpAuthStep, CstpTunnelConfig, CSTP_MAGIC, CSTP_PKT_DATA, CSTP_PKT_DISCONNECT,
     CSTP_PKT_DPD_REQ, CSTP_PKT_DPD_RESP, CSTP_PKT_KEEPALIVE,
 };
 use crate::backend::esp_proto::{EspParams, EspSession};
+use crate::backend::f5_proto::{self, F5LoginOutcome};
 use crate::backend::fortinet_proto::{
     self, FortiAuthStep, LCP_CONF_ACK, LCP_CONF_NAK, LCP_CONF_REJ, LCP_CONF_REQ, LCP_ECHO_REPLY,
     LCP_ECHO_REQ, LCP_TERM_ACK, LCP_TERM_REQ, PPP_PROTO_IPCP, PPP_PROTO_IPV4, PPP_PROTO_LCP,
@@ -27,6 +32,7 @@ use crate::backend::fortinet_proto::{
 use crate::backend::gp_auth::{
     self, GatewayLoginAuth, GatewayTunnelConfig, GpClientIdentity, GpHttpOutcome,
 };
+use crate::backend::nc_proto;
 use crate::backend::pulse_proto::{
     self, PulseLoginOutcome, IFT_TYPE_CONFIG, IFT_TYPE_IP_PACKET, IFT_TYPE_KEEPALIVE,
     IFT_VENDOR_JUNIPER,
@@ -374,23 +380,32 @@ impl AndroidVpnBackend {
         password: String,
         settings: AppSettings,
     ) {
-        if profile.protocol == VpnProtocol::Anyconnect {
-            self.run_android_cstp_session(profile, password, settings);
-            return;
-        }
-        if profile.protocol == VpnProtocol::Fortinet {
-            self.run_android_fortinet_session(profile, password, settings);
-            return;
-        }
-        if profile.protocol == VpnProtocol::Pulse {
-            self.run_android_pulse_session(profile, password, settings);
-            return;
-        }
-        if profile.protocol != VpnProtocol::Gp {
-            self.fail_with(
-                "Android built-in engine currently supports GlobalProtect, Cisco AnyConnect, Fortinet FortiGate, and Ivanti / Pulse profiles.".to_string(),
-            );
-            return;
+        match profile.protocol {
+            VpnProtocol::Anyconnect => {
+                self.run_android_cstp_session(profile, password, settings);
+                return;
+            }
+            VpnProtocol::Fortinet => {
+                self.run_android_fortinet_session(profile, password, settings);
+                return;
+            }
+            VpnProtocol::Pulse => {
+                self.run_android_pulse_session(profile, password, settings);
+                return;
+            }
+            VpnProtocol::Nc => {
+                self.run_android_nc_session(profile, password, settings);
+                return;
+            }
+            VpnProtocol::F5 => {
+                self.run_android_f5_session(profile, password, settings);
+                return;
+            }
+            VpnProtocol::Array => {
+                self.run_android_array_session(profile, password, settings);
+                return;
+            }
+            VpnProtocol::Gp => {}
         }
 
         let username = profile.username.trim().to_string();
@@ -774,7 +789,16 @@ impl AndroidVpnBackend {
         }
 
         // 2. Fetch Gateway tunnel config (`POST /ssl-vpn/getconfig.esp`)
-        let final_client = match gp_auth::build_http_client(&final_identity, settings.ignore_cert_errors) {
+        let gw_pin_opt = if gateway.host.eq_ignore_ascii_case(&profile.server) {
+            pin_opt
+        } else {
+            None
+        };
+        let final_client = match gp_auth::build_http_client_pinned(
+            &final_identity,
+            settings.ignore_cert_errors,
+            gw_pin_opt,
+        ) {
             Ok(c) => c,
             Err(e) => {
                 self.fail_with(e);
@@ -806,7 +830,7 @@ impl AndroidVpnBackend {
         self.emit_log(
             "INFO",
             format!(
-                "[GPClient Open] VPN IP: {}, MTU: {}, DNS: {}, Rotalar: {}",
+                "[GPClient Open] VPN IP: {}, MTU: {}, DNS: {}, Routes: {}",
                 tunnel_cfg.ip_address,
                 tunnel_cfg.mtu,
                 tunnel_cfg.dns_servers.join(", "),
@@ -2866,6 +2890,1509 @@ Cookie: {cookie_header}\r\n\r\n"
         let _ = jni_stop_vpn_service();
         let _ = client
             .get(format!("{origin}/dana-na/auth/logout.cgi"))
+            .header(reqwest::header::COOKIE, &cookie_header)
+            .send();
+        {
+            let mut rt = self.runtime.lock().unwrap();
+            rt.tun_fd = -1;
+            rt.active = false;
+        }
+        if let Some(e) = err_msg {
+            self.snapshot_and_record_session(&profile.name, "error");
+            self.fail_with(e);
+        } else {
+            self.snapshot_and_record_session(&profile.name, "disconnected");
+            let snap = {
+                let mut rt = self.runtime.lock().unwrap();
+                rt.status = VpnStatusSnapshot {
+                    state: VpnState::Disconnected,
+                    message: "Disconnected.".to_string(),
+                    ..VpnStatusSnapshot::default()
+                };
+                rt.status.clone()
+            };
+            self.emit_state(snap);
+        }
+    }
+
+    /// Pure-Rust rootless Juniper Network Connect (`--protocol=nc`, oNCP) Android engine:
+    /// 1) HTTPS `/dana-na/auth/.../login.cgi` auth + 2FA -> `DSID` cookie
+    /// 2) Raw TLS `GET /dana/na?prot=1&svc=4` + oNCP KMP client hello & TLV config negotiation
+    /// 3) Android `VpnService` TUN + bidirectional oNCP length-prefixed IPv4 packet pump
+    fn run_android_nc_session(
+        self: &Arc<Self>,
+        profile: VpnProfile,
+        password: String,
+        settings: AppSettings,
+    ) {
+        let username = profile.username.trim().to_string();
+        if username.is_empty() {
+            self.fail_with("Please enter a valid username.".to_string());
+            return;
+        }
+        let stop_flag = self.runtime.lock().unwrap().stop_flag.clone();
+        let bare = profile
+            .server
+            .trim()
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/');
+        let host_port = bare.split('/').next().unwrap_or(bare);
+        let (host_only, port) = match host_port.rsplit_once(':') {
+            Some((h, p)) => (h, p.parse::<u16>().unwrap_or(443)),
+            None => (host_port, 443),
+        };
+        let origin = format!("https://{host_port}");
+
+        self.emit_log(
+            "INFO",
+            format!("[GPClient Open] Starting Android Juniper Network Connect (oNCP): {host_port}"),
+        );
+
+        let pin_opt = {
+            let p = profile.server_cert_pin.trim();
+            if p.is_empty() { None } else { Some(p) }
+        };
+        let nc_tls_cfg = match gp_auth::build_android_rustls_config_pinned(
+            settings.ignore_cert_errors,
+            pin_opt,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                self.fail_with(e);
+                return;
+            }
+        };
+        let client = match reqwest::blocking::Client::builder()
+            .tls_backend_preconfigured(nc_tls_cfg)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(20))
+            .user_agent("Mozilla/5.0 (compatible; GPClient-Open)")
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                self.fail_with(format!("Failed to build Juniper NC HTTP client: {e}"));
+                return;
+            }
+        };
+
+        let login_url = format!("{origin}/dana-na/auth/url_default/login.cgi");
+        let mut form: Vec<(String, String)> = vec![
+            ("tz_offset".to_string(), "0".to_string()),
+            ("username".to_string(), username),
+            ("password".to_string(), password),
+            ("btnSubmit".to_string(), "Sign In".to_string()),
+        ];
+        if !profile.auth_group.trim().is_empty() {
+            form.push(("realm".to_string(), profile.auth_group.trim().to_string()));
+        }
+
+        let resp = match client.post(&login_url).form(&form).send() {
+            Ok(r) => r,
+            Err(e) => {
+                self.fail_with(format!("Juniper NC gateway unreachable: {e}"));
+                return;
+            }
+        };
+        let status_code = resp.status().as_u16();
+        let cookies: Vec<String> = resp
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
+            .collect();
+        let body = resp.text().unwrap_or_default();
+
+        let dsid = match pulse_proto::parse_pulse_login_response(status_code, &cookies, &body) {
+            PulseLoginOutcome::Authenticated { dsid } => dsid,
+            PulseLoginOutcome::Challenge {
+                prompt,
+                form_action,
+                code_field,
+                hidden_fields,
+            } => {
+                let Some(code) = self.wait_for_sms(&prompt) else {
+                    self.fail_with("2FA verification cancelled.".to_string());
+                    return;
+                };
+                let action_url = if form_action.starts_with("http://") || form_action.starts_with("https://") {
+                    form_action
+                } else if form_action.starts_with('/') {
+                    format!("{origin}{form_action}")
+                } else {
+                    format!("{origin}/{form_action}")
+                };
+                let mut chal_form = hidden_fields;
+                chal_form.push((code_field, code));
+                let cookie_hdr = cookies
+                    .iter()
+                    .filter_map(|c| c.split(';').next().map(|s| s.trim().to_string()))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let mut req_b = client.post(&action_url).form(&chal_form);
+                if !cookie_hdr.is_empty() {
+                    req_b = req_b.header(reqwest::header::COOKIE, &cookie_hdr);
+                }
+                let resp2 = match req_b.send() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.fail_with(format!("Juniper NC 2FA submission failed: {e}"));
+                        return;
+                    }
+                };
+                let s2 = resp2.status().as_u16();
+                let c2: Vec<String> = resp2
+                    .headers()
+                    .get_all(reqwest::header::SET_COOKIE)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
+                    .collect();
+                let b2 = resp2.text().unwrap_or_default();
+                match pulse_proto::parse_pulse_login_response(s2, &c2, &b2) {
+                    PulseLoginOutcome::Authenticated { dsid } => dsid,
+                    PulseLoginOutcome::Error(e) => {
+                        self.fail_with(e);
+                        return;
+                    }
+                    PulseLoginOutcome::Challenge { .. } => {
+                        self.fail_with("Juniper NC gateway rejected the verification code.".to_string());
+                        return;
+                    }
+                }
+            }
+            PulseLoginOutcome::Error(e) => {
+                self.fail_with(e);
+                return;
+            }
+        };
+
+        let cookie_header = format!("DSID={dsid}");
+        self.emit_log("INFO", "[GPClient Open] Juniper DSID authenticated; negotiating oNCP TLS tunnel...".to_string());
+
+        let Some(addr) = (host_only, port)
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut it| it.next())
+        else {
+            self.fail_with(format!("Could not resolve Juniper NC gateway host: {host_only}"));
+            return;
+        };
+        let tcp = match TcpStream::connect_timeout(&addr, Duration::from_secs(15)) {
+            Ok(s) => s,
+            Err(e) => {
+                self.fail_with(format!("Juniper NC TCP connection failed: {e}"));
+                return;
+            }
+        };
+        let _ = tcp.set_nodelay(true);
+        let _ = tcp.set_read_timeout(Some(Duration::from_millis(25)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
+
+        let tls_cfg = match gp_auth::build_android_rustls_config_pinned(
+            settings.ignore_cert_errors,
+            pin_opt,
+        ) {
+            Ok(c) => Arc::new(c),
+            Err(e) => {
+                self.fail_with(e);
+                return;
+            }
+        };
+        let Ok(server_name) = ServerName::try_from(host_only.to_string()) else {
+            self.fail_with("Invalid Juniper NC gateway TLS hostname.".to_string());
+            return;
+        };
+        let Ok(conn) = ClientConnection::new(tls_cfg, server_name) else {
+            self.fail_with("Juniper NC TLS handshake setup failed.".to_string());
+            return;
+        };
+        let mut tls = StreamOwned::new(conn, tcp);
+
+        let oncp_req = nc_proto::build_oncp_tunnel_request(host_port, &dsid);
+        if let Err(e) = tls.write_all(oncp_req.as_bytes()).and_then(|_| tls.flush()) {
+            self.fail_with(format!("Juniper oNCP request failed: {e}"));
+            return;
+        }
+
+        let mut hdr_bytes = Vec::with_capacity(512);
+        let mut one = [0u8; 1];
+        let hdr_deadline = Instant::now() + Duration::from_secs(10);
+        while hdr_bytes.len() < 8192
+            && Instant::now() < hdr_deadline
+            && !stop_flag.load(Ordering::SeqCst)
+        {
+            match read_exact_interruptible(&mut tls, &mut one, &stop_flag) {
+                Ok(()) => {
+                    hdr_bytes.push(one[0]);
+                    if hdr_bytes.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    self.fail_with(format!("Juniper oNCP handshake error: {e}"));
+                    return;
+                }
+            }
+        }
+        let resp_hdr = String::from_utf8_lossy(&hdr_bytes);
+        let first_line = resp_hdr.lines().next().unwrap_or("");
+        if !first_line.contains("200") && !first_line.contains("101") {
+            self.fail_with(format!("Juniper oNCP tunnel rejected: {first_line}"));
+            return;
+        }
+
+        let hello = nc_proto::build_oncp_kmp_hello("GPClientOpen");
+        if let Err(e) = tls.write_all(&hello).and_then(|_| tls.flush()) {
+            self.fail_with(format!("Juniper oNCP KMP hello send failed: {e}"));
+            return;
+        }
+
+        let mut nc_cfg = nc_proto::NcTunnelConfig {
+            mtu: 1380,
+            ..Default::default()
+        };
+        let mut len_hdr = [0u8; 2];
+        let mut rec_buf = vec![0u8; 65536];
+        let neg_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < neg_deadline && !stop_flag.load(Ordering::SeqCst) {
+            match tls.read(&mut len_hdr[..1]) {
+                Ok(0) => {
+                    self.fail_with("Juniper oNCP gateway closed tunnel during negotiation.".to_string());
+                    return;
+                }
+                Ok(1) => {
+                    if read_exact_interruptible(&mut tls, &mut len_hdr[1..], &stop_flag).is_err() {
+                        break;
+                    }
+                    let rec_len = u16::from_le_bytes(len_hdr) as usize;
+                    if rec_len == 0 {
+                        continue;
+                    }
+                    if read_exact_interruptible(&mut tls, &mut rec_buf[..rec_len], &stop_flag).is_err() {
+                        break;
+                    }
+                    let parsed = nc_proto::parse_oncp_kmp_config(&rec_buf[..rec_len]);
+                    if !parsed.ip_address.is_empty() {
+                        nc_cfg = parsed;
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(_) => break,
+            }
+        }
+
+        if nc_cfg.ip_address.is_empty() {
+            self.fail_with("Juniper oNCP gateway did not assign an IPv4 address.".to_string());
+            return;
+        }
+        if let Some(custom_mtu) = settings.mtu {
+            if (576..=1500).contains(&custom_mtu) {
+                nc_cfg.mtu = custom_mtu;
+            }
+        }
+        apply_profile_custom_network(
+            &mut nc_cfg.include_routes,
+            &mut nc_cfg.exclude_routes,
+            &mut nc_cfg.dns_servers,
+            &profile,
+            settings.allow_lan && !settings.android_kill_switch,
+        );
+
+        let tun_fd = match jni_establish_vpn_tunnel(
+            &nc_cfg.ip_address,
+            nc_cfg.mtu,
+            &nc_cfg.dns_servers,
+            &nc_cfg.include_routes,
+            &nc_cfg.exclude_routes,
+            host_only,
+            &settings.split_tunnel_mode,
+            &settings.split_tunnel_apps,
+            settings.android_kill_switch,
+        ) {
+            Ok(fd) if fd >= 0 => fd,
+            _ => {
+                let _ = client
+                    .get(format!("{origin}/dana-na/auth/logout.cgi"))
+                    .header(reqwest::header::COOKIE, &cookie_header)
+                    .send();
+                self.fail_with("Android VPN permission denied or TUN interface failed.".to_string());
+                return;
+            }
+        };
+
+        unsafe {
+            let flags = libc::fcntl(tun_fd, libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(tun_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+
+        let snap = {
+            let mut rt = self.runtime.lock().unwrap();
+            rt.tun_fd = tun_fd;
+            rt.status.state = VpnState::Connected;
+            rt.status.active_server = bare.to_string();
+            rt.status.assigned_ip = nc_cfg.ip_address.clone();
+            rt.status.tunnel_protocol = "Juniper NC (oNCP TLS)".to_string();
+            rt.status.connected_at_epoch_ms = Some(Utc::now().timestamp_millis());
+            rt.status.gateway_ip = host_only.to_string();
+            rt.status.mtu = Some(nc_cfg.mtu);
+            rt.status.dns_servers = nc_cfg.dns_servers.clone();
+            rt.status.include_routes = nc_cfg.include_routes.clone();
+            rt.status.exclude_routes = nc_cfg.exclude_routes.clone();
+            rt.status.message = format!("Connected ({})", nc_cfg.ip_address);
+            rt.status.clone()
+        };
+        self.emit_log(
+            "INFO",
+            format!("[GPClient Open] Android Juniper oNCP tunnel active ({})", nc_cfg.ip_address),
+        );
+        self.emit_state(snap);
+
+        let mut tun_buf = vec![0u8; 4096];
+        let mut last_ka = Instant::now();
+        let mut last_stats = Instant::now();
+        let mut total_rx: u64 = 0;
+        let mut total_tx: u64 = 0;
+        let mut prev_rx: u64 = 0;
+        let mut prev_tx: u64 = 0;
+        let mut err_msg: Option<String> = None;
+        let latency_atomic = spawn_android_latency_probe(host_only.to_string(), stop_flag.clone());
+
+        while !stop_flag.load(Ordering::SeqCst) {
+            loop {
+                let n = unsafe {
+                    libc::read(tun_fd, tun_buf.as_mut_ptr() as *mut libc::c_void, tun_buf.len())
+                };
+                if n > 0 {
+                    let pkt_len = n as usize;
+                    if pkt_len >= 20 && (tun_buf[0] >> 4) == 4 && pkt_len <= 16384 {
+                        let wire = nc_proto::encode_oncp_data_record(&tun_buf[..pkt_len]);
+                        if let Err(e) = tls.write_all(&wire) {
+                            err_msg = Some(format!("Juniper oNCP write error: {e}"));
+                            break;
+                        }
+                        total_tx = total_tx.saturating_add(pkt_len as u64);
+                    }
+                } else {
+                    break;
+                }
+            }
+            if err_msg.is_some() {
+                break;
+            }
+
+            if last_ka.elapsed() >= Duration::from_secs(20) {
+                let _ = tls
+                    .write_all(&nc_proto::encode_oncp_keepalive())
+                    .and_then(|_| tls.flush());
+                last_ka = Instant::now();
+            }
+
+            match tls.read(&mut len_hdr[..1]) {
+                Ok(0) => {
+                    if !stop_flag.load(Ordering::SeqCst) {
+                        err_msg = Some("Juniper NC gateway closed oNCP tunnel.".to_string());
+                    }
+                    break;
+                }
+                Ok(1) => {
+                    if let Err(e) = read_exact_interruptible(&mut tls, &mut len_hdr[1..], &stop_flag) {
+                        if !stop_flag.load(Ordering::SeqCst) {
+                            err_msg = Some(format!("Juniper oNCP header read error: {e}"));
+                        }
+                        break;
+                    }
+                    let rec_len = u16::from_le_bytes(len_hdr) as usize;
+                    if rec_len == 0 {
+                        continue;
+                    }
+                    if let Err(e) = read_exact_interruptible(&mut tls, &mut rec_buf[..rec_len], &stop_flag) {
+                        if !stop_flag.load(Ordering::SeqCst) {
+                            err_msg = Some(format!("Juniper oNCP payload read error: {e}"));
+                        }
+                        break;
+                    }
+                    for pkt in nc_proto::decode_oncp_record(&rec_buf[..rec_len]) {
+                        total_rx = total_rx.saturating_add(pkt.len() as u64);
+                        unsafe {
+                            libc::write(tun_fd, pkt.as_ptr() as *const libc::c_void, pkt.len());
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(e) => {
+                    if !stop_flag.load(Ordering::SeqCst) {
+                        err_msg = Some(format!("Juniper oNCP read error: {e}"));
+                    }
+                    break;
+                }
+            }
+
+            let elapsed_ms = last_stats.elapsed().as_millis() as u64;
+            if elapsed_ms >= 2000 {
+                let rx_bps = total_rx.saturating_sub(prev_rx).saturating_mul(1000) / elapsed_ms;
+                let tx_bps = total_tx.saturating_sub(prev_tx).saturating_mul(1000) / elapsed_ms;
+                prev_rx = total_rx;
+                prev_tx = total_tx;
+                last_stats = Instant::now();
+                let lat = read_atomic_latency(&latency_atomic);
+                self.update_live_telemetry(total_rx, total_tx, rx_bps, tx_bps, lat);
+            }
+        }
+
+        unsafe {
+            libc::close(tun_fd);
+        }
+        let _ = jni_stop_vpn_service();
+        let _ = client
+            .get(format!("{origin}/dana-na/auth/logout.cgi"))
+            .header(reqwest::header::COOKIE, &cookie_header)
+            .send();
+        {
+            let mut rt = self.runtime.lock().unwrap();
+            rt.tun_fd = -1;
+            rt.active = false;
+        }
+        if let Some(e) = err_msg {
+            self.snapshot_and_record_session(&profile.name, "error");
+            self.fail_with(e);
+        } else {
+            self.snapshot_and_record_session(&profile.name, "disconnected");
+            let snap = {
+                let mut rt = self.runtime.lock().unwrap();
+                rt.status = VpnStatusSnapshot {
+                    state: VpnState::Disconnected,
+                    message: "Disconnected.".to_string(),
+                    ..VpnStatusSnapshot::default()
+                };
+                rt.status.clone()
+            };
+            self.emit_state(snap);
+        }
+    }
+
+    /// Pure-Rust rootless F5 BIG-IP APM (`--protocol=f5`) Android engine:
+    /// 1) HTTPS `/my.policy` login + optional 2FA -> `MRHSession` cookie
+    /// 2) `/vdesk/vpn/index.php3?outform=xml&client_version=2.0` profile/route/DNS XML fetch
+    /// 3) Raw TLS `GET /myvpn?sess=...&hdlc_framing=no&ipv4=1` + RFC 1661 LCP / RFC 1332 IPCP negotiation
+    /// 4) Android `VpnService` TUN + bidirectional PPP-over-TLS IPv4 packet pump
+    fn run_android_f5_session(
+        self: &Arc<Self>,
+        profile: VpnProfile,
+        password: String,
+        settings: AppSettings,
+    ) {
+        let username = profile.username.trim().to_string();
+        if username.is_empty() {
+            self.fail_with("Please enter a valid username.".to_string());
+            return;
+        }
+        let stop_flag = self.runtime.lock().unwrap().stop_flag.clone();
+        let bare = profile
+            .server
+            .trim()
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/');
+        let host_port = bare.split('/').next().unwrap_or(bare);
+        let (host_only, port) = match host_port.rsplit_once(':') {
+            Some((h, p)) => (h, p.parse::<u16>().unwrap_or(443)),
+            None => (host_port, 443),
+        };
+        let origin = format!("https://{host_port}");
+
+        self.emit_log(
+            "INFO",
+            format!("[GPClient Open] Starting Android F5 BIG-IP APM SSL VPN: {host_port}"),
+        );
+
+        let pin_opt = {
+            let p = profile.server_cert_pin.trim();
+            if p.is_empty() { None } else { Some(p) }
+        };
+        let f5_tls_cfg = match gp_auth::build_android_rustls_config_pinned(
+            settings.ignore_cert_errors,
+            pin_opt,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                self.fail_with(e);
+                return;
+            }
+        };
+        let client = match reqwest::blocking::Client::builder()
+            .tls_backend_preconfigured(f5_tls_cfg)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(20))
+            .user_agent("Mozilla/5.0 (compatible; GPClient-Open)")
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                self.fail_with(format!("Failed to build F5 HTTP client: {e}"));
+                return;
+            }
+        };
+
+        // Initial GET /my.policy to obtain starting MRHSession cookie
+        let policy_url = format!("{origin}/my.policy");
+        let init_session = client
+            .get(&policy_url)
+            .send()
+            .ok()
+            .and_then(|r| {
+                let c: Vec<String> = r
+                    .headers()
+                    .get_all(reqwest::header::SET_COOKIE)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
+                    .collect();
+                f5_proto::extract_mrh_session(&c)
+            });
+
+        let mut login_req = client.post(&policy_url).form(&[
+            ("username", username.as_str()),
+            ("password", password.as_str()),
+            ("vhost", "standard"),
+        ]);
+        if let Some(ref s) = init_session {
+            login_req = login_req.header(reqwest::header::COOKIE, format!("MRHSession={s}"));
+        }
+
+        let resp = match login_req.send() {
+            Ok(r) => r,
+            Err(e) => {
+                self.fail_with(format!("F5 BIG-IP gateway unreachable: {e}"));
+                return;
+            }
+        };
+        let status_code = resp.status().as_u16();
+        let location = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let cookies: Vec<String> = resp
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
+            .collect();
+        let body = resp.text().unwrap_or_default();
+
+        let mrh_session = match f5_proto::parse_f5_login_response(
+            status_code,
+            location.as_deref(),
+            &cookies,
+            &body,
+            init_session.as_deref(),
+        ) {
+            F5LoginOutcome::Authenticated { mrh_session } => mrh_session,
+            F5LoginOutcome::Challenge {
+                prompt,
+                form_action,
+                code_field,
+                hidden_fields,
+            } => {
+                let Some(code) = self.wait_for_sms(&prompt) else {
+                    self.fail_with("2FA verification cancelled.".to_string());
+                    return;
+                };
+                let cur_sess = f5_proto::extract_mrh_session(&cookies).or(init_session);
+                let action_url = if form_action.starts_with("http://") || form_action.starts_with("https://") {
+                    form_action
+                } else if form_action.starts_with('/') {
+                    format!("{origin}{form_action}")
+                } else {
+                    format!("{origin}/{form_action}")
+                };
+                let mut chal_form = hidden_fields;
+                chal_form.push((code_field, code));
+                let mut req2 = client.post(&action_url).form(&chal_form);
+                if let Some(ref s) = cur_sess {
+                    req2 = req2.header(reqwest::header::COOKIE, format!("MRHSession={s}"));
+                }
+                let resp2 = match req2.send() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.fail_with(format!("F5 2FA submission failed: {e}"));
+                        return;
+                    }
+                };
+                let s2 = resp2.status().as_u16();
+                let loc2 = resp2
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string());
+                let c2: Vec<String> = resp2
+                    .headers()
+                    .get_all(reqwest::header::SET_COOKIE)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
+                    .collect();
+                let b2 = resp2.text().unwrap_or_default();
+                match f5_proto::parse_f5_login_response(
+                    s2,
+                    loc2.as_deref(),
+                    &c2,
+                    &b2,
+                    cur_sess.as_deref(),
+                ) {
+                    F5LoginOutcome::Authenticated { mrh_session } => mrh_session,
+                    F5LoginOutcome::Error(e) => {
+                        self.fail_with(e);
+                        return;
+                    }
+                    F5LoginOutcome::Challenge { .. } => {
+                        self.fail_with("F5 BIG-IP gateway rejected the verification code.".to_string());
+                        return;
+                    }
+                }
+            }
+            F5LoginOutcome::Error(e) => {
+                self.fail_with(e);
+                return;
+            }
+        };
+
+        let cookie_header = format!("MRHSession={mrh_session}");
+        let profile_xml = match client
+            .get(format!("{origin}/vdesk/vpn/index.php3?outform=xml&client_version=2.0"))
+            .header(reqwest::header::COOKIE, &cookie_header)
+            .send()
+        {
+            Ok(r) => r.text().unwrap_or_default(),
+            Err(e) => {
+                self.fail_with(format!("F5 VPN profile XML fetch failed: {e}"));
+                return;
+            }
+        };
+
+        let mut f5_prof = match f5_proto::parse_f5_vpn_profile_xml(&profile_xml, &mrh_session) {
+            Ok(p) => p,
+            Err(e) => {
+                self.fail_with(e);
+                return;
+            }
+        };
+        if let Some(custom_mtu) = settings.mtu {
+            if (576..=1500).contains(&custom_mtu) {
+                f5_prof.mtu = custom_mtu;
+            }
+        }
+        apply_profile_custom_network(
+            &mut f5_prof.include_routes,
+            &mut f5_prof.exclude_routes,
+            &mut f5_prof.dns_servers,
+            &profile,
+            settings.allow_lan && !settings.android_kill_switch,
+        );
+
+        let Some(addr) = (host_only, port)
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut it| it.next())
+        else {
+            self.fail_with(format!("F5 DNS resolution failed ({host_only})."));
+            return;
+        };
+        let tcp = match TcpStream::connect_timeout(&addr, Duration::from_secs(15)) {
+            Ok(s) => s,
+            Err(e) => {
+                self.fail_with(format!("F5 TCP connection failed: {e}"));
+                return;
+            }
+        };
+        let _ = tcp.set_nodelay(true);
+        let _ = tcp.set_read_timeout(Some(Duration::from_millis(25)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
+
+        let tls_cfg = match gp_auth::build_android_rustls_config_pinned(
+            settings.ignore_cert_errors,
+            pin_opt,
+        ) {
+            Ok(c) => Arc::new(c),
+            Err(e) => {
+                self.fail_with(e);
+                return;
+            }
+        };
+        let Ok(sni) = ServerName::try_from(host_only.to_string()) else {
+            self.fail_with("Invalid F5 gateway TLS hostname.".to_string());
+            return;
+        };
+        let Ok(conn) = ClientConnection::new(tls_cfg, sni) else {
+            self.fail_with("F5 TLS handshake setup failed.".to_string());
+            return;
+        };
+        let mut tls = StreamOwned::new(conn, tcp);
+
+        let myvpn_req = f5_proto::build_f5_myvpn_request(host_port, &f5_prof.session_id, &f5_prof.resource_z);
+        if let Err(e) = tls.write_all(myvpn_req.as_bytes()).and_then(|_| tls.flush()) {
+            self.fail_with(format!("F5 /myvpn tunnel handshake failed: {e}"));
+            return;
+        }
+
+        let mut hdr_bytes = Vec::with_capacity(512);
+        let mut one = [0u8; 1];
+        let hdr_deadline = Instant::now() + Duration::from_secs(10);
+        while hdr_bytes.len() < 8192
+            && Instant::now() < hdr_deadline
+            && !stop_flag.load(Ordering::SeqCst)
+        {
+            match read_exact_interruptible(&mut tls, &mut one, &stop_flag) {
+                Ok(()) => {
+                    hdr_bytes.push(one[0]);
+                    if hdr_bytes.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    self.fail_with(format!("F5 /myvpn response header error: {e}"));
+                    return;
+                }
+            }
+        }
+        let resp_hdr = String::from_utf8_lossy(&hdr_bytes);
+        let first_line = resp_hdr.lines().next().unwrap_or("");
+        if !first_line.contains("200") {
+            self.fail_with(format!("F5 /myvpn tunnel rejected: {first_line}"));
+            return;
+        }
+
+        // Negotiate RFC 1661 LCP + RFC 1332 IPCP over F5 HDLC-free PPP-over-TLS
+        let mut assigned_ip = f5_prof
+            .ip_address
+            .parse::<Ipv4Addr>()
+            .unwrap_or(Ipv4Addr::UNSPECIFIED);
+        let mut lcp_id: u8 = 1;
+        let mut ipcp_id: u8 = 1;
+        let _ = tls.write_all(&f5_proto::encode_f5_ppp_frame(
+            PPP_PROTO_LCP,
+            &fortinet_proto::build_lcp_conf_req(lcp_id, f5_prof.mtu as u16),
+        ));
+        let _ = tls.flush();
+
+        let mut len_hdr = [0u8; 2];
+        let mut frame_buf = vec![0u8; 65536];
+        let mut lcp_up = false;
+        let mut ipcp_up = false;
+        let nego_deadline = Instant::now() + Duration::from_secs(12);
+
+        while (!lcp_up || !ipcp_up) && Instant::now() < nego_deadline && !stop_flag.load(Ordering::SeqCst) {
+            if read_exact_interruptible(&mut tls, &mut len_hdr, &stop_flag).is_err() {
+                break;
+            }
+            let flen = u16::from_be_bytes(len_hdr) as usize;
+            if flen == 0 || read_exact_interruptible(&mut tls, &mut frame_buf[..flen], &stop_flag).is_err() {
+                break;
+            }
+            let Some((proto, payload)) = f5_proto::decode_f5_ppp_body(&frame_buf[..flen]) else {
+                continue;
+            };
+            if payload.len() < 4 {
+                continue;
+            }
+            let code = payload[0];
+            let id = payload[1];
+            let body = &payload[4..];
+
+            if proto == PPP_PROTO_LCP {
+                match code {
+                    LCP_CONF_REQ => {
+                        let ack = fortinet_proto::build_ppp_ctrl_packet(LCP_CONF_ACK, id, body);
+                        let _ = tls.write_all(&f5_proto::encode_f5_ppp_frame(PPP_PROTO_LCP, &ack));
+                        let _ = tls.flush();
+                    }
+                    LCP_CONF_ACK => {
+                        lcp_up = true;
+                        let req = fortinet_proto::build_ipcp_conf_req(ipcp_id, assigned_ip);
+                        let _ = tls.write_all(&f5_proto::encode_f5_ppp_frame(PPP_PROTO_IPCP, &req));
+                        let _ = tls.flush();
+                    }
+                    LCP_CONF_NAK | LCP_CONF_REJ => {
+                        lcp_id = lcp_id.wrapping_add(1);
+                        let req = fortinet_proto::build_ppp_ctrl_packet(LCP_CONF_REQ, lcp_id, &[]);
+                        let _ = tls.write_all(&f5_proto::encode_f5_ppp_frame(PPP_PROTO_LCP, &req));
+                        let _ = tls.flush();
+                    }
+                    LCP_ECHO_REQ => {
+                        let rep = fortinet_proto::build_ppp_ctrl_packet(LCP_ECHO_REPLY, id, body);
+                        let _ = tls.write_all(&f5_proto::encode_f5_ppp_frame(PPP_PROTO_LCP, &rep));
+                        let _ = tls.flush();
+                    }
+                    _ => {}
+                }
+            } else if proto == PPP_PROTO_IPCP {
+                match code {
+                    LCP_CONF_REQ => {
+                        let ack = fortinet_proto::build_ppp_ctrl_packet(LCP_CONF_ACK, id, body);
+                        let _ = tls.write_all(&f5_proto::encode_f5_ppp_frame(PPP_PROTO_IPCP, &ack));
+                        let _ = tls.flush();
+                    }
+                    LCP_CONF_NAK => {
+                        if let Some(ip) = fortinet_proto::parse_ipcp_ip_option(body) {
+                            assigned_ip = ip;
+                        }
+                        ipcp_id = ipcp_id.wrapping_add(1);
+                        let req = fortinet_proto::build_ipcp_conf_req(ipcp_id, assigned_ip);
+                        let _ = tls.write_all(&f5_proto::encode_f5_ppp_frame(PPP_PROTO_IPCP, &req));
+                        let _ = tls.flush();
+                    }
+                    LCP_CONF_ACK => {
+                        ipcp_up = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if assigned_ip == Ipv4Addr::UNSPECIFIED {
+            self.fail_with("F5 BIG-IP IPCP did not assign a VPN IPv4 address.".to_string());
+            return;
+        }
+        let ip_str = assigned_ip.to_string();
+
+        let tun_fd = match jni_establish_vpn_tunnel(
+            &ip_str,
+            f5_prof.mtu,
+            &f5_prof.dns_servers,
+            &f5_prof.include_routes,
+            &f5_prof.exclude_routes,
+            host_only,
+            &settings.split_tunnel_mode,
+            &settings.split_tunnel_apps,
+            settings.android_kill_switch,
+        ) {
+            Ok(fd) if fd >= 0 => fd,
+            _ => {
+                let _ = client
+                    .get(format!("{origin}/vdesk/hangup.php3"))
+                    .header(reqwest::header::COOKIE, &cookie_header)
+                    .send();
+                self.fail_with("Android VPN permission denied or TUN interface failed.".to_string());
+                return;
+            }
+        };
+
+        unsafe {
+            let flags = libc::fcntl(tun_fd, libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(tun_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+
+        let snap = {
+            let mut rt = self.runtime.lock().unwrap();
+            rt.tun_fd = tun_fd;
+            rt.status.state = VpnState::Connected;
+            rt.status.active_server = bare.to_string();
+            rt.status.assigned_ip = ip_str.clone();
+            rt.status.tunnel_protocol = "F5 BIG-IP (PPP-TLS)".to_string();
+            rt.status.connected_at_epoch_ms = Some(Utc::now().timestamp_millis());
+            rt.status.gateway_ip = host_only.to_string();
+            rt.status.mtu = Some(f5_prof.mtu);
+            rt.status.dns_servers = f5_prof.dns_servers.clone();
+            rt.status.include_routes = f5_prof.include_routes.clone();
+            rt.status.exclude_routes = f5_prof.exclude_routes.clone();
+            rt.status.message = format!("Connected ({ip_str})");
+            rt.status.clone()
+        };
+        self.emit_log(
+            "INFO",
+            format!("[GPClient Open] Android F5 BIG-IP PPP-TLS tunnel active ({ip_str})"),
+        );
+        self.emit_state(snap);
+
+        let mut tun_buf = vec![0u8; 4096];
+        let mut last_echo = Instant::now();
+        let mut last_stats = Instant::now();
+        let mut total_rx: u64 = 0;
+        let mut total_tx: u64 = 0;
+        let mut prev_rx: u64 = 0;
+        let mut prev_tx: u64 = 0;
+        let mut err_msg: Option<String> = None;
+        let latency_atomic = spawn_android_latency_probe(host_only.to_string(), stop_flag.clone());
+
+        while !stop_flag.load(Ordering::SeqCst) {
+            loop {
+                let n = unsafe {
+                    libc::read(tun_fd, tun_buf.as_mut_ptr() as *mut libc::c_void, tun_buf.len())
+                };
+                if n > 0 {
+                    let pkt_len = n as usize;
+                    if pkt_len >= 20 && (tun_buf[0] >> 4) == 4 && pkt_len <= 16384 {
+                        let wire = f5_proto::encode_f5_ppp_frame(PPP_PROTO_IPV4, &tun_buf[..pkt_len]);
+                        if let Err(e) = tls.write_all(&wire) {
+                            err_msg = Some(format!("F5 PPP write error: {e}"));
+                            break;
+                        }
+                        total_tx = total_tx.saturating_add(pkt_len as u64);
+                    }
+                } else {
+                    break;
+                }
+            }
+            if err_msg.is_some() {
+                break;
+            }
+
+            if last_echo.elapsed() >= Duration::from_secs(20) {
+                lcp_id = lcp_id.wrapping_add(1);
+                let echo = fortinet_proto::build_ppp_ctrl_packet(LCP_ECHO_REQ, lcp_id, &[0, 0, 0, 0]);
+                let _ = tls
+                    .write_all(&f5_proto::encode_f5_ppp_frame(PPP_PROTO_LCP, &echo))
+                    .and_then(|_| tls.flush());
+                last_echo = Instant::now();
+            }
+
+            match tls.read(&mut len_hdr[..1]) {
+                Ok(0) => {
+                    if !stop_flag.load(Ordering::SeqCst) {
+                        err_msg = Some("F5 BIG-IP gateway closed PPP tunnel.".to_string());
+                    }
+                    break;
+                }
+                Ok(1) => {
+                    if let Err(e) = read_exact_interruptible(&mut tls, &mut len_hdr[1..], &stop_flag) {
+                        if !stop_flag.load(Ordering::SeqCst) {
+                            err_msg = Some(format!("F5 frame length read error: {e}"));
+                        }
+                        break;
+                    }
+                    let flen = u16::from_be_bytes(len_hdr) as usize;
+                    if flen == 0 {
+                        continue;
+                    }
+                    if let Err(e) = read_exact_interruptible(&mut tls, &mut frame_buf[..flen], &stop_flag) {
+                        if !stop_flag.load(Ordering::SeqCst) {
+                            err_msg = Some(format!("F5 payload read error: {e}"));
+                        }
+                        break;
+                    }
+                    if let Some((proto, payload)) = f5_proto::decode_f5_ppp_body(&frame_buf[..flen]) {
+                        if proto == PPP_PROTO_IPV4 && !payload.is_empty() {
+                            total_rx = total_rx.saturating_add(payload.len() as u64);
+                            unsafe {
+                                libc::write(tun_fd, payload.as_ptr() as *const libc::c_void, payload.len());
+                            }
+                        } else if proto == PPP_PROTO_LCP && payload.len() >= 4 {
+                            match payload[0] {
+                                LCP_ECHO_REQ => {
+                                    let rep = fortinet_proto::build_ppp_ctrl_packet(
+                                        LCP_ECHO_REPLY,
+                                        payload[1],
+                                        &payload[4..],
+                                    );
+                                    let _ = tls
+                                        .write_all(&f5_proto::encode_f5_ppp_frame(PPP_PROTO_LCP, &rep))
+                                        .and_then(|_| tls.flush());
+                                }
+                                LCP_TERM_REQ => {
+                                    let ack = fortinet_proto::build_ppp_ctrl_packet(
+                                        LCP_TERM_ACK,
+                                        payload[1],
+                                        &[],
+                                    );
+                                    let _ = tls.write_all(&f5_proto::encode_f5_ppp_frame(
+                                        PPP_PROTO_LCP,
+                                        &ack,
+                                    ));
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(e) => {
+                    if !stop_flag.load(Ordering::SeqCst) {
+                        err_msg = Some(format!("F5 PPP read error: {e}"));
+                    }
+                    break;
+                }
+            }
+
+            let elapsed_ms = last_stats.elapsed().as_millis() as u64;
+            if elapsed_ms >= 2000 {
+                let rx_bps = total_rx.saturating_sub(prev_rx).saturating_mul(1000) / elapsed_ms;
+                let tx_bps = total_tx.saturating_sub(prev_tx).saturating_mul(1000) / elapsed_ms;
+                prev_rx = total_rx;
+                prev_tx = total_tx;
+                last_stats = Instant::now();
+                let lat = read_atomic_latency(&latency_atomic);
+                self.update_live_telemetry(total_rx, total_tx, rx_bps, tx_bps, lat);
+            }
+        }
+
+        unsafe {
+            libc::close(tun_fd);
+        }
+        let _ = jni_stop_vpn_service();
+        let _ = client
+            .get(format!("{origin}/vdesk/hangup.php3"))
+            .header(reqwest::header::COOKIE, &cookie_header)
+            .send();
+        {
+            let mut rt = self.runtime.lock().unwrap();
+            rt.tun_fd = -1;
+            rt.active = false;
+        }
+        if let Some(e) = err_msg {
+            self.snapshot_and_record_session(&profile.name, "error");
+            self.fail_with(e);
+        } else {
+            self.snapshot_and_record_session(&profile.name, "disconnected");
+            let snap = {
+                let mut rt = self.runtime.lock().unwrap();
+                rt.status = VpnStatusSnapshot {
+                    state: VpnState::Disconnected,
+                    message: "Disconnected.".to_string(),
+                    ..VpnStatusSnapshot::default()
+                };
+                rt.status.clone()
+            };
+            self.emit_state(snap);
+        }
+    }
+
+    /// Pure-Rust rootless Array Networks SSL VPN (`--protocol=array`) Android engine:
+    /// 1) HTTPS `/prx/000/http/localhost/login` + optional 2FA -> `AN_global_var_cookie`
+    /// 2) `/prx/000/http/localhost/addrcfg` tunnel IPv4/MTU/DNS/route fetch
+    /// 3) Raw TLS `GET /vpntunnel` + 4-byte `[flags: u16][len: u16]` framed IPv4 tunnel pump
+    fn run_android_array_session(
+        self: &Arc<Self>,
+        profile: VpnProfile,
+        password: String,
+        settings: AppSettings,
+    ) {
+        let username = profile.username.trim().to_string();
+        if username.is_empty() {
+            self.fail_with("Please enter a valid username.".to_string());
+            return;
+        }
+        let stop_flag = self.runtime.lock().unwrap().stop_flag.clone();
+        let bare = profile
+            .server
+            .trim()
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/');
+        let host_port = bare.split('/').next().unwrap_or(bare);
+        let (host_only, port) = match host_port.rsplit_once(':') {
+            Some((h, p)) => (h, p.parse::<u16>().unwrap_or(443)),
+            None => (host_port, 443),
+        };
+        let origin = format!("https://{host_port}");
+
+        self.emit_log(
+            "INFO",
+            format!("[GPClient Open] Starting Android Array Networks SSL VPN: {host_port}"),
+        );
+
+        let pin_opt = {
+            let p = profile.server_cert_pin.trim();
+            if p.is_empty() { None } else { Some(p) }
+        };
+        let arr_tls_cfg = match gp_auth::build_android_rustls_config_pinned(
+            settings.ignore_cert_errors,
+            pin_opt,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                self.fail_with(e);
+                return;
+            }
+        };
+        let client = match reqwest::blocking::Client::builder()
+            .tls_backend_preconfigured(arr_tls_cfg)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(20))
+            .user_agent("Mozilla/5.0 (compatible; GPClient-Open)")
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                self.fail_with(format!("Failed to build Array VPN HTTP client: {e}"));
+                return;
+            }
+        };
+
+        let login_url = format!("{origin}/prx/000/http/localhost/login");
+        let mut form: Vec<(String, String)> = vec![
+            ("uname".to_string(), username),
+            ("pwd".to_string(), password),
+            ("submitbutton".to_string(), "Sign In".to_string()),
+        ];
+        if !profile.auth_group.trim().is_empty() {
+            form.push(("method".to_string(), profile.auth_group.trim().to_string()));
+        }
+
+        let resp = match client.post(&login_url).form(&form).send() {
+            Ok(r) => r,
+            Err(e) => {
+                self.fail_with(format!("Array VPN gateway unreachable: {e}"));
+                return;
+            }
+        };
+        let status_code = resp.status().as_u16();
+        let cookies: Vec<String> = resp
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
+            .collect();
+        let body = resp.text().unwrap_or_default();
+
+        let session_cookie = match array_proto::parse_array_login_response(status_code, &cookies, &body) {
+            ArrayLoginOutcome::Authenticated { session_cookie } => session_cookie,
+            ArrayLoginOutcome::Challenge {
+                prompt,
+                form_action,
+                code_field,
+                hidden_fields,
+            } => {
+                let Some(code) = self.wait_for_sms(&prompt) else {
+                    self.fail_with("2FA verification cancelled.".to_string());
+                    return;
+                };
+                let action_url = if form_action.starts_with("http://") || form_action.starts_with("https://") {
+                    form_action
+                } else if form_action.starts_with('/') {
+                    format!("{origin}{form_action}")
+                } else {
+                    format!("{origin}/{form_action}")
+                };
+                let mut chal_form = hidden_fields;
+                chal_form.push((code_field, code));
+                let cookie_hdr = cookies
+                    .iter()
+                    .filter_map(|c| c.split(';').next().map(|s| s.trim().to_string()))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let mut req2 = client.post(&action_url).form(&chal_form);
+                if !cookie_hdr.is_empty() {
+                    req2 = req2.header(reqwest::header::COOKIE, &cookie_hdr);
+                }
+                let resp2 = match req2.send() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.fail_with(format!("Array VPN 2FA submission failed: {e}"));
+                        return;
+                    }
+                };
+                let s2 = resp2.status().as_u16();
+                let c2: Vec<String> = resp2
+                    .headers()
+                    .get_all(reqwest::header::SET_COOKIE)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
+                    .collect();
+                let b2 = resp2.text().unwrap_or_default();
+                match array_proto::parse_array_login_response(s2, &c2, &b2) {
+                    ArrayLoginOutcome::Authenticated { session_cookie } => session_cookie,
+                    ArrayLoginOutcome::Error(e) => {
+                        self.fail_with(e);
+                        return;
+                    }
+                    ArrayLoginOutcome::Challenge { .. } => {
+                        self.fail_with("Array VPN gateway rejected the verification code.".to_string());
+                        return;
+                    }
+                }
+            }
+            ArrayLoginOutcome::Error(e) => {
+                self.fail_with(e);
+                return;
+            }
+        };
+
+        let cookie_header = format!("AN_global_var_cookie={session_cookie}");
+        let cfg_body = match client
+            .get(format!("{origin}/prx/000/http/localhost/addrcfg"))
+            .header(reqwest::header::COOKIE, &cookie_header)
+            .send()
+        {
+            Ok(r) => r.text().unwrap_or_default(),
+            Err(e) => {
+                self.fail_with(format!("Array VPN addrcfg request failed: {e}"));
+                return;
+            }
+        };
+
+        let mut arr_cfg = match array_proto::parse_array_addrcfg(&cfg_body) {
+            Ok(c) => c,
+            Err(e) => {
+                self.fail_with(e);
+                return;
+            }
+        };
+        if let Some(custom_mtu) = settings.mtu {
+            if (576..=1500).contains(&custom_mtu) {
+                arr_cfg.mtu = custom_mtu;
+            }
+        }
+        apply_profile_custom_network(
+            &mut arr_cfg.include_routes,
+            &mut arr_cfg.exclude_routes,
+            &mut arr_cfg.dns_servers,
+            &profile,
+            settings.allow_lan && !settings.android_kill_switch,
+        );
+
+        let Some(addr) = (host_only, port)
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut it| it.next())
+        else {
+            self.fail_with(format!("Array VPN DNS resolution failed ({host_only})."));
+            return;
+        };
+        let tcp = match TcpStream::connect_timeout(&addr, Duration::from_secs(15)) {
+            Ok(s) => s,
+            Err(e) => {
+                self.fail_with(format!("Array VPN TCP connection failed: {e}"));
+                return;
+            }
+        };
+        let _ = tcp.set_nodelay(true);
+        let _ = tcp.set_read_timeout(Some(Duration::from_millis(25)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
+
+        let tls_cfg = match gp_auth::build_android_rustls_config_pinned(
+            settings.ignore_cert_errors,
+            pin_opt,
+        ) {
+            Ok(c) => Arc::new(c),
+            Err(e) => {
+                self.fail_with(e);
+                return;
+            }
+        };
+        let Ok(sni) = ServerName::try_from(host_only.to_string()) else {
+            self.fail_with("Invalid Array VPN gateway TLS hostname.".to_string());
+            return;
+        };
+        let Ok(conn) = ClientConnection::new(tls_cfg, sni) else {
+            self.fail_with("Array VPN TLS handshake setup failed.".to_string());
+            return;
+        };
+        let mut tls = StreamOwned::new(conn, tcp);
+
+        let tun_req = array_proto::build_array_tunnel_request(
+            host_port,
+            &arr_cfg.tunnel_path,
+            &session_cookie,
+        );
+        if let Err(e) = tls.write_all(tun_req.as_bytes()).and_then(|_| tls.flush()) {
+            self.fail_with(format!("Array VPN tunnel request failed: {e}"));
+            return;
+        }
+
+        let mut hdr_bytes = Vec::with_capacity(512);
+        let mut one = [0u8; 1];
+        let hdr_deadline = Instant::now() + Duration::from_secs(10);
+        while hdr_bytes.len() < 8192
+            && Instant::now() < hdr_deadline
+            && !stop_flag.load(Ordering::SeqCst)
+        {
+            match read_exact_interruptible(&mut tls, &mut one, &stop_flag) {
+                Ok(()) => {
+                    hdr_bytes.push(one[0]);
+                    if hdr_bytes.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    self.fail_with(format!("Array VPN tunnel header error: {e}"));
+                    return;
+                }
+            }
+        }
+        let resp_hdr = String::from_utf8_lossy(&hdr_bytes);
+        let first_line = resp_hdr.lines().next().unwrap_or("");
+        if !first_line.contains("200") && !first_line.contains("101") {
+            self.fail_with(format!("Array VPN tunnel rejected: {first_line}"));
+            return;
+        }
+
+        let tun_fd = match jni_establish_vpn_tunnel(
+            &arr_cfg.ip_address,
+            arr_cfg.mtu,
+            &arr_cfg.dns_servers,
+            &arr_cfg.include_routes,
+            &arr_cfg.exclude_routes,
+            host_only,
+            &settings.split_tunnel_mode,
+            &settings.split_tunnel_apps,
+            settings.android_kill_switch,
+        ) {
+            Ok(fd) if fd >= 0 => fd,
+            _ => {
+                let _ = client
+                    .get(format!("{origin}/prx/000/http/localhost/logout"))
+                    .header(reqwest::header::COOKIE, &cookie_header)
+                    .send();
+                self.fail_with("Android VPN permission denied or TUN interface failed.".to_string());
+                return;
+            }
+        };
+
+        unsafe {
+            let flags = libc::fcntl(tun_fd, libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(tun_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+
+        let snap = {
+            let mut rt = self.runtime.lock().unwrap();
+            rt.tun_fd = tun_fd;
+            rt.status.state = VpnState::Connected;
+            rt.status.active_server = bare.to_string();
+            rt.status.assigned_ip = arr_cfg.ip_address.clone();
+            rt.status.tunnel_protocol = "Array (TLS Tunnel)".to_string();
+            rt.status.connected_at_epoch_ms = Some(Utc::now().timestamp_millis());
+            rt.status.gateway_ip = host_only.to_string();
+            rt.status.mtu = Some(arr_cfg.mtu);
+            rt.status.dns_servers = arr_cfg.dns_servers.clone();
+            rt.status.include_routes = arr_cfg.include_routes.clone();
+            rt.status.exclude_routes = arr_cfg.exclude_routes.clone();
+            rt.status.message = format!("Connected ({})", arr_cfg.ip_address);
+            rt.status.clone()
+        };
+        self.emit_log(
+            "INFO",
+            format!("[GPClient Open] Android Array TLS tunnel active ({})", arr_cfg.ip_address),
+        );
+        self.emit_state(snap);
+
+        let mut tun_buf = vec![0u8; 4096];
+        let mut arr_hdr = [0u8; 4];
+        let mut pkt_buf = vec![0u8; 65536];
+        let mut last_ka = Instant::now();
+        let mut last_stats = Instant::now();
+        let mut total_rx: u64 = 0;
+        let mut total_tx: u64 = 0;
+        let mut prev_rx: u64 = 0;
+        let mut prev_tx: u64 = 0;
+        let mut err_msg: Option<String> = None;
+        let latency_atomic = spawn_android_latency_probe(host_only.to_string(), stop_flag.clone());
+
+        while !stop_flag.load(Ordering::SeqCst) {
+            loop {
+                let n = unsafe {
+                    libc::read(tun_fd, tun_buf.as_mut_ptr() as *mut libc::c_void, tun_buf.len())
+                };
+                if n > 0 {
+                    let pkt_len = n as usize;
+                    if pkt_len >= 20 && (tun_buf[0] >> 4) == 4 && pkt_len <= 16384 {
+                        let wire = array_proto::encode_array_frame(ARRAY_FLAG_DATA, &tun_buf[..pkt_len]);
+                        if let Err(e) = tls.write_all(&wire) {
+                            err_msg = Some(format!("Array tunnel write error: {e}"));
+                            break;
+                        }
+                        total_tx = total_tx.saturating_add(pkt_len as u64);
+                    }
+                } else {
+                    break;
+                }
+            }
+            if err_msg.is_some() {
+                break;
+            }
+
+            if last_ka.elapsed() >= Duration::from_secs(20) {
+                let ka = array_proto::encode_array_frame(ARRAY_FLAG_KEEPALIVE, &[]);
+                let _ = tls.write_all(&ka).and_then(|_| tls.flush());
+                last_ka = Instant::now();
+            }
+
+            match tls.read(&mut arr_hdr[..1]) {
+                Ok(0) => {
+                    if !stop_flag.load(Ordering::SeqCst) {
+                        err_msg = Some("Array VPN gateway closed tunnel.".to_string());
+                    }
+                    break;
+                }
+                Ok(1) => {
+                    if let Err(e) = read_exact_interruptible(&mut tls, &mut arr_hdr[1..], &stop_flag) {
+                        if !stop_flag.load(Ordering::SeqCst) {
+                            err_msg = Some(format!("Array header read error: {e}"));
+                        }
+                        break;
+                    }
+                    let Some((flags, plen)) = array_proto::decode_array_header(&arr_hdr) else {
+                        err_msg = Some("Array VPN framing desynced.".to_string());
+                        break;
+                    };
+                    if plen > 0 {
+                        if let Err(e) = read_exact_interruptible(&mut tls, &mut pkt_buf[..plen], &stop_flag) {
+                            if !stop_flag.load(Ordering::SeqCst) {
+                                err_msg = Some(format!("Array payload read error: {e}"));
+                            }
+                            break;
+                        }
+                    }
+                    match flags {
+                        ARRAY_FLAG_DATA | ARRAY_FLAG_DATA_ALT
+                            if plen >= 20 && (pkt_buf[0] >> 4) == 4 =>
+                        {
+                            total_rx = total_rx.saturating_add(plen as u64);
+                            unsafe {
+                                libc::write(tun_fd, pkt_buf.as_ptr() as *const libc::c_void, plen);
+                            }
+                        }
+                        ARRAY_FLAG_KEEPALIVE => {}
+                        ARRAY_FLAG_DISCONNECT => break,
+                        _ => {}
+                    }
+                }
+                Ok(_) => {}
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(e) => {
+                    if !stop_flag.load(Ordering::SeqCst) {
+                        err_msg = Some(format!("Array tunnel read error: {e}"));
+                    }
+                    break;
+                }
+            }
+
+            let elapsed_ms = last_stats.elapsed().as_millis() as u64;
+            if elapsed_ms >= 2000 {
+                let rx_bps = total_rx.saturating_sub(prev_rx).saturating_mul(1000) / elapsed_ms;
+                let tx_bps = total_tx.saturating_sub(prev_tx).saturating_mul(1000) / elapsed_ms;
+                prev_rx = total_rx;
+                prev_tx = total_tx;
+                last_stats = Instant::now();
+                let lat = read_atomic_latency(&latency_atomic);
+                self.update_live_telemetry(total_rx, total_tx, rx_bps, tx_bps, lat);
+            }
+        }
+
+        let _ = tls.write_all(&array_proto::encode_array_frame(ARRAY_FLAG_DISCONNECT, &[]));
+        unsafe {
+            libc::close(tun_fd);
+        }
+        let _ = jni_stop_vpn_service();
+        let _ = client
+            .get(format!("{origin}/prx/000/http/localhost/logout"))
             .header(reqwest::header::COOKIE, &cookie_header)
             .send();
         {

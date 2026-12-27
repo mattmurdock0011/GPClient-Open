@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.6.0 (2026-12-27) — Complete 7/7 Rootless Android Protocol Parity
+
+### Added
+- **Native Android Juniper Network Connect Engine (`nc_proto.rs`):** Added pure-Rust rootless Juniper Network Connect (`--protocol=nc`) support with `DSID` web login + automatic RFC 6238 TOTP / SMS 2FA, oNCP KMP client hello & binary/text TLV configuration parsing (IPv4, netmask, MTU, DNS, split-include/exclude routes), length-prefixed oNCP IPv4 packet framing, and keepalives.
+- **Native Android F5 BIG-IP APM Engine (`f5_proto.rs`):** Added pure-Rust rootless F5 BIG-IP APM (`--protocol=f5`) support with `/my.policy` + 2FA authentication (`MRHSession` cookie), `/vdesk/vpn/index.php3?outform=xml&client_version=2.0` XML profile/route/DNS parsing, `/myvpn?hdlc_framing=no&ipv4=1` raw PPP-over-TLS transport with RFC 1661 LCP + RFC 1332 IPCP negotiation, and `/vdesk/hangup.php3` session teardown.
+- **Native Android Array Networks SSL VPN Engine (`array_proto.rs`):** Added pure-Rust rootless Array Networks (`--protocol=array`) support with `/prx/000/http/localhost/login` + 2FA authentication (`AN_global_var_cookie`), `/prx/000/http/localhost/addrcfg` configuration parsing, and `/vpntunnel` 4-byte framed TLS tunnel transport with keepalive & clean `/logout` teardown.
+- **Full 7/7 Android Enterprise Feature Parity & Log Scrubbing:** All three new Android engines integrate X.509 SPKI `pin-sha256:` certificate pinning, Live Tunnel Inspector telemetry (Gateway IP, MTU, DNS, Include/Exclude routes, latency), per-profile custom split routes & LAN bypass, Kill Switch, and live log redaction for `MRHSession` and `AN_global_var_cookie`.
+
 ## v1.5.1 (2026-12-27) — Enterprise Security Hardening
 
 ### Security

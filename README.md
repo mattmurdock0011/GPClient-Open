@@ -22,7 +22,7 @@
 
 ---
 
-**GPClient Open** brings fast, clean multi-server corporate VPN management to **Windows, macOS, Linux, and Android** (no root required) — supporting **Palo Alto GlobalProtect** (first-login single-SMS auth, SAML/SSO, real HIP reporting, UDP ESP + GPST TLS), **Cisco AnyConnect** (Desktop + native Android CSTP), **Fortinet FortiGate SSL VPN** (Desktop + native Android PPP-TLS), and **Ivanti / Pulse Connect Secure** (Desktop + native Android IF-T/TLS), plus **Juniper NC**, **F5 BIG-IP**, and **Array** on Desktop.
+**GPClient Open** brings fast, clean multi-server corporate VPN management to **Windows, macOS, Linux, and Android** (no root required) with **full 7/7 protocol parity across Desktop and rootless Android** — supporting **Palo Alto GlobalProtect** (first-login single-SMS auth, SAML/SSO, real HIP reporting, UDP ESP + GPST TLS), **Cisco AnyConnect**, **Fortinet FortiGate SSL VPN**, **Ivanti / Pulse Connect Secure**, **Juniper Network Connect**, **F5 BIG-IP APM**, and **Array Networks SSL VPN**.
 
 Built with hardware-backed encrypted credential storage, **built-in RFC 6238 TOTP zero-click 2FA & QR scanner**, live tunnel route/DNS inspection, 60-second bandwidth sparkline, `Ctrl/Cmd+K` Command Palette, PC ↔ Phone QR transfer, encrypted `.gpclient` backups, and **5-language automatic OS localization** (`EN`, `DE`, `ES`, `FR`, `TR` — defaulting globally to English).
 
@@ -82,7 +82,7 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 - **5-Language Global Auto-Locale (`EN`, `DE`, `ES`, `FR`, `TR`):** Automatically follows the OS/device language (English default globally) with instant switching in *Settings → General*.
 
 ### Native Android Client (No Root Required)
-- **4 Pure-Rust Rootless VPN Engines:** GlobalProtect **UDP ESP (RFC 4303)** with automatic GPST TLS fallback, **Cisco AnyConnect CSTP**, **Fortinet FortiGate PPP-over-TLS**, and **Ivanti / Pulse Connect Secure IF-T/TLS**.
+- **7 Pure-Rust Rootless VPN Engines (Full Desktop Parity):** GlobalProtect **UDP ESP (RFC 4303)** with automatic GPST TLS fallback, **Cisco AnyConnect CSTP**, **Fortinet FortiGate PPP-over-TLS**, **Ivanti / Pulse Connect Secure IF-T/TLS**, **Juniper Network Connect oNCP TLS**, **F5 BIG-IP APM PPP-over-TLS**, and **Array Networks TLS Tunnel** — all with X.509 SPKI `pin-sha256` certificate pinning, automatic RFC 6238 TOTP / SMS 2FA, custom split routes, and Live Tunnel Inspector telemetry.
 - **Kill Switch, Always-On VPN & Per-App Split Tunneling:** Full IPv4 tunnel enforcement with split-app bypass disabled and IPv6 leak blocking (`::/0`), `SUPPORTS_ALWAYS_ON` manifest support, and Play Store–compliant *All / Exclude / Only Selected* per-app routing.
 - **Quick Settings Tile, Notification Disconnect & Wi-Fi ↔ Cellular Roaming:** Control VPN from Android Quick Settings, disconnect straight from the notification, and keep sessions alive seamlessly across network switches (`NetworkCallback`).
 
@@ -96,9 +96,9 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 | Cisco AnyConnect / OpenConnect | `--protocol=anyconnect` | Full | Native CSTP TLS |
 | Fortinet FortiGate SSL VPN | `--protocol=fortinet` | Full | Native PPP-over-TLS |
 | Ivanti / Pulse Connect Secure | `--protocol=pulse` | Full | Native IF-T/TLS |
-| Juniper Network Connect | `--protocol=nc` | Full | Planned |
-| F5 BIG-IP APM | `--protocol=f5` | Full | Planned |
-| Array Networks SSL VPN | `--protocol=array` | Full | Planned |
+| Juniper Network Connect | `--protocol=nc` | Full | Native oNCP TLS |
+| F5 BIG-IP APM | `--protocol=f5` | Full | Native PPP-over-TLS |
+| Array Networks SSL VPN | `--protocol=array` | Full | Native TLS Tunnel |
 
 ---
 
@@ -133,8 +133,11 @@ GPClient-Open/
 │       │   ├── cstp_proto.rs          # Pure-Rust Cisco AnyConnect XML auth & CSTP STF frame codec
 │       │   ├── fortinet_proto.rs      # Pure-Rust Fortinet FortiGate SSL VPN logincheck, XML & PPP-TLS codec
 │       │   ├── pulse_proto.rs         # Pure-Rust Ivanti / Pulse Connect Secure DSID auth & IF-T/TLS codec
+│       │   ├── nc_proto.rs            # Pure-Rust Juniper Network Connect oNCP KMP/TLV & record framing codec
+│       │   ├── f5_proto.rs            # Pure-Rust F5 BIG-IP APM /my.policy, XML profile & PPP-over-TLS codec
+│       │   ├── array_proto.rs         # Pure-Rust Array Networks SSL VPN login, addrcfg & framed TLS codec
 │       │   ├── openconnect.rs         # Desktop OpenConnect runner, LAN bypass, hostname routes, Tunnel Inspector & telemetry
-│       │   ├── gpst_android.rs        # Android ESP/GPST, AnyConnect CSTP, Fortinet PPP-TLS & Ivanti/Pulse IF-T engine + JNI
+│       │   ├── gpst_android.rs        # All 7 pure-Rust rootless Android VPN engines + JNI VpnService bridge
 │       │   ├── conpty_win.rs          # Native Win32 ConPTY runner (clean Ctrl+C teardown)
 │       │   └── pty_unix.rs            # macOS & Linux process runner (clean SIGINT teardown)
 │       ├── totp.rs                    # Pure-Rust RFC 6238 TOTP (HMAC-SHA1 + Base32 / otpauth://)
@@ -172,7 +175,7 @@ npm run tauri build
 # Typecheck & bundle frontend
 npm run build
 
-# Run Rust checks & all 31 unit tests
+# Run Rust checks & all 38 unit tests
 cd src-tauri
 cargo check --all-targets
 cargo test --lib
@@ -192,6 +195,6 @@ Create a gitignored `src-tauri/gen/android/keystore.properties` for local signin
 
 ## Disclaimer & License
 
-GPClient Open is an independent open-source project and is not affiliated with or endorsed by Palo Alto Networks, Inc., Cisco Systems, Fortinet, or Ivanti.
+GPClient Open is an independent open-source project and is not affiliated with or endorsed by Palo Alto Networks, Inc., Cisco Systems, Fortinet, Ivanti, Juniper Networks, F5, or Array Networks.
 
 Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE) for details.
