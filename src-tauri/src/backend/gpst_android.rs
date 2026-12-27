@@ -20,7 +20,7 @@ use crate::backend::gp_auth::{
 };
 use crate::backend::VpnBackend;
 use crate::models::{
-    AppSettings, GatewayOption, HipPreviewReport, LogEntry, VpnProfile, VpnProtocol, VpnState,
+    AppSettings, GatewayOption, LogEntry, VpnProfile, VpnProtocol, VpnState,
     VpnStatusSnapshot,
 };
 use crate::storage::StorageManager;
@@ -37,6 +37,7 @@ pub type StateCallback = Arc<dyn Fn(VpnStatusSnapshot) + Send + Sync>;
 pub type LogCallback = Arc<dyn Fn(LogEntry) + Send + Sync>;
 pub type GatewayCacheCallback =
     Arc<dyn Fn(String, Vec<GatewayOption>, Option<String>) + Send + Sync>;
+pub type HipSubmittedCallback = Arc<dyn Fn(String) + Send + Sync>;
 
 struct AndroidRuntime {
     status: VpnStatusSnapshot,
@@ -76,6 +77,7 @@ pub struct AndroidVpnBackend {
     on_state: Mutex<Option<StateCallback>>,
     on_log: Mutex<Option<LogCallback>>,
     on_gateways_cached: Mutex<Option<GatewayCacheCallback>>,
+    on_hip_submitted: Mutex<Option<HipSubmittedCallback>>,
 }
 
 impl AndroidVpnBackend {
@@ -86,6 +88,7 @@ impl AndroidVpnBackend {
             on_state: Mutex::new(None),
             on_log: Mutex::new(None),
             on_gateways_cached: Mutex::new(None),
+            on_hip_submitted: Mutex::new(None),
         })
     }
 
@@ -96,6 +99,10 @@ impl AndroidVpnBackend {
 
     pub fn set_gateway_cache_callback(&self, cb: GatewayCacheCallback) {
         *self.on_gateways_cached.lock().unwrap() = Some(cb);
+    }
+
+    pub fn set_hip_callback(&self, cb: HipSubmittedCallback) {
+        *self.on_hip_submitted.lock().unwrap() = Some(cb);
     }
 
     pub fn get_logs(&self) -> Vec<LogEntry> {
@@ -110,27 +117,9 @@ impl AndroidVpnBackend {
         self.emit_log(level, message);
     }
 
-    pub fn generate_hip_preview(&self) -> HipPreviewReport {
-        let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        let xml_preview = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-<hip-report name=\"hip-report\">\n\
-  <generate-time>{now}</generate-time>\n\
-  <host-info>\n\
-    <os>android</os>\n\
-    <arch>{}</arch>\n\
-    <host-name>android-device</host-name>\n\
-    <client-version>GPClient Open 1.0.3</client-version>\n\
-  </host-info>\n\
-</hip-report>",
-            std::env::consts::ARCH
-        );
-        HipPreviewReport {
-            generated_at: now,
-            os_name: "android".to_string(),
-            host_name: "android-device".to_string(),
-            architecture: std::env::consts::ARCH.to_string(),
-            xml_preview,
+    fn emit_hip_submitted(&self, timestamp: String) {
+        if let Some(cb) = self.on_hip_submitted.lock().unwrap().as_ref() {
+            cb(timestamp);
         }
     }
 
@@ -606,6 +595,29 @@ impl AndroidVpnBackend {
             ),
         );
 
+        // 2b. Submit HIP posture report if requested by the gateway or enabled in settings
+        match gp_auth::submit_hip_report_if_needed(
+            &final_client,
+            &gateway.host,
+            &jnlp_cookie,
+            &tunnel_cfg.ip_address,
+            &final_identity,
+            settings.hip_enabled,
+            None,
+        ) {
+            Ok(Some(ts)) => {
+                self.emit_log(
+                    "INFO",
+                    format!("[GPClient Open] HIP güvenlik raporu sunucuya gönderildi ({ts})."),
+                );
+                self.emit_hip_submitted(ts);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                self.emit_log("WARN", format!("[GPClient Open] HIP raporu uyarısı: {e}"));
+            }
+        }
+
         // 3. Establish Android VpnService TUN interface via Kotlin JNI bridge
         let tun_fd = match jni_establish_vpn_tunnel(&tunnel_cfg, &gateway.host) {
             Ok(fd) if fd >= 0 => fd,
@@ -630,13 +642,16 @@ impl AndroidVpnBackend {
             rt.active_identity = Some(final_identity.clone());
         }
 
-        // 4. Open GPST TLS tunnel (`GET /ssl-tunnel-connect.sslvpn?user=...&authcookie=...`)
-        let tunnel_result = self.run_gpst_tls_loop(
+        // 4. Open GPST TLS tunnel with Wi-Fi <-> Cellular roaming auto-reconnect
+        ROAM_REQUESTED.store(false, Ordering::SeqCst);
+        NETWORK_ONLINE.store(true, Ordering::SeqCst);
+        let tunnel_result = self.run_gpst_tls_with_roaming(
             &gateway,
             &jnlp_cookie,
             &tunnel_cfg,
             tun_fd,
             settings.ignore_cert_errors,
+            settings.reconnect_timeout,
             stop_flag.clone(),
         );
 
@@ -674,7 +689,100 @@ impl AndroidVpnBackend {
         }
     }
 
-    fn run_gpst_tls_loop(
+    fn run_gpst_tls_with_roaming(
+        &self,
+        gateway: &GatewayOption,
+        jnlp_cookie: &str,
+        cfg: &GatewayTunnelConfig,
+        tun_fd: i32,
+        ignore_cert_errors: bool,
+        reconnect_timeout_secs: u32,
+        stop_flag: Arc<AtomicBool>,
+    ) -> Result<(), String> {
+        // Set TUN fd non-blocking once for the entire roaming-capable session
+        unsafe {
+            let flags = libc::fcntl(tun_fd, libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(tun_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+
+        let max_wait_secs = reconnect_timeout_secs.clamp(10, 60) as u64;
+        let mut attempt: u32 = 0;
+
+        loop {
+            ROAM_REQUESTED.store(false, Ordering::SeqCst);
+            match self.run_gpst_tls_once(
+                gateway,
+                jnlp_cookie,
+                cfg,
+                tun_fd,
+                ignore_cert_errors,
+                stop_flag.clone(),
+                attempt > 0,
+            ) {
+                Ok(GpstExitReason::Stopped) => return Ok(()),
+                Ok(GpstExitReason::RoamReconnect) => {
+                    attempt = 1;
+                    self.emit_log(
+                        "INFO",
+                        "[GPClient Open] Ağ geçişi nedeniyle aktif oturumla GPST tüneli yenileniyor..."
+                            .to_string(),
+                    );
+                }
+                Err(err) => {
+                    if stop_flag.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
+                    // Session explicitly rejected by gateway -> do not loop
+                    if err.contains("START_TUNNEL") || err.contains("geçersiz") {
+                        return Err(err);
+                    }
+                    attempt += 1;
+                    if attempt > 4 {
+                        return Err(err);
+                    }
+                    self.emit_log(
+                        "WARN",
+                        format!(
+                            "[GPClient Open] Tünel bağlantısı kesildi ({err}); yeniden bağlanılıyor ({attempt}/4)..."
+                        ),
+                    );
+                }
+            }
+
+            if stop_flag.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+
+            let wait_started = Instant::now();
+            while !NETWORK_ONLINE.load(Ordering::SeqCst)
+                && !stop_flag.load(Ordering::SeqCst)
+                && wait_started.elapsed() < Duration::from_secs(max_wait_secs)
+            {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            if stop_flag.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+
+            let backoff_ms = match attempt {
+                0 | 1 => 600,
+                2 => 1500,
+                3 => 3000,
+                _ => 5000,
+            };
+            let sleep_until = Instant::now() + Duration::from_millis(backoff_ms);
+            while Instant::now() < sleep_until && !stop_flag.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            if stop_flag.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+        }
+    }
+
+    fn run_gpst_tls_once(
         &self,
         gateway: &GatewayOption,
         jnlp_cookie: &str,
@@ -682,7 +790,8 @@ impl AndroidVpnBackend {
         tun_fd: i32,
         ignore_cert_errors: bool,
         stop_flag: Arc<AtomicBool>,
-    ) -> Result<(), String> {
+        is_reconnect: bool,
+    ) -> Result<GpstExitReason, String> {
         let bare_host = gateway
             .host
             .trim()
@@ -700,7 +809,7 @@ impl AndroidVpnBackend {
             .next()
             .ok_or_else(|| format!("Gateway IP adresi bulunamadı ({host_only})."))?;
 
-        let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(15))
+        let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(12))
             .map_err(|e| format!("Gateway TCP bağlantısı kurulamadı: {e}"))?;
         let _ = tcp.set_nodelay(true);
         let _ = tcp.set_read_timeout(Some(Duration::from_millis(250)));
@@ -737,23 +846,21 @@ impl AndroidVpnBackend {
             rt.status.active_server = gateway.host.clone();
             rt.status.assigned_ip = cfg.ip_address.clone();
             rt.status.tunnel_protocol = "GPST (TLS)".to_string();
-            rt.status.connected_at_epoch_ms = Some(Utc::now().timestamp_millis());
+            if rt.status.connected_at_epoch_ms.is_none() {
+                rt.status.connected_at_epoch_ms = Some(Utc::now().timestamp_millis());
+            }
             rt.status.message = format!("Bağlandı ({})", cfg.ip_address);
             rt.status.clone()
         };
         self.emit_log(
             "INFO",
-            format!("[GPClient Open] Android GPST TLS tüneli aktif ({})", cfg.ip_address),
+            if is_reconnect {
+                format!("[GPClient Open] Android GPST tüneli yeni ağda kesintisiz yenilendi ({})", cfg.ip_address)
+            } else {
+                format!("[GPClient Open] Android GPST TLS tüneli aktif ({})", cfg.ip_address)
+            },
         );
         self.emit_state(snap);
-
-        // Set TUN fd non-blocking so a single cleanly synchronized loop pumps both directions
-        unsafe {
-            let flags = libc::fcntl(tun_fd, libc::F_GETFL);
-            if flags >= 0 {
-                libc::fcntl(tun_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-            }
-        }
 
         let mut tun_buf = vec![0u8; 4096];
         let mut hdr = [0u8; 16];
@@ -761,6 +868,10 @@ impl AndroidVpnBackend {
         let mut last_dpd = Instant::now();
 
         while !stop_flag.load(Ordering::SeqCst) {
+            if ROAM_REQUESTED.swap(false, Ordering::SeqCst) {
+                return Ok(GpstExitReason::RoamReconnect);
+            }
+
             // 1) Drain outbound packets from Android TUN fd -> GPST TLS
             loop {
                 let n = unsafe {
@@ -772,7 +883,6 @@ impl AndroidVpnBackend {
                 };
                 if n > 0 {
                     let pkt_len = n as usize;
-                    // Only encapsulate IPv4 packets (version nibble == 4)
                     if pkt_len >= 20 && (tun_buf[0] >> 4) == 4 && pkt_len <= u16::MAX as usize {
                         let mut frame = Vec::with_capacity(16 + pkt_len);
                         frame.extend_from_slice(&GPST_MAGIC);
@@ -800,7 +910,7 @@ impl AndroidVpnBackend {
             match tls.read(&mut hdr[..1]) {
                 Ok(0) => {
                     if stop_flag.load(Ordering::SeqCst) {
-                        return Ok(());
+                        return Ok(GpstExitReason::Stopped);
                     }
                     return Err("VPN sunucusu tünel bağlantısını kapattı.".to_string());
                 }
@@ -813,7 +923,6 @@ impl AndroidVpnBackend {
                     let ethertype = u16::from_be_bytes([hdr[4], hdr[5]]);
                     let payload_len = u16::from_be_bytes([hdr[6], hdr[7]]) as usize;
                     if ethertype == 0 && payload_len == 0 {
-                        // Server DPD probe -> reply with DPD
                         let _ = tls.write_all(&GPST_DPD_PKT);
                         let _ = tls.flush();
                     } else if payload_len > 0 {
@@ -833,20 +942,17 @@ impl AndroidVpnBackend {
                 Ok(_) => {}
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut =>
-                {
-                    // Normal poll timeout; loop back to drain TUN & check stop_flag
-                }
+                        || e.kind() == std::io::ErrorKind::TimedOut => {}
                 Err(e) => {
                     if stop_flag.load(Ordering::SeqCst) {
-                        return Ok(());
+                        return Ok(GpstExitReason::Stopped);
                     }
                     return Err(format!("GPST okuma hatası: {e}"));
                 }
             }
         }
 
-        Ok(())
+        Ok(GpstExitReason::Stopped)
     }
 }
 
@@ -1147,9 +1253,121 @@ fn jni_stop_vpn_service() -> Result<(), String> {
 static SMS_OTP_APP_HANDLE: LazyLock<Mutex<Option<tauri::AppHandle>>> =
     LazyLock::new(|| Mutex::new(None));
 static SMS_CONSENT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ROAM_REQUESTED: AtomicBool = AtomicBool::new(false);
+static NETWORK_ONLINE: AtomicBool = AtomicBool::new(true);
+
+enum GpstExitReason {
+    Stopped,
+    RoamReconnect,
+}
 
 pub fn register_sms_app_handle(handle: tauri::AppHandle) {
     *SMS_OTP_APP_HANDLE.lock().unwrap() = Some(handle);
+}
+
+/// Updates Android Quick Settings Tile state via `VpnBridge.updateTileState(Context, Int, String)`.
+pub fn jni_update_tile_state(state_code: i32, subtitle: &str) {
+    let ctx = ndk_context::android_context();
+    let Ok(vm) = (unsafe { JavaVM::from_raw(ctx.vm().cast()) }) else {
+        return;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return;
+    };
+    let context_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
+    if let Ok(class_loader_val) =
+        env.call_method(&context_obj, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
+    {
+        if let Ok(class_loader) = class_loader_val.l() {
+            if let Ok(class_name) = env.new_string("org.gpclientopen.desktop.VpnBridge") {
+                if let Ok(bridge_val) = env.call_method(
+                    class_loader,
+                    "loadClass",
+                    "(Ljava/lang/String;)Ljava/lang/Class;",
+                    &[JValue::Object(&class_name)],
+                ) {
+                    if let Ok(bridge_obj) = bridge_val.l() {
+                        if let Ok(j_sub) = env.new_string(subtitle) {
+                            let bridge_class: JClass<'_> = bridge_obj.into();
+                            let _ = env.call_static_method(
+                                bridge_class,
+                                "updateTileState",
+                                "(Landroid/content/Context;ILjava/lang/String;)V",
+                                &[
+                                    JValue::Object(&context_obj),
+                                    JValue::Int(state_code),
+                                    JValue::Object(&j_sub),
+                                ],
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::mem::forget(context_obj);
+}
+
+/// Called from Android Notification "Disconnect" button, Quick Settings Tile, or VpnService.onRevoke().
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_gpclientopen_desktop_VpnBridge_nativeRequestDisconnect(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) {
+    let handle_opt = SMS_OTP_APP_HANDLE.lock().unwrap().clone();
+    if let Some(app_handle) = handle_opt {
+        if let Some(st) = app_handle.try_state::<crate::commands::AppState>() {
+            let _ = st.backend.disconnect();
+        }
+    }
+}
+
+/// Called when the user taps the Android Quick Settings Tile while disconnected.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_gpclientopen_desktop_VpnBridge_nativeRequestQuickConnect(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) {
+    let handle_opt = SMS_OTP_APP_HANDLE.lock().unwrap().clone();
+    if let Some(app_handle) = handle_opt {
+        let _ = app_handle.emit("vpn://quick-connect", true);
+    }
+}
+
+/// Called by Android ConnectivityManager.NetworkCallback on Wi-Fi <-> Cellular transitions.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_gpclientopen_desktop_VpnBridge_nativeOnNetworkChanged(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    is_available: jni::sys::jboolean,
+    transport: JString<'_>,
+) {
+    let online = is_available != 0;
+    NETWORK_ONLINE.store(online, Ordering::SeqCst);
+    let transport_name = env
+        .get_string(&transport)
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "Network".to_string());
+
+    let handle_opt = SMS_OTP_APP_HANDLE.lock().unwrap().clone();
+    if online {
+        ROAM_REQUESTED.store(true, Ordering::SeqCst);
+        if let Some(app_handle) = handle_opt {
+            if let Some(st) = app_handle.try_state::<crate::commands::AppState>() {
+                st.backend.emit_external_log(
+                    "INFO",
+                    format!("[GPClient Open] Fiziksel ağ değişti ({transport_name}); tünel toparlanıyor..."),
+                );
+            }
+        }
+    } else if let Some(app_handle) = handle_opt {
+        if let Some(st) = app_handle.try_state::<crate::commands::AppState>() {
+            st.backend.emit_external_log(
+                "WARN",
+                "[GPClient Open] İnternet bağlantısı koptu; yeni ağ bekleniyor...".to_string(),
+            );
+        }
+    }
 }
 
 /// Starts Google Play Services SMS User Consent listener via `SmsConsentBridge.startListening(Context)`.

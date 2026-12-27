@@ -4,20 +4,27 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
 import android.net.IpPrefix
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import java.net.InetAddress
+import java.util.Locale
 
 class GpVpnService : VpnService() {
     companion object {
         const val ACTION_START = "org.gpclientopen.desktop.VPN_START"
         const val ACTION_STOP = "org.gpclientopen.desktop.VPN_STOP"
+        const val ACTION_USER_DISCONNECT = "org.gpclientopen.desktop.VPN_USER_DISCONNECT"
         const val EXTRA_IP = "ip"
         const val EXTRA_MTU = "mtu"
         const val EXTRA_DNS = "dns"
@@ -31,9 +38,19 @@ class GpVpnService : VpnService() {
     }
 
     private var activeInterface: ParcelFileDescriptor? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    @Volatile
+    private var lastNetworkHandle: Long = 0L
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null || intent.action == ACTION_STOP) {
+            stopVpnForeground()
+            return START_NOT_STICKY
+        }
+
+        if (intent.action == ACTION_USER_DISCONNECT) {
+            VpnBridge.requestDisconnectFromNativeUi()
             stopVpnForeground()
             return START_NOT_STICKY
         }
@@ -115,6 +132,7 @@ class GpVpnService : VpnService() {
 
                 val pfd = builder.establish()
                 if (pfd != null) {
+                    registerNetworkMonitor()
                     val detachedFd = pfd.detachFd()
                     VpnBridge.deliverTunnelFd(detachedFd)
                 } else {
@@ -133,11 +151,13 @@ class GpVpnService : VpnService() {
     }
 
     override fun onRevoke() {
+        VpnBridge.requestDisconnectFromNativeUi()
         stopVpnForeground()
         super.onRevoke()
     }
 
     override fun onDestroy() {
+        unregisterNetworkMonitor()
         try {
             activeInterface?.close()
         } catch (_: Exception) {
@@ -146,7 +166,60 @@ class GpVpnService : VpnService() {
         super.onDestroy()
     }
 
+    private fun registerNetworkMonitor() {
+        unregisterNetworkMonitor()
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            lastNetworkHandle = cm.activeNetwork?.networkHandle ?: 0L
+
+            val req = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
+
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    val handle = network.networkHandle
+                    val prev = lastNetworkHandle
+                    lastNetworkHandle = handle
+                    if (prev != 0L && prev != handle) {
+                        val caps = cm.getNetworkCapabilities(network)
+                        val transport = when {
+                            caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> "Wi-Fi"
+                            caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> "Mobil"
+                            caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> "Ethernet"
+                            else -> "Network"
+                        }
+                        VpnBridge.notifyNetworkChanged(true, transport)
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    if (network.networkHandle == lastNetworkHandle) {
+                        VpnBridge.notifyNetworkChanged(false, "none")
+                    }
+                }
+            }
+            cm.registerNetworkCallback(req, cb)
+            networkCallback = cb
+        } catch (e: Throwable) {
+            Log.w(TAG, "registerNetworkMonitor warning: ${e.message}")
+        }
+    }
+
+    private fun unregisterNetworkMonitor() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        lastNetworkHandle = 0L
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            cm?.unregisterNetworkCallback(cb)
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun stopVpnForeground() {
+        unregisterNetworkMonitor()
         try {
             activeInterface?.close()
         } catch (_: Exception) {
@@ -188,13 +261,22 @@ class GpVpnService : VpnService() {
         }
         val pendingOpen = PendingIntent.getActivity(this, 0, openIntent, piFlags)
 
+        val disconnectIntent = Intent(this, GpVpnService::class.java).apply {
+            action = ACTION_USER_DISCONNECT
+        }
+        val pendingDisconnect = PendingIntent.getService(this, 1, disconnectIntent, piFlags)
+        val isTr = Locale.getDefault().language.equals("tr", ignoreCase = true)
+        val disconnectLabel = if (isTr) "Bağlantıyı Kes" else "Disconnect"
+
         val text = if (ip.isNotEmpty()) "$server ($ip)" else server
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("GPClient Open")
             .setContentText(text)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_qs_vpn)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .setContentIntent(pendingOpen)
+            .addAction(0, disconnectLabel, pendingDisconnect)
             .build()
     }
 

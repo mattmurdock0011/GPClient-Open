@@ -53,6 +53,7 @@ pub fn run() {
             let handle_state = app.handle().clone();
             let handle_log = app.handle().clone();
             let handle_cache = app.handle().clone();
+            let handle_hip = app.handle().clone();
 
             backend.set_callbacks(
                 Arc::new(move |snapshot| {
@@ -83,6 +84,24 @@ pub fn run() {
                         } else {
                             backend::gpst_android::jni_stop_sms_consent();
                         }
+
+                        let (tile_code, tile_sub) = match snapshot.state {
+                            VpnState::Connected => (
+                                2,
+                                if !snapshot.assigned_ip.is_empty() {
+                                    snapshot.assigned_ip.clone()
+                                } else {
+                                    snapshot.active_server.clone()
+                                },
+                            ),
+                            VpnState::Connecting
+                            | VpnState::WaitingForSms
+                            | VpnState::VerifyingSms
+                            | VpnState::WaitingForGatewaySelection
+                            | VpnState::WaitingForCertApproval => (1, snapshot.active_server.clone()),
+                            _ => (0, String::new()),
+                        };
+                        backend::gpst_android::jni_update_tile_state(tile_code, &tile_sub);
                     }
 
                     let _ = handle_state.emit("vpn://state", snapshot);
@@ -109,6 +128,17 @@ pub fn run() {
                 if let Some(next_store) = updated {
                     let _ = handle_cache.emit("vpn://store", next_store);
                 }
+            }));
+
+            backend.set_hip_callback(Arc::new(move |timestamp| {
+                let st = handle_hip.state::<AppState>();
+                let next_store = {
+                    let mut store = st.store.lock().unwrap();
+                    store.settings.last_hip_report_at = Some(timestamp);
+                    let _ = st.storage.save_store(&store);
+                    store.clone()
+                };
+                let _ = handle_hip.emit("vpn://store", next_store);
             }));
 
             #[cfg(desktop)]
@@ -215,6 +245,10 @@ pub fn run() {
             commands::get_logs,
             commands::clear_logs,
             commands::preview_hip_report,
+            commands::refresh_environment,
+            commands::check_for_updates,
+            commands::get_profile_password_for_export,
+            commands::launch_openconnect_setup,
             commands::reveal_log_file,
             commands::quit_app,
         ])

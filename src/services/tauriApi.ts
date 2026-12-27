@@ -5,6 +5,7 @@ import type {
   LogEntry,
   PersistedStore,
   SaveProfileInput,
+  UpdateCheckResult,
   VpnStatusSnapshot,
 } from "../types/vpn";
 
@@ -150,7 +151,7 @@ export const vpnApi = {
       {
         os: "windows",
         arch: "x86_64",
-        appVersion: "1.0.3",
+        appVersion: "1.0.4",
         openconnectPath: "C:\\Program Files\\OpenConnect\\openconnect.exe",
         openconnectAvailable: true,
         openconnectVersion: "OpenConnect version v9.12 (Browser Preview)",
@@ -386,6 +387,60 @@ export const vpnApi = {
     }
   },
 
+  async refreshEnvironment(): Promise<EnvironmentInfo> {
+    if (isTauriRuntime()) {
+      return invokeTauri("refresh_environment");
+    }
+    return {
+      os: "windows",
+      arch: "x86_64",
+      appVersion: "1.0.4",
+      openconnectPath: "C:\\Program Files\\OpenConnect\\openconnect.exe",
+      openconnectAvailable: true,
+      openconnectVersion: "OpenConnect version v9.12 (Browser Preview)",
+      logFilePath: "%LOCALAPPDATA%\\GPClientOpen\\logs\\gpclient.log",
+      configFilePath: "%LOCALAPPDATA%\\GPClientOpen\\config.json",
+      backendKind: "windows-openconnect-conpty",
+    };
+  },
+
+  async checkForUpdates(): Promise<UpdateCheckResult> {
+    if (isTauriRuntime()) {
+      return invokeTauri("check_for_updates");
+    }
+    return {
+      updateAvailable: false,
+      currentVersion: "1.0.4",
+      latestVersion: "1.0.4",
+      releaseUrl: "https://github.com/mattmurdock0011/GPClient-Open/releases/latest",
+      publishedAt: null,
+      releaseNotes: "",
+    };
+  },
+
+  async getProfilePasswordForExport(profileId: string): Promise<string | null> {
+    if (isTauriRuntime()) {
+      return invokeTauri("get_profile_password_for_export", { profileId });
+    }
+    return "preview-demo-password";
+  },
+
+  async launchOpenConnectSetup(): Promise<string> {
+    if (isTauriRuntime()) {
+      return invokeTauri("launch_openconnect_setup");
+    }
+    return "choco install openconnect";
+  },
+
+  async openExternalUrl(url: string): Promise<void> {
+    if (isTauriRuntime()) {
+      const { openUrl } = await import("@tauri-apps/plugin-opener");
+      await openUrl(url);
+      return;
+    }
+    window.open(url, "_blank", "noopener,noreferrer");
+  },
+
   async pickFile(filters: { name: string; extensions: string[] }[]): Promise<string | null> {
     if (isTauriRuntime()) {
       const { open } = await import("@tauri-apps/plugin-dialog");
@@ -399,7 +454,8 @@ export const vpnApi = {
     onState: (s: VpnStatusSnapshot) => void,
     onLog: (l: LogEntry) => void,
     onStore?: (store: PersistedStore) => void,
-    onSmsOtp?: (code: string) => void
+    onSmsOtp?: (code: string) => void,
+    onQuickConnect?: () => void
   ): Promise<() => void> {
     if (isTauriRuntime()) {
       const { listen } = await import("@tauri-apps/api/event");
@@ -411,11 +467,15 @@ export const vpnApi = {
       const unSms = onSmsOtp
         ? await listen<string>("vpn://sms-otp", (e) => onSmsOtp(e.payload))
         : null;
+      const unQuick = onQuickConnect
+        ? await listen<boolean>("vpn://quick-connect", () => onQuickConnect())
+        : null;
       return () => {
         unState();
         unLog();
         unStore?.();
         unSms?.();
+        unQuick?.();
       };
     }
     previewStateListeners.add(onState);

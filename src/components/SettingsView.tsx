@@ -7,11 +7,21 @@ import type {
   LanguageCode,
   RouteId,
   ThemeMode,
+  UpdateCheckResult,
   VpnProfile,
 } from "../types/vpn";
 import { AppSelect } from "./AppSelect";
 import { SegmentedControl, SwitchRow } from "./Controls";
-import { BrandMark, IconClose, IconInfo, IconMonitor, IconMoon, IconSun } from "./Icons";
+import {
+  BrandMark,
+  IconClose,
+  IconDownload,
+  IconInfo,
+  IconMonitor,
+  IconMoon,
+  IconRefresh,
+  IconSun,
+} from "./Icons";
 import { vpnApi } from "../services/tauriApi";
 
 interface SettingsViewProps {
@@ -19,11 +29,18 @@ interface SettingsViewProps {
   settings: AppSettings;
   profiles: VpnProfile[];
   envInfo: EnvironmentInfo | null;
+  updateInfo: UpdateCheckResult | null;
+  checkingUpdate: boolean;
+  updateError: string | null;
+  setupHint: string | null;
   dict: Dictionary;
   onUpdateSettings: (next: AppSettings) => Promise<void>;
   onResetSettings: () => Promise<void>;
   onRevokePin: (profile: VpnProfile) => Promise<void>;
   onOpenLogs: () => void;
+  onCheckUpdates: () => Promise<void>;
+  onRefreshEnv: () => Promise<void>;
+  onLaunchSetup: () => Promise<void>;
 }
 
 export function SettingsView({
@@ -31,11 +48,18 @@ export function SettingsView({
   settings,
   profiles,
   envInfo,
+  updateInfo,
+  checkingUpdate,
+  updateError,
+  setupHint,
   dict,
   onUpdateSettings,
   onResetSettings,
   onRevokePin,
   onOpenLogs,
+  onCheckUpdates,
+  onRefreshEnv,
+  onLaunchSetup,
 }: SettingsViewProps) {
   const [clientVersionOpen, setClientVersionOpen] = useState(false);
   const [tunablesOpen, setTunablesOpen] = useState(false);
@@ -830,6 +854,19 @@ export function SettingsView({
                     {envInfo?.openconnectVersion && (
                       <span className="field-help">{envInfo.openconnectVersion}</span>
                     )}
+                    {setupHint && <span className="field-help">{setupHint}</span>}
+                    <div className="banner-actions" style={{ marginTop: 6 }}>
+                      {!envInfo?.openconnectAvailable && (
+                        <button type="button" className="btn btn-primary" onClick={() => void onLaunchSetup()}>
+                          <IconDownload size={14} />
+                          <span>{dict.connect.setupOpenConnectBtn}</span>
+                        </button>
+                      )}
+                      <button type="button" className="btn" onClick={() => void onRefreshEnv()}>
+                        <IconRefresh size={14} />
+                        <span>{dict.connect.rescanEngineBtn}</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
               )}
@@ -871,6 +908,49 @@ export function SettingsView({
               <p className="setting-desc" style={{ margin: 0 }}>
                 {dict.settings.about.description}
               </p>
+              <div className="about-update-row">
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={checkingUpdate}
+                  onClick={() => void onCheckUpdates()}
+                >
+                  <IconRefresh size={14} />
+                  <span>
+                    {checkingUpdate
+                      ? dict.settings.about.checkingUpdates
+                      : dict.settings.about.checkUpdatesNowBtn}
+                  </span>
+                </button>
+                {updateInfo && !checkingUpdate && (
+                  updateInfo.updateAvailable ? (
+                    <>
+                      <span className="tag">
+                        {dict.settings.about.updateAvailableBadge.replace(
+                          "{ver}",
+                          updateInfo.latestVersion
+                        )}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        onClick={() => void vpnApi.openExternalUrl(updateInfo.releaseUrl)}
+                      >
+                        <IconDownload size={14} />
+                        <span>{dict.settings.about.downloadUpdateBtn}</span>
+                      </button>
+                    </>
+                  ) : (
+                    <span className="tag saved">
+                      {dict.settings.about.upToDateBadge.replace(
+                        "{ver}",
+                        updateInfo.currentVersion
+                      )}
+                    </span>
+                  )
+                )}
+              </div>
+              {updateError && <span className="field-error">{updateError}</span>}
             </div>
           </div>
 

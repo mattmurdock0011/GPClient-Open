@@ -8,7 +8,19 @@ import {
   type VpnStatusSnapshot,
 } from "../types/vpn";
 import { AppSelect } from "./AppSelect";
-import { IconEdit, IconEye, IconEyeOff, IconInfo, IconLock, IconPlus, IconStatusGlyph, IconTrash } from "./Icons";
+import {
+  IconDownload,
+  IconEdit,
+  IconEye,
+  IconEyeOff,
+  IconInfo,
+  IconLock,
+  IconPlus,
+  IconQr,
+  IconRefresh,
+  IconStatusGlyph,
+  IconTrash,
+} from "./Icons";
 
 interface ConnectViewProps {
   profiles: VpnProfile[];
@@ -18,9 +30,12 @@ interface ConnectViewProps {
   logs: LogEntry[];
   autoReadSmsOtp?: boolean;
   receivedSmsOtp?: { code: string; seq: number } | null;
+  setupHint?: string | null;
   dict: Dictionary;
   onSelectProfile: (id: string) => void;
   onAddProfile: () => void;
+  onImportQr: () => void;
+  onShareProfileQr: (profile: VpnProfile) => void;
   onEditProfile: (profile: VpnProfile) => void;
   onDeleteProfile: (profile: VpnProfile) => void;
   onConnect: (profileId: string, oneTimePassword?: string) => Promise<void>;
@@ -29,6 +44,8 @@ interface ConnectViewProps {
   onSelectGateway: (gatewayName: string) => Promise<void>;
   onRespondCert: (accept: boolean, savePin: boolean, pin?: string | null) => Promise<void>;
   onOpenLogs: () => void;
+  onRefreshEnv: () => Promise<void>;
+  onLaunchSetup: () => Promise<void>;
 }
 
 function formatDuration(epochMs: number | null, nowMs: number): string {
@@ -48,9 +65,12 @@ export function ConnectView({
   logs,
   autoReadSmsOtp = true,
   receivedSmsOtp = null,
+  setupHint = null,
   dict,
   onSelectProfile,
   onAddProfile,
+  onImportQr,
+  onShareProfileQr,
   onEditProfile,
   onDeleteProfile,
   onConnect,
@@ -59,6 +79,8 @@ export function ConnectView({
   onSelectGateway,
   onRespondCert,
   onOpenLogs,
+  onRefreshEnv,
+  onLaunchSetup,
 }: ConnectViewProps) {
   const [search, setSearch] = useState("");
   const [oneTimePassword, setOneTimePassword] = useState("");
@@ -188,9 +210,22 @@ export function ConnectView({
   return (
     <div className="content-container">
       {envInfo && !envInfo.openconnectAvailable && (
-        <div className="notice-banner error" role="alert">
-          <IconInfo size={16} />
-          <span>{dict.connect.openconnectMissing}</span>
+        <div className="notice-banner error notice-banner-stack" role="alert">
+          <div className="notice-banner-line">
+            <IconInfo size={16} />
+            <span>{dict.connect.openconnectMissing}</span>
+          </div>
+          {setupHint && <span className="field-help">{setupHint}</span>}
+          <div className="banner-actions">
+            <button type="button" className="btn btn-primary" onClick={() => void onLaunchSetup()}>
+              <IconDownload size={14} />
+              <span>{dict.connect.setupOpenConnectBtn}</span>
+            </button>
+            <button type="button" className="btn" onClick={() => void onRefreshEnv()}>
+              <IconRefresh size={14} />
+              <span>{dict.connect.rescanEngineBtn}</span>
+            </button>
+          </div>
         </div>
       )}
 
@@ -423,6 +458,10 @@ export function ConnectView({
               <button type="button" className="btn desktop-only" onClick={onOpenLogs}>
                 {dict.connect.quickLogs} ({logs.length})
               </button>
+              <button type="button" className="btn" onClick={onImportQr}>
+                <IconQr size={14} />
+                <span>{dict.connect.importQrBtn}</span>
+              </button>
               <button type="button" className="btn" onClick={onAddProfile}>
                 <IconPlus size={14} />
                 <span>{dict.connect.addProfile}</span>
@@ -456,6 +495,10 @@ export function ConnectView({
                 <button type="button" className="btn btn-primary btn-lg" onClick={onAddProfile}>
                   <IconPlus size={16} />
                   <span>{dict.connect.addProfile}</span>
+                </button>
+                <button type="button" className="btn btn-lg" onClick={onImportQr}>
+                  <IconQr size={16} />
+                  <span>{dict.connect.importQrBtn}</span>
                 </button>
               </div>
             </div>
@@ -505,6 +548,15 @@ export function ConnectView({
                   </button>
 
                   <div className="profile-actions">
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-icon"
+                      aria-label={`${dict.connect.shareQrLabel} ${prof.name}`}
+                      title={dict.connect.shareQrLabel}
+                      onClick={() => onShareProfileQr(prof)}
+                    >
+                      <IconQr />
+                    </button>
                     <button
                       type="button"
                       className="btn btn-ghost btn-icon"

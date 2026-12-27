@@ -54,6 +54,22 @@ class MainActivity : TauriActivity() {
 
     VpnBridge.attachActivity(this)
     SmsConsentBridge.attachActivity(this)
+    maybeHandleQuickSettingsConnect(intent)
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    maybeHandleQuickSettingsConnect(intent)
+  }
+
+  private fun maybeHandleQuickSettingsConnect(intent: Intent?) {
+    if (intent?.getBooleanExtra(GpQuickSettingsTileService.EXTRA_QS_CONNECT, false) == true) {
+      intent.removeExtra(GpQuickSettingsTileService.EXTRA_QS_CONNECT)
+      window.decorView.postDelayed({
+        VpnBridge.requestQuickConnectFromTile()
+      }, 650L)
+    }
   }
 
   override fun onResume() {

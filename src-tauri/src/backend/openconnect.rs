@@ -10,7 +10,7 @@ use regex::Regex;
 use crate::backend::gp_auth::{self, GatewayLoginAuth, GpClientIdentity, GpHttpOutcome};
 use crate::backend::VpnBackend;
 use crate::models::{
-    AppSettings, GatewayOption, HipPreviewReport, LogEntry, VpnProfile, VpnProtocol, VpnState,
+    AppSettings, GatewayOption, LogEntry, VpnProfile, VpnProtocol, VpnState,
     VpnStatusSnapshot,
 };
 use crate::storage::StorageManager;
@@ -39,11 +39,14 @@ static GATEWAY_ENTRY_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 });
 static GATEWAY_PROMPT_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^GATEWAY:\s*\[([^\]]+)\]\s*:?\s*$").unwrap());
+static HIP_MD5_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)hip\s+report\s+with\s+md5sum\s+([0-9a-f]{32})").unwrap());
 
 pub type StateCallback = Arc<dyn Fn(VpnStatusSnapshot) + Send + Sync>;
 pub type LogCallback = Arc<dyn Fn(LogEntry) + Send + Sync>;
 pub type GatewayCacheCallback =
     Arc<dyn Fn(String, Vec<GatewayOption>, Option<String>) + Send + Sync>;
+pub type HipSubmittedCallback = Arc<dyn Fn(String) + Send + Sync>;
 
 struct SessionRuntime {
     #[cfg(windows)]
@@ -88,6 +91,11 @@ struct SessionRuntime {
     native_auth_active: bool,
     native_sms_tx: Option<mpsc::Sender<Option<String>>>,
     native_gw_tx: Option<mpsc::Sender<Option<String>>>,
+
+    // Native HIP submission context (cleared on tunnel exit)
+    active_gp_hip_ctx: Option<(String, String, GpClientIdentity, bool)>,
+    requested_hip_md5: Option<String>,
+    hip_submitted: bool,
 }
 
 impl Default for SessionRuntime {
@@ -125,6 +133,9 @@ impl Default for SessionRuntime {
             native_auth_active: false,
             native_sms_tx: None,
             native_gw_tx: None,
+            active_gp_hip_ctx: None,
+            requested_hip_md5: None,
+            hip_submitted: false,
         }
     }
 }
@@ -135,6 +146,7 @@ pub struct OpenConnectDesktopBackend {
     on_state: Mutex<Option<StateCallback>>,
     on_log: Mutex<Option<LogCallback>>,
     on_gateways_cached: Mutex<Option<GatewayCacheCallback>>,
+    on_hip_submitted: Mutex<Option<HipSubmittedCallback>>,
 }
 
 impl OpenConnectDesktopBackend {
@@ -145,6 +157,7 @@ impl OpenConnectDesktopBackend {
             on_state: Mutex::new(None),
             on_log: Mutex::new(None),
             on_gateways_cached: Mutex::new(None),
+            on_hip_submitted: Mutex::new(None),
         })
     }
 
@@ -155,6 +168,10 @@ impl OpenConnectDesktopBackend {
 
     pub fn set_gateway_cache_callback(&self, cb: GatewayCacheCallback) {
         *self.on_gateways_cached.lock().unwrap() = Some(cb);
+    }
+
+    pub fn set_hip_callback(&self, cb: HipSubmittedCallback) {
+        *self.on_hip_submitted.lock().unwrap() = Some(cb);
     }
 
     pub fn get_logs(&self) -> Vec<LogEntry> {
@@ -335,36 +352,6 @@ impl OpenConnectDesktopBackend {
         Ok(args)
     }
 
-    pub fn generate_hip_preview(&self) -> HipPreviewReport {
-        let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        let os_name = std::env::consts::OS.to_string();
-        let arch = std::env::consts::ARCH.to_string();
-        let host_name = std::env::var("COMPUTERNAME")
-            .or_else(|_| std::env::var("HOSTNAME"))
-            .unwrap_or_else(|_| "workstation".to_string());
-
-        let xml_preview = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-<hip-report name=\"hip-report\">\n\
-  <generate-time>{now}</generate-time>\n\
-  <host-info>\n\
-    <os>{os_name}</os>\n\
-    <arch>{arch}</arch>\n\
-    <host-name>{host_name}</host-name>\n\
-    <client-version>GPClient Open 1.0.3</client-version>\n\
-  </host-info>\n\
-</hip-report>"
-        );
-
-        HipPreviewReport {
-            generated_at: now,
-            os_name,
-            host_name,
-            architecture: arch,
-            xml_preview,
-        }
-    }
-
     fn emit_log(&self, level: &str, message: String) {
         let entry = LogEntry {
             timestamp: Local::now().format("%H:%M:%S").to_string(),
@@ -399,6 +386,73 @@ impl OpenConnectDesktopBackend {
     ) {
         if let Some(cb) = self.on_gateways_cached.lock().unwrap().as_ref() {
             cb(profile_id, gateways, preferred_gateway);
+        }
+    }
+
+    fn emit_hip_submitted(&self, timestamp: String) {
+        if let Some(cb) = self.on_hip_submitted.lock().unwrap().as_ref() {
+            cb(timestamp);
+        }
+    }
+
+    fn maybe_submit_hip_report(self: &Arc<Self>, client_ip: &str) {
+        let task_data = {
+            let mut rt = self.runtime.lock().unwrap();
+            if rt.hip_submitted {
+                None
+            } else {
+                let hip_enabled = rt
+                    .active_settings
+                    .as_ref()
+                    .map(|s| s.hip_enabled)
+                    .unwrap_or(false);
+                let known_md5 = rt.requested_hip_md5.clone();
+                if let Some((gw_host, cookie, identity, ignore_cert)) = rt.active_gp_hip_ctx.clone() {
+                    if hip_enabled || known_md5.is_some() {
+                        rt.hip_submitted = true;
+                        Some((gw_host, cookie, identity, ignore_cert, hip_enabled, known_md5))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+
+        if let Some((gw_host, cookie, identity, ignore_cert, hip_enabled, known_md5)) = task_data {
+            let backend = Arc::clone(self);
+            let ip = client_ip.to_string();
+            std::thread::spawn(move || {
+                match gp_auth::build_http_client(&identity, ignore_cert) {
+                    Ok(client) => {
+                        match gp_auth::submit_hip_report_if_needed(
+                            &client,
+                            &gw_host,
+                            &cookie,
+                            &ip,
+                            &identity,
+                            hip_enabled,
+                            known_md5.as_deref(),
+                        ) {
+                            Ok(Some(ts)) => {
+                                backend.emit_log(
+                                    "INFO",
+                                    format!("[GPClient Open] HIP güvenlik raporu sunucuya gönderildi ({ts})."),
+                                );
+                                backend.emit_hip_submitted(ts);
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                backend.emit_log("WARN", format!("[GPClient Open] HIP raporu uyarısı: {e}"));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        backend.emit_log("WARN", format!("[GPClient Open] HIP istemcisi oluşturulamadı: {e}"));
+                    }
+                }
+            });
         }
     }
 
@@ -950,6 +1004,13 @@ impl OpenConnectDesktopBackend {
             }
         }
 
+        // Capture server-requested HIP md5sum if OpenConnect reports it
+        if let Some(cap) = HIP_MD5_REGEX.captures(line) {
+            if let Some(m) = cap.get(1) {
+                self.runtime.lock().unwrap().requested_hip_md5 = Some(m.as_str().to_string());
+            }
+        }
+
         // 6. Tunnel connected / IP assigned
         if let Some(cap) = ASSIGNED_IP_REGEX.captures(line) {
             if let Some(ip_m) = cap.get(1) {
@@ -972,6 +1033,7 @@ impl OpenConnectDesktopBackend {
                 };
                 self.persist_discovered_gateways_if_needed();
                 self.emit_state(snap);
+                self.maybe_submit_hip_report(&ip);
                 return;
             }
         }
@@ -1116,6 +1178,9 @@ impl OpenConnectDesktopBackend {
             rt.gateway_prompt_active = false;
             rt.pre_launch_cached_gateways.clear();
             rt.using_cached_gateway = false;
+            rt.active_gp_hip_ctx = None;
+            rt.requested_hip_md5 = None;
+            rt.hip_submitted = false;
             rt.process = None;
             rt.status.connected_at_epoch_ms = None;
             rt.status.pending_sms_prompt = None;
@@ -1262,6 +1327,14 @@ impl OpenConnectDesktopBackend {
             rt.sms_prompt_active = false;
             rt.gateway_prompt_active = false;
             rt.gateways_cache_saved = true;
+            rt.active_gp_hip_ctx = Some((
+                gateway.host.clone(),
+                jnlp_cookie.clone(),
+                identity.clone(),
+                settings.ignore_cert_errors,
+            ));
+            rt.requested_hip_md5 = None;
+            rt.hip_submitted = false;
             rt.status = VpnStatusSnapshot {
                 state: VpnState::Connecting,
                 message: format!("{} ({}) tüneli kuruluyor...", gateway.name, gateway.host),

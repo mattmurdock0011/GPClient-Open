@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.0.4 (2026-12-27)
+
+### Added
+- **Real GlobalProtect HIP Submission (Desktop + Android):** Implemented RFC 1321 MD5 hashing and real `hipreportcheck.esp` / `hipreport.esp` posture XML submission natively in Rust (`gp_auth.rs`), wired to both Desktop (`openconnect.rs`) and Android (`gpst_android.rs`), updating *Last Submitted Report* automatically.
+- **Android Quick Settings Tile & Notification Disconnect:** Added `GpQuickSettingsTileService` for one-tap VPN control from the Android Quick Settings shade and a one-tap **Disconnect / Bağlantıyı Kes** action button inside the active VPN notification.
+- **Android Wi-Fi ↔ Cellular Roaming Resilience:** Added `ConnectivityManager.NetworkCallback` monitoring so physical network transitions cleanly re-establish the GPST TLS stream reusing the active session cookie and TUN interface without dropping the tunnel or prompting for SMS again.
+- **PC ↔ Phone QR Code Profile Transfer:** Added QR Share and QR Import dialogs (`QrTransferDialogs.tsx`) with optional **AES-256-GCM 4-digit PIN password encryption** (Web Crypto PBKDF2-SHA256), live camera scanning, gallery QR image decoding, and `gpclient://import?...` link paste.
+- **Play Store–Safe SMS OTP Auto-Fill:** Integrated Google Play Services **SMS User Consent API** (`SmsConsentBridge.kt`) requiring zero SMS runtime permissions, with Turkish/English OTP extraction (`extract_otp_from_sms`) and an Android-only toggle under *Settings → Authentication*.
+- **Live GitHub Auto-Update Check & Windows Setup Helper:** Wired *Settings → About* to GitHub Releases API (`check_for_updates`) and added one-click OpenConnect install + live environment rescan (`refresh_environment` / `launch_openconnect_setup`) on Desktop.
+- **Automated Android CI Release Job:** Extended `.github/workflows/release.yml` with an `android-build` job and `scripts/sync-android-project.mjs` supporting optional GitHub Secrets signing.
+
+### Improved
+- **Native Material 3 Mobile UI:** Edge-to-edge `WindowInsetsCompat` padding, native `TopAppBar`, 3-destination `BottomNavigationBar` (`VPN`, `Logs`, `Settings`), bottom-sheet dialogs, trailing-right switches, and platform-accurate hiding of desktop-only settings on Android.
+- **Zero-Warning Builds:** Cleaned up all Rust Desktop/Android compiler warnings and upgraded Android Gradle/Kotlin compilation to Java 17.
+
 ## v1.0.3 (2026-12-27)
 
 ### Added

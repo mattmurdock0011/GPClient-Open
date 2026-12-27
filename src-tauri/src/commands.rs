@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex};
 use chrono::Utc;
 use tauri::{AppHandle, State};
 
-use crate::backend::{PlatformBackend, VpnBackend};
+use crate::backend::{gp_auth, PlatformBackend, VpnBackend};
 use crate::models::{
     AppSettings, EnvironmentInfo, HipPreviewReport, LogEntry, PersistedStore, SaveProfileInput,
-    VpnProfile, VpnStatusSnapshot,
+    UpdateCheckResult, VpnProfile, VpnStatusSnapshot,
 };
 use crate::storage::StorageManager;
 
@@ -179,7 +179,84 @@ pub fn clear_logs(state: State<'_, AppState>) {
 
 #[tauri::command]
 pub fn preview_hip_report(state: State<'_, AppState>) -> HipPreviewReport {
-    state.backend.generate_hip_preview()
+    let settings = state.store.lock().unwrap().settings.clone();
+    let identity = gp_auth::GpClientIdentity::from_settings(&settings);
+    let (_, generated_at, xml_preview) =
+        gp_auth::build_hip_report_xml(&identity, "user", "", "10.0.0.1", None);
+    HipPreviewReport {
+        generated_at,
+        os_name: std::env::consts::OS.to_string(),
+        host_name: identity.computer,
+        architecture: std::env::consts::ARCH.to_string(),
+        xml_preview,
+    }
+}
+
+#[tauri::command]
+pub fn refresh_environment(state: State<'_, AppState>) -> EnvironmentInfo {
+    let settings = state.store.lock().unwrap().settings.clone();
+    build_env_info(&state, &settings)
+}
+
+#[tauri::command]
+pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    tauri::async_runtime::spawn_blocking(move || gp_auth::check_github_latest_release(&current))
+        .await
+        .map_err(|e| format!("Güncelleme denetimi başarısız: {e}"))?
+}
+
+#[tauri::command]
+pub fn get_profile_password_for_export(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Option<String> {
+    state.storage.get_password(&profile_id)
+}
+
+#[tauri::command]
+pub fn launch_openconnect_setup() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let has_choco = Command::new("where.exe")
+            .arg("choco")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+
+        if has_choco {
+            Command::new("powershell.exe")
+                .args([
+                    "-NoExit",
+                    "-Command",
+                    "Write-Host 'GPClient Open — OpenConnect kurulumu başlatılıyor...' -ForegroundColor Cyan; choco install openconnect -y; Write-Host 'Kurulum tamamlandı. Uygulamada Yeniden Tara butonuna basın.' -ForegroundColor Green",
+                ])
+                .spawn()
+                .map_err(|e| format!("Kurulum terminali açılamadı: {e}"))?;
+            return Ok("choco".to_string());
+        }
+
+        // Chocolatey yoksa resmi OpenConnect kurulum rehberini tarayıcıda aç
+        let _ = Command::new("cmd.exe")
+            .args(["/C", "start", "", "https://www.infradead.org/openconnect/packages.html"])
+            .spawn();
+        return Ok("browser".to_string());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        return Ok("brew install openconnect".to_string());
+    }
+
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios"))))]
+    {
+        return Ok("sudo apt install openconnect".to_string());
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        Ok("builtin".to_string())
+    }
 }
 
 #[tauri::command]

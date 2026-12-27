@@ -1,4 +1,4 @@
-name: Release (Windows, macOS, Linux)
+name: Release (Windows, macOS, Linux, Android)
 
 on:
   push:
@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.0.3)"
+        description: "Release tag (e.g. v1.0.4)"
         required: true
-        default: "v1.0.3"
+        default: "v1.0.4"
 
 permissions:
   contents: write
@@ -39,13 +39,15 @@ jobs:
           cat <<'EOF' > release_notes.md
           ## GPClient Open __TAG__
 
-          Cross-platform open-source OpenConnect & GlobalProtect VPN client built with **Rust (Edition 2024) + Tauri v2**.
+          Cross-platform open-source **Desktop & Android** VPN client built with **Rust (Edition 2024) + Tauri v2**.
 
           ### What's New / Neler Yeni
-          - **First-Login Single-SMS Native GlobalProtect Auth:** Native Rust Portal/Gateway authentication sending official `PAN GlobalProtect` headers, persistent machine `host-id`, and clean `portal-userauthcookie` handoff to `--cookie-on-stdin` — eliminating double SMS/OTP prompts even on your very first Portal login.
-          - **Smart Gateway & Encrypted Override Cookie Caching:** Remembers discovered gateways and encrypted portal override cookies in your OS keychain (0-SMS while valid, 1-SMS direct gateway after expiry), with automatic Portal fallback if gateways change.
-          - **Zero-shift Form Alignment & Password Toggle:** Pixel-aligned `Username` / `Password` inputs with accessible Show/Hide password toggles and one-click gateway cache reset.
-          - **Multi-OS Automated Bundles:** Windows (`.exe` NSIS TR/EN setup & `.msi`), macOS (Apple Silicon `aarch64` & Intel `x64` `.dmg`), and Linux (`.deb`, `.rpm`, `.AppImage`).
+          - **Real GlobalProtect HIP Submission (Desktop + Android):** Automatically answers `hipreportcheck.esp` and submits GlobalProtect `hipreport.esp` posture XML natively in Rust, updating *Last Submitted Report* live.
+          - **Android Quick Settings Tile & Notification Disconnect:** Manage VPN directly from Android Quick Settings or tap **Disconnect / Bağlantıyı Kes** right in the persistent notification shade.
+          - **Wi-Fi ↔ Cellular Roaming Resilience:** Android `ConnectivityManager.NetworkCallback` detects physical network transitions and seamlessly re-establishes the GPST TLS stream reusing the active session cookie and TUN interface.
+          - **PC ↔ Phone QR Code Profile Transfer:** Share profiles between desktop and mobile via QR code with optional **AES-256-GCM 4-digit PIN password encryption**, camera scan, gallery image decode, or link paste.
+          - **Play Store–Safe SMS OTP Auto-Fill:** Google Play Services **SMS User Consent API** captures incoming 2FA SMS codes with zero SMS permissions and pre-fills the verification box for one-tap confirmation.
+          - **Live Auto-Update Check & Windows Setup Helper:** Built-in GitHub Releases version check in *Settings → About* plus one-click OpenConnect install & live environment rescan on Windows.
 
           See [`CHANGELOG.md`](https://github.com/mattmurdock0011/GPClient-Open/blob/main/CHANGELOG.md) for full details.
           EOF
@@ -137,9 +139,95 @@ jobs:
           releaseId: ${{ needs.create-release.outputs.release_id }}
           args: ${{ matrix.args }}
 
+  android-build:
+    name: Build (Android ARM APK)
+    needs: create-release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+          key: android-arm
+
+      - name: Ensure Android SDK 36 and NDK 27
+        run: |
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" \
+            "build-tools;36.1.0" \
+            "ndk;27.0.12077973"
+          echo "NDK_HOME=$SDK/ndk/27.0.12077973" >> "$GITHUB_ENV"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Initialize & sync Android VPN project
+        run: |
+          npx tauri android init --ci
+          node scripts/sync-android-project.mjs
+
+      - name: Configure release signing (if secrets are provided)
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$STORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$GITHUB_WORKSPACE/src-tauri/gen/android/release.keystore"
+            cat <<EOF > "$GITHUB_WORKSPACE/src-tauri/gen/android/keystore.properties"
+          storeFile=$GITHUB_WORKSPACE/src-tauri/gen/android/release.keystore
+          storePassword=$STORE_PASS
+          keyAlias=$KEY_ALIAS
+          keyPassword=$KEY_PASS
+          EOF
+            echo "ANDROID_SIGNED=true" >> "$GITHUB_ENV"
+          else
+            echo "ANDROID_SIGNED=false" >> "$GITHUB_ENV"
+            echo "Android signing secrets not configured — building unsigned APK."
+          fi
+
+      - name: Build Android universal ARM APK
+        run: npx tauri android build --apk --target aarch64 --target armv7
+
+      - name: Upload Android APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.create-release.outputs.tag }}
+        run: |
+          VER="${TAG#v}"
+          APK_DIR="src-tauri/gen/android/app/build/outputs/apk/universal/release"
+          if [ "$ANDROID_SIGNED" = "true" ] && [ -f "$APK_DIR/app-universal-release.apk" ]; then
+            SRC="$APK_DIR/app-universal-release.apk"
+            OUT="GPClient-Open_${VER}_android-arm.apk"
+          else
+            SRC=$(ls "$APK_DIR"/*.apk | head -n 1)
+            OUT="GPClient-Open_${VER}_android-arm-unsigned.apk"
+          fi
+          cp "$SRC" "$OUT"
+          gh release upload "$TAG" "$OUT" --clobber
+
   publish-release:
     name: Publish Release
-    needs: [create-release, publish-tauri]
+    needs: [create-release, publish-tauri, android-build]
     if: ${{ !cancelled() && needs.create-release.result == 'success' }}
     runs-on: ubuntu-latest
     steps:

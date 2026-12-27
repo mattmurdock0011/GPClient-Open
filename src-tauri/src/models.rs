@@ -290,6 +290,17 @@ pub struct HipPreviewReport {
     pub xml_preview: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheckResult {
+    pub update_available: bool,
+    pub current_version: String,
+    pub latest_version: String,
+    pub release_url: String,
+    pub published_at: Option<String>,
+    pub release_notes: String,
+}
+
 fn default_true() -> bool {
     true
 }

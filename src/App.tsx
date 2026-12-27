@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { getDictionary } from "./i18n";
 import { vpnApi } from "./services/tauriApi";
 import type {
@@ -9,6 +9,7 @@ import type {
   RouteId,
   SaveProfileInput,
   ThemeMode,
+  UpdateCheckResult,
   VpnProfile,
   VpnStatusSnapshot,
 } from "./types/vpn";
@@ -16,6 +17,7 @@ import { ConnectView } from "./components/ConnectView";
 import { SettingsView } from "./components/SettingsView";
 import { ProfileDialog } from "./components/ProfileDialog";
 import { LogsDialog } from "./components/LogsDialog";
+import { QrImportDialog, QrShareDialog } from "./components/QrTransferDialogs";
 import {
   BrandMark,
   IconArrowLeft,
@@ -88,7 +90,18 @@ export function App() {
   const [profileDialogOpen, setProfileDialogOpen] = useState(false);
   const [editingProfile, setEditingProfile] = useState<VpnProfile | null>(null);
   const [logsDialogOpen, setLogsDialogOpen] = useState(false);
+  const [qrShareProfile, setQrShareProfile] = useState<VpnProfile | null>(null);
+  const [qrImportOpen, setQrImportOpen] = useState(false);
   const [receivedSmsOtp, setReceivedSmsOtp] = useState<{ code: string; seq: number } | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [setupHint, setSetupHint] = useState<string | null>(null);
+
+  const latestStoreRef = useRef<PersistedStore | null>(null);
+  const latestStatusRef = useRef<VpnStatusSnapshot>(status);
+  latestStoreRef.current = store;
+  latestStatusRef.current = status;
 
   // Hash navigation listener (real browser & Android Back gesture support)
   useEffect(() => {
@@ -112,6 +125,17 @@ export function App() {
         setEnvInfo(info);
         setLogs(existingLogs);
 
+        if (initialStore.settings.checkUpdatesAuto) {
+          void vpnApi
+            .checkForUpdates()
+            .then((res) => {
+              if (active) setUpdateInfo(res);
+            })
+            .catch(() => {
+              // Silent during offline startup
+            });
+        }
+
         unsub = await vpnApi.subscribeEvents(
           (nextStatus) => {
             setStatus(nextStatus);
@@ -134,6 +158,17 @@ export function App() {
           },
           (code) => {
             setReceivedSmsOtp((prev) => ({ code, seq: (prev?.seq ?? 0) + 1 }));
+          },
+          () => {
+            const st = latestStoreRef.current;
+            const cur = latestStatusRef.current;
+            if (!st || cur.state !== "disconnected") return;
+            const target =
+              st.profiles.find((p) => p.id === st.activeProfileId) ?? st.profiles[0];
+            if (target && target.hasSavedPassword) {
+              window.location.hash = "#/connect";
+              void vpnApi.connectVpn(target.id);
+            }
           }
         );
       } catch (err) {
@@ -232,6 +267,42 @@ export function App() {
     await vpnApi.connectVpn(profileId, oneTimePassword);
     const [refreshed] = await vpnApi.getInitialState();
     setStore(refreshed);
+  };
+
+  const handleCheckUpdates = async () => {
+    setCheckingUpdate(true);
+    setUpdateError(null);
+    try {
+      const res = await vpnApi.checkForUpdates();
+      setUpdateInfo(res);
+    } catch (err) {
+      setUpdateError(String(err));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleRefreshEnv = async () => {
+    const info = await vpnApi.refreshEnvironment();
+    setEnvInfo(info);
+    if (info.openconnectAvailable) {
+      setSetupHint(null);
+    }
+  };
+
+  const handleLaunchSetup = async () => {
+    try {
+      const outcome = await vpnApi.launchOpenConnectSetup();
+      if (outcome === "choco") {
+        setSetupHint(dict.connect.setupLaunchedChoco);
+      } else if (outcome === "browser") {
+        setSetupHint(dict.connect.setupLaunchedBrowser);
+      } else {
+        setSetupHint(dict.connect.setupCommandHint.replace("{cmd}", outcome));
+      }
+    } catch (err) {
+      setSetupHint(String(err));
+    }
   };
 
   const navSettings: {
@@ -430,12 +501,15 @@ export function App() {
             logs={logs}
             autoReadSmsOtp={store.settings.autoReadSmsOtp}
             receivedSmsOtp={receivedSmsOtp}
+            setupHint={setupHint}
             dict={dict}
             onSelectProfile={handleSelectProfile}
             onAddProfile={() => {
               setEditingProfile(null);
               setProfileDialogOpen(true);
             }}
+            onImportQr={() => setQrImportOpen(true)}
+            onShareProfileQr={(prof) => setQrShareProfile(prof)}
             onEditProfile={(prof) => {
               setEditingProfile(prof);
               setProfileDialogOpen(true);
@@ -449,6 +523,8 @@ export function App() {
               vpnApi.respondCertApproval(accept, savePin, pin)
             }
             onOpenLogs={() => setLogsDialogOpen(true)}
+            onRefreshEnv={handleRefreshEnv}
+            onLaunchSetup={handleLaunchSetup}
           />
         ) : route === "logs" ? (
           <div className="content-container mobile-logs-container">
@@ -498,11 +574,18 @@ export function App() {
             settings={store.settings}
             profiles={store.profiles}
             envInfo={envInfo}
+            updateInfo={updateInfo}
+            checkingUpdate={checkingUpdate}
+            updateError={updateError}
+            setupHint={setupHint}
             dict={dict}
             onUpdateSettings={handleUpdateSettings}
             onResetSettings={handleResetSettings}
             onRevokePin={handleRevokePin}
             onOpenLogs={() => setLogsDialogOpen(true)}
+            onCheckUpdates={handleCheckUpdates}
+            onRefreshEnv={handleRefreshEnv}
+            onLaunchSetup={handleLaunchSetup}
           />
         )}
       </main>
@@ -564,6 +647,19 @@ export function App() {
           void vpnApi.clearLogs();
           setLogs([]);
         }}
+      />
+
+      <QrShareDialog
+        profile={qrShareProfile}
+        dict={dict}
+        onClose={() => setQrShareProfile(null)}
+      />
+
+      <QrImportDialog
+        open={qrImportOpen}
+        dict={dict}
+        onClose={() => setQrImportOpen(false)}
+        onImport={handleSaveProfile}
       />
     </div>
   );

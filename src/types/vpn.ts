@@ -148,6 +148,15 @@ export interface HipPreviewReport {
   xmlPreview: string;
 }
 
+export interface UpdateCheckResult {
+  updateAvailable: boolean;
+  currentVersion: string;
+  latestVersion: string;
+  releaseUrl: string;
+  publishedAt: string | null;
+  releaseNotes: string;
+}
+
 export type RouteId =
   | "connect"
   | "logs"
