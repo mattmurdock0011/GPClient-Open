@@ -69,6 +69,7 @@ struct AndroidRuntime {
     active_jnlp_cookie: String,
     active_ignore_cert: bool,
     active_cert_pin: String,
+    active_proxy_url: String,
     active_identity: Option<GpClientIdentity>,
     sms_tx: Option<mpsc::Sender<Option<String>>>,
     gw_tx: Option<mpsc::Sender<Option<String>>>,
@@ -88,6 +89,7 @@ impl Default for AndroidRuntime {
             active_jnlp_cookie: String::new(),
             active_ignore_cert: false,
             active_cert_pin: String::new(),
+            active_proxy_url: String::new(),
             active_identity: None,
             sms_tx: None,
             gw_tx: None,
@@ -419,8 +421,17 @@ impl AndroidVpnBackend {
             let p = profile.server_cert_pin.trim();
             if p.is_empty() { None } else { Some(p) }
         };
+        let proxy_opt = {
+            let p = settings.proxy_url.trim();
+            if p.is_empty() { None } else { Some(p) }
+        };
         let mut identity = GpClientIdentity::from_settings(&settings);
-        let client = match gp_auth::build_http_client_pinned(&identity, settings.ignore_cert_errors, pin_opt) {
+        let client = match gp_auth::build_http_client_pinned_with_proxy(
+            &identity,
+            settings.ignore_cert_errors,
+            pin_opt,
+            proxy_opt,
+        ) {
             Ok(c) => c,
             Err(e) => {
                 self.fail_with(e);
@@ -794,10 +805,11 @@ impl AndroidVpnBackend {
         } else {
             None
         };
-        let final_client = match gp_auth::build_http_client_pinned(
+        let final_client = match gp_auth::build_http_client_pinned_with_proxy(
             &final_identity,
             settings.ignore_cert_errors,
             gw_pin_opt,
+            proxy_opt,
         ) {
             Ok(c) => c,
             Err(e) => {
@@ -897,6 +909,7 @@ impl AndroidVpnBackend {
             } else {
                 String::new()
             };
+            rt.active_proxy_url = settings.proxy_url.trim().to_string();
             rt.active_identity = Some(final_identity.clone());
             rt.status.gateway_ip = tunnel_cfg
                 .ipsec
@@ -907,9 +920,17 @@ impl AndroidVpnBackend {
             rt.status.dns_servers = tunnel_cfg.dns_servers.clone();
             rt.status.include_routes = tunnel_cfg.include_routes.clone();
             rt.status.exclude_routes = tunnel_cfg.exclude_routes.clone();
+            if let Some(secs) = tunnel_cfg.session_lifetime_secs {
+                let exp_ms = Utc::now().timestamp_millis() + (secs as i64) * 1000;
+                rt.status.session_expires_at_epoch_ms = Some(exp_ms);
+                if let Some(dt) = chrono::DateTime::from_timestamp_millis(exp_ms) {
+                    rt.status.session_expires_at =
+                        Some(dt.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string());
+                }
+            }
         }
 
-        // 4. Open UDP ESP (RFC 4303) when available & enabled, with automatic GPST TLS fallback + roaming
+        // 4. Open UDP ESP (RFC 4303) when available & enabled (skip UDP when corporate proxy is active)
         ROAM_REQUESTED.store(false, Ordering::SeqCst);
         NETWORK_ONLINE.store(true, Ordering::SeqCst);
         let tunnel_result = self.run_gpst_tls_with_roaming(
@@ -918,7 +939,7 @@ impl AndroidVpnBackend {
             &tunnel_cfg,
             tun_fd,
             settings.ignore_cert_errors,
-            settings.force_tcp_transport,
+            settings.force_tcp_transport || proxy_opt.is_some(),
             settings.reconnect_timeout,
             stop_flag.clone(),
         );
@@ -1326,14 +1347,16 @@ impl AndroidVpnBackend {
             None => (bare_host, 443),
         };
 
-        let addr = (host_only, port)
-            .to_socket_addrs()
-            .map_err(|e| format!("Gateway DNS resolution failed ({host_only}): {e}"))?
-            .next()
-            .ok_or_else(|| format!("No IP address found for gateway ({host_only})."))?;
-
-        let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(12))
-            .map_err(|e| format!("Gateway TCP connection failed: {e}"))?;
+        let active_proxy = {
+            let p = self.runtime.lock().unwrap().active_proxy_url.clone();
+            if p.is_empty() { None } else { Some(p) }
+        };
+        let tcp = gp_auth::connect_tcp_stream(
+            host_only,
+            port,
+            active_proxy.as_deref(),
+            Duration::from_secs(12),
+        )?;
         let _ = tcp.set_nodelay(true);
         let _ = tcp.set_read_timeout(Some(Duration::from_millis(250)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
@@ -1519,7 +1542,12 @@ impl AndroidVpnBackend {
             if p.is_empty() { None } else { Some(p) }
         };
         let identity = GpClientIdentity::from_settings(&settings);
-        let client = match gp_auth::build_http_client_pinned(&identity, settings.ignore_cert_errors, pin_opt) {
+        let client = match gp_auth::build_http_client_pinned_with_proxy(
+            &identity,
+            settings.ignore_cert_errors,
+            pin_opt,
+            Some(settings.proxy_url.as_str()),
+        ) {
             Ok(c) => c,
             Err(e) => {
                 self.fail_with(e);
@@ -1632,16 +1660,11 @@ impl AndroidVpnBackend {
             Some((h, p)) => (h, p.parse::<u16>().unwrap_or(443)),
             None => (bare, 443),
         };
-        let Some(addr) = (host_only, port)
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut it| it.next())
-        else {
-            self.fail_with(format!("AnyConnect DNS resolution failed ({host_only})."));
-            return;
+        let proxy_opt = {
+            let p = settings.proxy_url.trim();
+            if p.is_empty() { None } else { Some(p) }
         };
-
-        let tcp = match TcpStream::connect_timeout(&addr, Duration::from_secs(12)) {
+        let tcp = match gp_auth::connect_tcp_stream(host_only, port, proxy_opt, Duration::from_secs(12)) {
             Ok(s) => s,
             Err(e) => {
                 self.fail_with(format!("AnyConnect TCP connection failed: {e}"));
@@ -1922,7 +1945,12 @@ X-CSTP-Address-Type: IPv4\r\n\r\n"
             if p.is_empty() { None } else { Some(p) }
         };
         let identity = GpClientIdentity::from_settings(&settings);
-        let client = match gp_auth::build_http_client_pinned(&identity, settings.ignore_cert_errors, pin_opt) {
+        let client = match gp_auth::build_http_client_pinned_with_proxy(
+            &identity,
+            settings.ignore_cert_errors,
+            pin_opt,
+            Some(settings.proxy_url.as_str()),
+        ) {
             Ok(c) => c,
             Err(e) => {
                 self.fail_with(e);
@@ -2065,16 +2093,11 @@ X-CSTP-Address-Type: IPv4\r\n\r\n"
             Some((h, p)) => (h, p.parse::<u16>().unwrap_or(443)),
             None => (bare, 443),
         };
-        let Some(addr) = (host_only, port)
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut it| it.next())
-        else {
-            self.fail_with(format!("FortiGate DNS resolution failed ({host_only})."));
-            return;
+        let proxy_opt = {
+            let p = settings.proxy_url.trim();
+            if p.is_empty() { None } else { Some(p) }
         };
-
-        let tcp = match TcpStream::connect_timeout(&addr, Duration::from_secs(12)) {
+        let tcp = match gp_auth::connect_tcp_stream(host_only, port, proxy_opt, Duration::from_secs(12)) {
             Ok(s) => s,
             Err(e) => {
                 self.fail_with(format!("FortiGate TCP connection failed: {e}"));
@@ -2461,13 +2484,11 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n"
                 return;
             }
         };
-        let client = match reqwest::blocking::Client::builder()
-            .tls_backend_preconfigured(pulse_tls_cfg)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(20))
-            .user_agent("Pulse-Secure/9.1.15")
-            .build()
-        {
+        let client = match build_android_no_redirect_http_client(
+            pulse_tls_cfg,
+            "Pulse-Secure/9.1.15",
+            &settings.proxy_url,
+        ) {
             Ok(c) => c,
             Err(e) => {
                 self.fail_with(format!("Failed to build Pulse HTTP client: {e}"));
@@ -2572,19 +2593,11 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n"
         let cookie_header = format!("DSID={dsid}");
         self.emit_log("INFO", "[GPClient Open] Pulse DSID authenticated; upgrading IF-T/TLS tunnel...".to_string());
 
-        let addr = match (host_only, port)
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut it| it.next())
-        {
-            Some(a) => a,
-            None => {
-                self.fail_with(format!("Could not resolve Pulse gateway host: {host_only}"));
-                return;
-            }
+        let proxy_opt = {
+            let p = settings.proxy_url.trim();
+            if p.is_empty() { None } else { Some(p) }
         };
-
-        let tcp = match TcpStream::connect_timeout(&addr, Duration::from_secs(15)) {
+        let tcp = match gp_auth::connect_tcp_stream(host_only, port, proxy_opt, Duration::from_secs(15)) {
             Ok(s) => s,
             Err(e) => {
                 self.fail_with(format!("Pulse TCP connection failed: {e}"));
@@ -2963,13 +2976,11 @@ Cookie: {cookie_header}\r\n\r\n"
                 return;
             }
         };
-        let client = match reqwest::blocking::Client::builder()
-            .tls_backend_preconfigured(nc_tls_cfg)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(20))
-            .user_agent("Mozilla/5.0 (compatible; GPClient-Open)")
-            .build()
-        {
+        let client = match build_android_no_redirect_http_client(
+            nc_tls_cfg,
+            "Mozilla/5.0 (compatible; GPClient-Open)",
+            &settings.proxy_url,
+        ) {
             Ok(c) => c,
             Err(e) => {
                 self.fail_with(format!("Failed to build Juniper NC HTTP client: {e}"));
@@ -3070,15 +3081,11 @@ Cookie: {cookie_header}\r\n\r\n"
         let cookie_header = format!("DSID={dsid}");
         self.emit_log("INFO", "[GPClient Open] Juniper DSID authenticated; negotiating oNCP TLS tunnel...".to_string());
 
-        let Some(addr) = (host_only, port)
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut it| it.next())
-        else {
-            self.fail_with(format!("Could not resolve Juniper NC gateway host: {host_only}"));
-            return;
+        let proxy_opt = {
+            let p = settings.proxy_url.trim();
+            if p.is_empty() { None } else { Some(p) }
         };
-        let tcp = match TcpStream::connect_timeout(&addr, Duration::from_secs(15)) {
+        let tcp = match gp_auth::connect_tcp_stream(host_only, port, proxy_opt, Duration::from_secs(15)) {
             Ok(s) => s,
             Err(e) => {
                 self.fail_with(format!("Juniper NC TCP connection failed: {e}"));
@@ -3429,13 +3436,11 @@ Cookie: {cookie_header}\r\n\r\n"
                 return;
             }
         };
-        let client = match reqwest::blocking::Client::builder()
-            .tls_backend_preconfigured(f5_tls_cfg)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(20))
-            .user_agent("Mozilla/5.0 (compatible; GPClient-Open)")
-            .build()
-        {
+        let client = match build_android_no_redirect_http_client(
+            f5_tls_cfg,
+            "Mozilla/5.0 (compatible; GPClient-Open)",
+            &settings.proxy_url,
+        ) {
             Ok(c) => c,
             Err(e) => {
                 self.fail_with(format!("Failed to build F5 HTTP client: {e}"));
@@ -3598,15 +3603,11 @@ Cookie: {cookie_header}\r\n\r\n"
             settings.allow_lan && !settings.android_kill_switch,
         );
 
-        let Some(addr) = (host_only, port)
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut it| it.next())
-        else {
-            self.fail_with(format!("F5 DNS resolution failed ({host_only})."));
-            return;
+        let proxy_opt = {
+            let p = settings.proxy_url.trim();
+            if p.is_empty() { None } else { Some(p) }
         };
-        let tcp = match TcpStream::connect_timeout(&addr, Duration::from_secs(15)) {
+        let tcp = match gp_auth::connect_tcp_stream(host_only, port, proxy_opt, Duration::from_secs(15)) {
             Ok(s) => s,
             Err(e) => {
                 self.fail_with(format!("F5 TCP connection failed: {e}"));
@@ -4018,13 +4019,11 @@ Cookie: {cookie_header}\r\n\r\n"
                 return;
             }
         };
-        let client = match reqwest::blocking::Client::builder()
-            .tls_backend_preconfigured(arr_tls_cfg)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(20))
-            .user_agent("Mozilla/5.0 (compatible; GPClient-Open)")
-            .build()
-        {
+        let client = match build_android_no_redirect_http_client(
+            arr_tls_cfg,
+            "Mozilla/5.0 (compatible; GPClient-Open)",
+            &settings.proxy_url,
+        ) {
             Ok(c) => c,
             Err(e) => {
                 self.fail_with(format!("Failed to build Array VPN HTTP client: {e}"));
@@ -4154,15 +4153,11 @@ Cookie: {cookie_header}\r\n\r\n"
             settings.allow_lan && !settings.android_kill_switch,
         );
 
-        let Some(addr) = (host_only, port)
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut it| it.next())
-        else {
-            self.fail_with(format!("Array VPN DNS resolution failed ({host_only})."));
-            return;
+        let proxy_opt = {
+            let p = settings.proxy_url.trim();
+            if p.is_empty() { None } else { Some(p) }
         };
-        let tcp = match TcpStream::connect_timeout(&addr, Duration::from_secs(15)) {
+        let tcp = match gp_auth::connect_tcp_stream(host_only, port, proxy_opt, Duration::from_secs(15)) {
             Ok(s) => s,
             Err(e) => {
                 self.fail_with(format!("Array VPN TCP connection failed: {e}"));
@@ -4567,6 +4562,24 @@ impl VpnBackend for Arc<AndroidVpnBackend> {
         self.emit_state(snap);
         Ok(())
     }
+}
+
+fn build_android_no_redirect_http_client(
+    tls_cfg: rustls::ClientConfig,
+    user_agent: &str,
+    proxy_url: &str,
+) -> Result<reqwest::blocking::Client, String> {
+    let mut b = reqwest::blocking::Client::builder()
+        .tls_backend_preconfigured(tls_cfg)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(20))
+        .user_agent(user_agent);
+    if let Some(valid) = gp_auth::validate_proxy_url(proxy_url)? {
+        if let Ok(p) = reqwest::Proxy::all(&valid) {
+            b = b.proxy(p);
+        }
+    }
+    b.build().map_err(|e| e.to_string())
 }
 
 fn read_exact_interruptible<R: Read>(

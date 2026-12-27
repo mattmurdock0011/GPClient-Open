@@ -4,6 +4,7 @@ pub mod esp_proto;
 pub mod f5_proto;
 pub mod fortinet_proto;
 pub mod gp_auth;
+pub mod ios_ffi;
 pub mod nc_proto;
 pub mod pulse_proto;
 
@@ -24,6 +25,9 @@ pub type PlatformBackend = openconnect::OpenConnectDesktopBackend;
 
 #[cfg(target_os = "android")]
 pub type PlatformBackend = gpst_android::AndroidVpnBackend;
+
+#[cfg(target_os = "ios")]
+pub type PlatformBackend = ios_ffi::IosVpnBackend;
 
 use crate::models::{AppSettings, VpnProfile, VpnStatusSnapshot};
 

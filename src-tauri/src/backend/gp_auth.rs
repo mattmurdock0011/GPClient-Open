@@ -1,4 +1,5 @@
-use std::net::{IpAddr, ToSocketAddrs};
+use std::io::{Read, Write};
+use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use reqwest::blocking::Client;
@@ -100,11 +101,11 @@ pub enum GpHttpOutcome<T> {
     FallbackToOpenConnect(String),
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 #[derive(Debug)]
 struct AcceptAllCertsVerifier;
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 impl rustls::client::danger::ServerCertVerifier for AcceptAllCertsVerifier {
     fn verify_server_cert(
         &self,
@@ -143,13 +144,13 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAllCertsVerifier {
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 #[derive(Debug)]
 struct PinnedCertVerifier {
     expected_pin: String,
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 impl rustls::client::danger::ServerCertVerifier for PinnedCertVerifier {
     fn verify_server_cert(
         &self,
@@ -352,8 +353,8 @@ pub fn verify_cert_pin_sha256(cert_der: &[u8], expected_pin: &str) -> bool {
     ct_eq_bytes(cert_hex.as_bytes(), expected_val.to_ascii_lowercase().as_bytes())
 }
 
-#[cfg(target_os = "android")]
-#[allow(deprecated)] // ring avoids CMake/NASM cross-compile deps on Android NDK
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[allow(deprecated)] // ring avoids CMake/NASM cross-compile deps on mobile targets
 pub fn build_android_rustls_config_pinned(
     ignore_cert_errors: bool,
     cert_pin: Option<&str>,
@@ -388,34 +389,312 @@ pub fn build_android_rustls_config_pinned(
     Ok(cfg)
 }
 
-#[cfg(not(target_os = "android"))]
+/// Validates a corporate HTTP/HTTPS/SOCKS5 proxy URL (`--proxy`).
+/// Rejects unsupported schemes, control characters, whitespace, or shell metacharacters.
+pub fn validate_proxy_url(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 512
+        || trimmed.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '"' | '\'' | '`' | ';' | '|' | '&' | '<' | '>')
+        })
+    {
+        return Err("Invalid proxy URL: whitespace or forbidden characters detected.".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("socks5://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("socks5h://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("socks4://") {
+        r
+    } else {
+        return Err(
+            "Unsupported proxy scheme (use http://, https://, socks5://, or socks5h://)."
+                .to_string(),
+        );
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map(|(_, hp)| hp).unwrap_or(authority);
+    let host = host_port
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(host_port);
+    if host.is_empty() {
+        return Err("Proxy URL must include a valid hostname or IP address.".to_string());
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedProxy {
+    pub is_socks5: bool,
+    pub host: String,
+    pub port: u16,
+    pub auth: Option<(String, String)>,
+}
+
+#[allow(dead_code)]
+pub fn parse_proxy_parts(proxy_url: &str) -> Result<ParsedProxy, String> {
+    let clean = validate_proxy_url(proxy_url)?
+        .ok_or_else(|| "Empty proxy URL.".to_string())?;
+    let (scheme, rest) = clean
+        .split_once("://")
+        .ok_or_else(|| "Missing proxy scheme.".to_string())?;
+    let scheme_l = scheme.to_ascii_lowercase();
+    let is_socks5 = scheme_l == "socks5" || scheme_l == "socks5h";
+    let authority = rest.split('/').next().unwrap_or("");
+    let (auth, host_port) = match authority.rsplit_once('@') {
+        Some((creds, hp)) => {
+            let (u, p) = creds.split_once(':').unwrap_or((creds, ""));
+            let dec_u = decode(u).map(|s| s.into_owned()).unwrap_or_else(|_| u.to_string());
+            let dec_p = decode(p).map(|s| s.into_owned()).unwrap_or_else(|_| p.to_string());
+            (Some((dec_u, dec_p)), hp)
+        }
+        None => (None, authority),
+    };
+    let default_port = if is_socks5 { 1080 } else { 8080 };
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) => (
+            h.trim().to_string(),
+            p.trim()
+                .parse::<u16>()
+                .map_err(|_| "Invalid proxy port number.".to_string())?,
+        ),
+        None => (host_port.trim().to_string(), default_port),
+    };
+    if host.is_empty() {
+        return Err("Proxy hostname cannot be empty.".to_string());
+    }
+    Ok(ParsedProxy {
+        is_socks5,
+        host,
+        port,
+        auth,
+    })
+}
+
+/// Connects a TCP stream to `target_host:target_port`, directly or via an HTTP `CONNECT` / SOCKS5 proxy.
+#[allow(dead_code)]
+pub fn connect_tcp_stream(
+    target_host: &str,
+    target_port: u16,
+    proxy_url: Option<&str>,
+    timeout: Duration,
+) -> Result<TcpStream, String> {
+    let proxy_clean = match proxy_url {
+        Some(raw) if !raw.trim().is_empty() => Some(parse_proxy_parts(raw)?),
+        _ => None,
+    };
+
+    let Some(proxy) = proxy_clean else {
+        let addr = (target_host, target_port)
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut it| it.next())
+            .ok_or_else(|| format!("DNS resolution failed for {target_host}."))?;
+        return TcpStream::connect_timeout(&addr, timeout)
+            .map_err(|e| format!("TCP connection failed ({target_host}:{target_port}): {e}"));
+    };
+
+    let proxy_addr = (proxy.host.as_str(), proxy.port)
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut it| it.next())
+        .ok_or_else(|| format!("Could not resolve proxy host {}.", proxy.host))?;
+
+    let mut stream = TcpStream::connect_timeout(&proxy_addr, timeout)
+        .map_err(|e| format!("Proxy connection failed ({}:{}): {e}", proxy.host, proxy.port))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    if proxy.is_socks5 {
+        // RFC 1928 SOCKS5 greeting
+        if proxy.auth.is_some() {
+            stream
+                .write_all(&[0x05, 0x02, 0x00, 0x02])
+                .map_err(|e| format!("SOCKS5 greeting failed: {e}"))?;
+        } else {
+            stream
+                .write_all(&[0x05, 0x01, 0x00])
+                .map_err(|e| format!("SOCKS5 greeting failed: {e}"))?;
+        }
+        let mut choice = [0u8; 2];
+        stream
+            .read_exact(&mut choice)
+            .map_err(|e| format!("SOCKS5 greeting reply error: {e}"))?;
+        if choice[0] != 0x05 {
+            return Err("SOCKS5 proxy returned an unsupported protocol version.".to_string());
+        }
+        if choice[1] == 0x02 {
+            let (u, p) = proxy
+                .auth
+                .as_ref()
+                .ok_or_else(|| "SOCKS5 proxy requires username/password credentials.".to_string())?;
+            let ub = u.as_bytes();
+            let pb = p.as_bytes();
+            if ub.len() > 255 || pb.len() > 255 {
+                return Err("SOCKS5 credentials exceed 255 bytes.".to_string());
+            }
+            let mut req = Vec::with_capacity(3 + ub.len() + pb.len());
+            req.push(0x01);
+            req.push(ub.len() as u8);
+            req.extend_from_slice(ub);
+            req.push(pb.len() as u8);
+            req.extend_from_slice(pb);
+            stream
+                .write_all(&req)
+                .map_err(|e| format!("SOCKS5 auth send failed: {e}"))?;
+            let mut auth_rep = [0u8; 2];
+            stream
+                .read_exact(&mut auth_rep)
+                .map_err(|e| format!("SOCKS5 auth reply failed: {e}"))?;
+            if auth_rep[1] != 0x00 {
+                return Err("SOCKS5 proxy authentication rejected.".to_string());
+            }
+        } else if choice[1] != 0x00 {
+            return Err(format!("SOCKS5 proxy auth method 0x{:02x} unsupported.", choice[1]));
+        }
+
+        // RFC 1928 CONNECT request (ATYP=0x03 domain name)
+        let hb = target_host.as_bytes();
+        if hb.len() > 255 {
+            return Err("Target host too long for SOCKS5 CONNECT.".to_string());
+        }
+        let mut conn_req = Vec::with_capacity(7 + hb.len());
+        conn_req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, hb.len() as u8]);
+        conn_req.extend_from_slice(hb);
+        conn_req.extend_from_slice(&target_port.to_be_bytes());
+        stream
+            .write_all(&conn_req)
+            .map_err(|e| format!("SOCKS5 CONNECT request failed: {e}"))?;
+
+        let mut hdr = [0u8; 4];
+        stream
+            .read_exact(&mut hdr)
+            .map_err(|e| format!("SOCKS5 CONNECT reply error: {e}"))?;
+        if hdr[1] != 0x00 {
+            return Err(format!("SOCKS5 CONNECT refused by proxy (code 0x{:02x}).", hdr[1]));
+        }
+        let skip_len = match hdr[3] {
+            0x01 => 4 + 2,
+            0x04 => 16 + 2,
+            0x03 => {
+                let mut l = [0u8; 1];
+                stream
+                    .read_exact(&mut l)
+                    .map_err(|e| format!("SOCKS5 reply address error: {e}"))?;
+                (l[0] as usize) + 2
+            }
+            _ => return Err("SOCKS5 proxy returned invalid address type.".to_string()),
+        };
+        let mut discard = vec![0u8; skip_len];
+        stream
+            .read_exact(&mut discard)
+            .map_err(|e| format!("SOCKS5 reply tail error: {e}"))?;
+        Ok(stream)
+    } else {
+        // HTTP CONNECT tunnel
+        let auth_hdr = if let Some((u, p)) = proxy.auth {
+            let b64 = base64_encode_std(format!("{u}:{p}").as_bytes());
+            format!("Proxy-Authorization: Basic {b64}\r\n")
+        } else {
+            String::new()
+        };
+        let req = format!(
+            "CONNECT {target_host}:{target_port} HTTP/1.1\r\n\
+Host: {target_host}:{target_port}\r\n\
+{auth_hdr}\
+Proxy-Connection: Keep-Alive\r\n\r\n"
+        );
+        stream
+            .write_all(req.as_bytes())
+            .and_then(|_| stream.flush())
+            .map_err(|e| format!("HTTP proxy CONNECT send failed: {e}"))?;
+
+        let mut resp = Vec::with_capacity(512);
+        let mut one = [0u8; 1];
+        while resp.len() < 8192 {
+            stream
+                .read_exact(&mut one)
+                .map_err(|e| format!("HTTP proxy CONNECT reply error: {e}"))?;
+            resp.push(one[0]);
+            if resp.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let resp_str = String::from_utf8_lossy(&resp);
+        let first_line = resp_str.lines().next().unwrap_or("");
+        if !first_line.contains(" 200") {
+            return Err(format!("HTTP proxy rejected CONNECT tunnel: {first_line}"));
+        }
+        Ok(stream)
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn build_http_client(identity: &GpClientIdentity, ignore_cert_errors: bool) -> Result<Client, String> {
-    Client::builder()
+    build_http_client_with_proxy(identity, ignore_cert_errors, None)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn build_http_client_with_proxy(
+    identity: &GpClientIdentity,
+    ignore_cert_errors: bool,
+    proxy_url: Option<&str>,
+) -> Result<Client, String> {
+    let mut builder = Client::builder()
         .user_agent(&identity.user_agent)
         .timeout(Duration::from_secs(20))
-        .danger_accept_invalid_certs(ignore_cert_errors)
+        .danger_accept_invalid_certs(ignore_cert_errors);
+    if let Some(raw) = proxy_url {
+        if let Some(valid) = validate_proxy_url(raw)? {
+            let proxy = reqwest::Proxy::all(&valid)
+                .map_err(|e| format!("Invalid proxy configuration: {e}"))?;
+            builder = builder.proxy(proxy);
+        }
+    }
+    builder
         .build()
         .map_err(|e| format!("Failed to initialize HTTP client: {e}"))
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 pub fn build_http_client(identity: &GpClientIdentity, ignore_cert_errors: bool) -> Result<Client, String> {
-    build_http_client_pinned(identity, ignore_cert_errors, None)
+    build_http_client_pinned_with_proxy(identity, ignore_cert_errors, None, None)
 }
 
-#[cfg(target_os = "android")]
-pub fn build_http_client_pinned(
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub fn build_http_client_pinned_with_proxy(
     identity: &GpClientIdentity,
     ignore_cert_errors: bool,
     cert_pin: Option<&str>,
+    proxy_url: Option<&str>,
 ) -> Result<Client, String> {
     let tls_cfg = build_android_rustls_config_pinned(ignore_cert_errors, cert_pin)?;
-    Client::builder()
+    let mut builder = Client::builder()
         .user_agent(&identity.user_agent)
         .timeout(Duration::from_secs(20))
-        .tls_backend_preconfigured(tls_cfg)
+        .tls_backend_preconfigured(tls_cfg);
+    if let Some(raw) = proxy_url {
+        if let Some(valid) = validate_proxy_url(raw)? {
+            if let Ok(proxy) = reqwest::Proxy::all(&valid) {
+                builder = builder.proxy(proxy);
+            }
+        }
+    }
+    builder
         .build()
-        .map_err(|e| format!("Failed to initialize Android HTTP client: {e}"))
+        .map_err(|e| format!("Failed to initialize mobile HTTP client: {e}"))
 }
 
 fn normalize_origin(host: &str) -> (String, String) {
@@ -1045,6 +1324,7 @@ pub struct GatewayTunnelConfig {
     pub exclude_routes: Vec<String>,
     pub ssl_tunnel_url: String,
     pub ipsec: Option<EspParams>,
+    pub session_lifetime_secs: Option<u64>,
 }
 
 /// Calls `POST /ssl-vpn/getconfig.esp` with the JNLP gateway session cookie to retrieve
@@ -1154,6 +1434,15 @@ pub fn parse_gateway_config_xml(xml: &str) -> Result<GatewayTunnelConfig, String
     }
 
     let ipsec = parse_ipsec_block(&doc);
+    let session_lifetime_secs = find_descendant_text_ci(&doc, "lifetime")
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&secs| secs >= 60)
+        .or_else(|| {
+            find_descendant_text_ci(&doc, "timeout")
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&mins| mins > 0 && mins <= 10080)
+                .map(|mins| mins * 60)
+        });
 
     Ok(GatewayTunnelConfig {
         ip_address,
@@ -1163,6 +1452,7 @@ pub fn parse_gateway_config_xml(xml: &str) -> Result<GatewayTunnelConfig, String
         exclude_routes,
         ssl_tunnel_url,
         ipsec,
+        session_lifetime_secs,
     })
 }
 
@@ -2159,5 +2449,23 @@ thisForm.inputStr.value = "5ef64e83000119ed";"#;
         assert_eq!(cfg.dns_servers, vec!["10.218.128.140", "10.207.128.119"]);
         assert_eq!(cfg.include_routes, vec!["0.0.0.0/0"]);
         assert_eq!(cfg.exclude_routes, vec!["10.16.1.101/32"]);
+    }
+
+    #[test]
+    fn validates_proxy_urls_and_rejects_injection() {
+        assert_eq!(validate_proxy_url("").unwrap(), None);
+        assert_eq!(
+            validate_proxy_url("http://proxy.corp.local:8080").unwrap().as_deref(),
+            Some("http://proxy.corp.local:8080")
+        );
+        let parsed = parse_proxy_parts("socks5://alice:p%40ss@127.0.0.1:1080").unwrap();
+        assert!(parsed.is_socks5);
+        assert_eq!(parsed.host, "127.0.0.1");
+        assert_eq!(parsed.port, 1080);
+        assert_eq!(parsed.auth, Some(("alice".to_string(), "p@ss".to_string())));
+
+        assert!(validate_proxy_url("ftp://evil.com:21").is_err());
+        assert!(validate_proxy_url("http://proxy:8080; calc.exe").is_err());
+        assert!(validate_proxy_url("http://").is_err());
     }
 }

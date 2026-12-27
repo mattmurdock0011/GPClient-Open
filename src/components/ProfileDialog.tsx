@@ -29,6 +29,8 @@ import {
 interface ProfileDialogProps {
   open: boolean;
   editing: VpnProfile | null;
+  isAndroid?: boolean;
+  desktopHooksEnabled?: boolean;
   dict: Dictionary;
   onClose: () => void;
   onSave: (input: SaveProfileInput) => Promise<void>;
@@ -42,6 +44,8 @@ interface ProfileDialogProps {
 export function ProfileDialog({
   open,
   editing,
+  isAndroid = false,
+  desktopHooksEnabled = false,
   dict,
   onClose,
   onSave,
@@ -81,6 +85,8 @@ export function ProfileDialog({
   const [customIncludeRoutes, setCustomIncludeRoutes] = useState("");
   const [customExcludeRoutes, setCustomExcludeRoutes] = useState("");
   const [customDns, setCustomDns] = useState("");
+  const [postConnectHook, setPostConnectHook] = useState("");
+  const [postDisconnectHook, setPostDisconnectHook] = useState("");
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -172,6 +178,8 @@ export function ProfileDialog({
         setCustomIncludeRoutes((editing.customIncludeRoutes ?? []).join(", "));
         setCustomExcludeRoutes((editing.customExcludeRoutes ?? []).join(", "));
         setCustomDns((editing.customDns ?? []).join(", "));
+        setPostConnectHook(editing.postConnectHook ?? "");
+        setPostDisconnectHook(editing.postDisconnectHook ?? "");
         setAdvancedOpen(false);
       } else {
         setName("");
@@ -186,6 +194,8 @@ export function ProfileDialog({
         setCustomIncludeRoutes("");
         setCustomExcludeRoutes("");
         setCustomDns("");
+        setPostConnectHook("");
+        setPostDisconnectHook("");
         setAdvancedOpen(false);
       }
       if (!dlg.open) dlg.showModal();
@@ -330,6 +340,8 @@ export function ProfileDialog({
         customIncludeRoutes: parseList(customIncludeRoutes),
         customExcludeRoutes: parseList(customExcludeRoutes),
         customDns: parseList(customDns),
+        postConnectHook: postConnectHook.trim(),
+        postDisconnectHook: postDisconnectHook.trim(),
       });
       onClose();
     } catch (err) {
@@ -782,6 +794,39 @@ export function ProfileDialog({
                   spellCheck={false}
                 />
               </div>
+
+              {!isAndroid && (
+                <>
+                  <div className="field">
+                    <label htmlFor="prof-post-connect">{t.postConnectHookLabel}</label>
+                    <input
+                      id="prof-post-connect"
+                      type="text"
+                      className="text-input mono"
+                      value={postConnectHook}
+                      onChange={(e) => setPostConnectHook(e.target.value)}
+                      placeholder={t.postConnectHookPlaceholder}
+                      spellCheck={false}
+                    />
+                  </div>
+
+                  <div className="field">
+                    <label htmlFor="prof-post-disconnect">{t.postDisconnectHookLabel}</label>
+                    <input
+                      id="prof-post-disconnect"
+                      type="text"
+                      className="text-input mono"
+                      value={postDisconnectHook}
+                      onChange={(e) => setPostDisconnectHook(e.target.value)}
+                      placeholder={t.postDisconnectHookPlaceholder}
+                      spellCheck={false}
+                    />
+                    {!desktopHooksEnabled && (postConnectHook.trim() || postDisconnectHook.trim()) && (
+                      <span className="field-help">{t.hooksDisabledHint}</span>
+                    )}
+                  </div>
+                </>
+              )}
 
               <div className="field">
                 <label htmlFor="prof-notes">{t.notesLabel}</label>

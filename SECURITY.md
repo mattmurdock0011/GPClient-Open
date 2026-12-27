@@ -6,9 +6,9 @@ Only the latest stable minor release receives active security fixes.
 
 | Version | Supported |
 | ------- | --------- |
-| 1.6.x   | Yes       |
-| 1.5.x   | Security fixes only |
-| < 1.5   | No        |
+| 1.7.x   | Yes       |
+| 1.6.x   | Security fixes only |
+| < 1.6   | No        |
 
 ## Security Architecture Highlights
 
@@ -16,7 +16,7 @@ Only the latest stable minor release receives active security fixes.
 - **Certificate Pinning & TLS:** Supports OpenConnect-compatible X.509 SPKI `pin-sha256:` certificate pinning natively on both Desktop and Android (with full TLS 1.2/1.3 signature verification), plus strict `https://`-only SAML SSO WebView navigation.
 - **No Telemetry or Remote Logging:** GPClient Open never sends credentials, server addresses, or diagnostics to any third-party server.
 - **Mandatory Cryptographic Update Verification:** Every GitHub Release publishes `SHA256SUMS.txt`; the Desktop in-app updater enforces fail-closed SHA-256 verification before launching installers directly (without shell interpolation) and deletes unverified or tampered files immediately.
-- **Strict Input Sanitization & Live Log Redaction:** Server hostnames, CIDRs, RFC-1123 route hostnames, custom DNS entries, and OpenConnect CLI arguments are strictly validated; both `gpclient.log` on disk (with 5 MB rotation) and exported diagnostics reports automatically redact passwords, cookies, `DSID`, `SVPNCOOKIE`, `MRHSession`, `AN_global_var_cookie`, TOTP secrets, and bearer tokens.
+- **Strict Input Sanitization, Opt-In Hooks & Live Log Redaction:** Server hostnames, proxy URLs (`--proxy`), CIDRs, RFC-1123 route hostnames, custom DNS entries, and OpenConnect CLI arguments are strictly validated; Desktop Post-Connect/Post-Disconnect hooks are globally disabled by default (opt-in only, 30s timeout, never imported from QR codes); both `gpclient.log` on disk (with 5 MB rotation) and exported diagnostics reports automatically redact passwords, proxy URL credentials, cookies, `DSID`, `SVPNCOOKIE`, `MRHSession`, `AN_global_var_cookie`, TOTP secrets, and bearer tokens.
 
 ## Reporting a Vulnerability
 

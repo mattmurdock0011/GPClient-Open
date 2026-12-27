@@ -16,6 +16,7 @@
     <a href="PRIVACY.md">Privacy Policy</a> •
     <a href="SECURITY.md">Security</a> •
     <a href="CONTRIBUTING.md">Contributing</a> •
+    <a href="docs/IOS_BUILD_GUIDE.md">iOS Guide</a> •
     <a href="docs/PLAY_STORE_CHECKLIST.md">Play Store Guide</a>
   </p>
 </div>
@@ -50,6 +51,7 @@ All official installers, portable archives, and signed Android APKs are publishe
 | **macOS** | Apple Silicon (`arm64`) `.dmg` & Intel (`x64`) `.dmg` | Install OpenConnect via `brew install openconnect` |
 | **Linux (x64)** | `.AppImage`, `.deb`, `.rpm` | Install OpenConnect via `sudo apt install openconnect` |
 | **Android (ARM64 + ARMv7)** | Signed Universal `.apk` (Play Store `.aab` local build) | Rootless `VpnService` engine — zero external binaries required |
+| **iOS (iPhone / iPad)** | Source Foundation (`NEPacketTunnelProvider` + Rust FFI) | Build & sign on macOS with Xcode — see [`docs/IOS_BUILD_GUIDE.md`](docs/IOS_BUILD_GUIDE.md) |
 
 ```bash
 # Verify any downloaded release artifact against SHA256SUMS.txt
@@ -69,7 +71,9 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 
 ### Networking, Routing & Diagnostics
 - **Live Tunnel Inspector & 60s Bandwidth SVG Sparkline:** Expand *Tunnel Details* while connected to inspect real-time Gateway IP, MTU, active VPN DNS servers, pushed Include/Exclude routes, and session expiry alongside a lightweight dual-line `↓/↑` SVG sparkline and `ms` gateway latency readout.
-- **Allow Local LAN Access & Hostname/CIDR Split Routes (Desktop + Android):** Keep local printers, NAS, and LAN devices (`192.168.0.0/16`, `172.16.0.0/12`, `169.254.0.0/16`) reachable on full-tunnel VPNs without breaking corporate `10.0.0.0/8` routes, and define per-profile Include/Exclude routes using IPv4 CIDRs or RFC-1123 hostnames (`jira.company.com`) alongside custom DNS.
+- **Allow Local LAN Access, Corporate Proxy (`--proxy`) & Hostname/CIDR Split Routes (Desktop + Android):** Keep local printers, NAS, and LAN devices (`192.168.0.0/16`, `172.16.0.0/12`, `169.254.0.0/16`) reachable on full-tunnel VPNs, traverse restricted corporate HTTP/HTTPS/SOCKS5 proxies (`--proxy` with credential scrubbing across Desktop and all 7 Android engines), and define per-profile Include/Exclude routes using IPv4 CIDRs or RFC-1123 hostnames (`jira.company.com`) alongside custom DNS.
+- **Session Expiry Monitor & One-Click Refresh:** Tracks gateway session lifetimes (`Session authentication will expire at ...` / `Tunnel timeout`), sends a native Desktop warning before expiration (configurable 5–30 min), and surfaces a live countdown with a one-click **Refresh Session** button inside the VPN status card.
+- **Opt-In Desktop Automation Hooks (Post-Connect / Post-Disconnect):** Optionally mount corporate network shares (`net use`), start SSH tunnels, or clean up resources automatically on connect/disconnect (disabled globally by default, 30s timeout, scrubbed output, never imported via QR codes).
 - **Parallel Gateway Latency Probe (`ms`):** Measures TCP/443 RTT across all portal gateways in parallel inside the manual gateway picker and cached gateway view.
 - **One-Click Connection & DNS/IPv6 Leak Self-Test + Session History Summary:** Verifies public IPv4 exit address, IPv6 exposure, active DNS resolvers, and gateway reachability; summarizes the last 30 sessions (*Total Time*, *Total Traffic*, *Avg Latency*) and exports scrubbed `.txt` diagnostics reports with secrets automatically redacted.
 - **Trusted Wi-Fi Automation & Sleep/Wake Auto-Recovery:** Automatically disconnect on trusted home/office Wi-Fi or auto-connect on untrusted Wi-Fi; Desktop detects system sleep/suspend and recovers dropped tunnels automatically.
@@ -115,9 +119,11 @@ GPClient-Open/
 │   ├── services/                      # Tauri IPC bridge + standalone browser preview adapter
 │   └── styles/                        # tokens.css & responsive Desktop + Material 3 Mobile CSS
 ├── scripts/
-│   └── sync-android-project.mjs       # Reproducible sync of Android Kotlin, manifest, Adaptive Icons, ProGuard & Gradle config
+│   ├── sync-android-project.mjs       # Reproducible sync of Android Kotlin, manifest, Adaptive Icons, ProGuard & Gradle config
+│   └── sync-ios-project.mjs           # Reproducible sync of iOS PacketTunnelProvider, Keychain/Face ID & entitlements
 ├── src-tauri/                         # Rust (Edition 2024) + Tauri v2 backend
 │   ├── icons/                         # Windows .ico, macOS .icns, Linux PNGs & Android Adaptive Icon mipmaps
+│   ├── ios-vpn-src/                   # Tracked iOS Network Extension (PacketTunnelProvider.swift, IosVpnManager, IosSecurityBridge, C header, entitlements)
 │   ├── android-vpn-src/               # Tracked Android Kotlin sources, manifest, ProGuard & vector icons
 │   │   ├── MainActivity.kt            # Edge-to-edge WindowInsetsCompat + Quick Settings intent handler
 │   │   ├── GpVpnService.kt            # VpnService, Split Tunneling, Kill Switch, Always-On, notification Disconnect & roaming
@@ -136,7 +142,8 @@ GPClient-Open/
 │       │   ├── nc_proto.rs            # Pure-Rust Juniper Network Connect oNCP KMP/TLV & record framing codec
 │       │   ├── f5_proto.rs            # Pure-Rust F5 BIG-IP APM /my.policy, XML profile & PPP-over-TLS codec
 │       │   ├── array_proto.rs         # Pure-Rust Array Networks SSL VPN login, addrcfg & framed TLS codec
-│       │   ├── openconnect.rs         # Desktop OpenConnect runner, LAN bypass, hostname routes, Tunnel Inspector & telemetry
+│       │   ├── ios_ffi.rs             # Cross-platform iOS NEPacketTunnelProvider IPC schema & C-ABI FFI bridge
+│       │   ├── openconnect.rs         # Desktop OpenConnect runner, --proxy, Desktop hooks, expiry monitor, LAN bypass & telemetry
 │       │   ├── gpst_android.rs        # All 7 pure-Rust rootless Android VPN engines + JNI VpnService bridge
 │       │   ├── conpty_win.rs          # Native Win32 ConPTY runner (clean Ctrl+C teardown)
 │       │   └── pty_unix.rs            # macOS & Linux process runner (clean SIGINT teardown)
@@ -175,7 +182,7 @@ npm run tauri build
 # Typecheck & bundle frontend
 npm run build
 
-# Run Rust checks & all 38 unit tests
+# Run Rust checks & all 41 unit tests
 cd src-tauri
 cargo check --all-targets
 cargo test --lib

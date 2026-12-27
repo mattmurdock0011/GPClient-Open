@@ -323,6 +323,8 @@ export function App() {
       customIncludeRoutes: profile.customIncludeRoutes ?? [],
       customExcludeRoutes: profile.customExcludeRoutes ?? [],
       customDns: profile.customDns ?? [],
+      postConnectHook: profile.postConnectHook ?? "",
+      postDisconnectHook: profile.postDisconnectHook ?? "",
     });
     setStore(updated);
   };
@@ -331,6 +333,15 @@ export function App() {
     await vpnApi.connectVpn(profileId, oneTimePassword);
     const [refreshed] = await vpnApi.getInitialState();
     setStore(refreshed);
+  };
+
+  const handleRefreshSession = async () => {
+    const targetId = status.activeProfileId ?? store?.activeProfileId ?? store?.profiles[0]?.id;
+    if (!targetId) return;
+    await vpnApi.disconnectVpn();
+    window.setTimeout(() => {
+      void handleConnect(targetId).catch(() => {});
+    }, 900);
   };
 
   const handleCheckUpdates = async () => {
@@ -465,7 +476,7 @@ export function App() {
       {
         id: "settings/about",
         label: dict.nav.about,
-        subtitle: `v${envInfo?.appVersion || "1.6.0"}`,
+        subtitle: `v${envInfo?.appVersion || "1.7.0"}`,
         icon: <IconInfo className="nav-icon" />,
       },
     ];
@@ -660,6 +671,8 @@ export function App() {
             onDeleteProfile={handleDeleteProfile}
             onConnect={handleConnect}
             onDisconnect={() => vpnApi.disconnectVpn()}
+            onRefreshSession={handleRefreshSession}
+            sessionExpiryWarnMinutes={store.settings.sessionExpiryWarnMinutes ?? 10}
             onSubmitSms={(code) => vpnApi.submitSmsCode(code)}
             onSubmitSaml={(cookie) => vpnApi.submitSamlCookie(cookie)}
             onOpenExternalUrl={(url) => vpnApi.openExternalUrl(url)}
@@ -782,6 +795,8 @@ export function App() {
       <ProfileDialog
         open={profileDialogOpen}
         editing={editingProfile}
+        isAndroid={envInfo?.os === "android"}
+        desktopHooksEnabled={Boolean(store.settings.allowDesktopHooks)}
         dict={dict}
         onClose={() => setProfileDialogOpen(false)}
         onSave={handleSaveProfile}

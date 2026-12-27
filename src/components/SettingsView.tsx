@@ -558,6 +558,27 @@ export function SettingsView({
                 onChange={(v) => patch({ allowLan: v })}
               />
 
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <label htmlFor="inp-proxy-url" className="setting-title">
+                    {dict.settings.connection.proxyUrlTitle}
+                  </label>
+                  <span className="setting-desc">{dict.settings.connection.proxyUrlDesc}</span>
+                </div>
+                <div className="setting-control">
+                  <input
+                    id="inp-proxy-url"
+                    type="text"
+                    className="text-input mono"
+                    style={{ width: 260 }}
+                    value={settings.proxyUrl ?? ""}
+                    onChange={(e) => patch({ proxyUrl: e.target.value })}
+                    placeholder={dict.settings.connection.proxyUrlPlaceholder}
+                    spellCheck={false}
+                  />
+                </div>
+              </div>
+
               {!isAndroid && (
                 <>
                   <SwitchRow
@@ -578,6 +599,39 @@ export function SettingsView({
                     onLabel={dict.common.on}
                     offLabel={dict.common.off}
                     onChange={(v) => patch({ autoReconnectOnWake: v })}
+                  />
+
+                  <div className="setting-row">
+                    <div className="setting-copy">
+                      <label htmlFor="sel-expiry-warn" className="setting-title">
+                        {dict.settings.connection.expiryWarnTitle}
+                      </label>
+                      <span className="setting-desc">{dict.settings.connection.expiryWarnDesc}</span>
+                    </div>
+                    <div className="setting-control">
+                      <AppSelect<string>
+                        id="sel-expiry-warn"
+                        value={String(settings.sessionExpiryWarnMinutes ?? 10)}
+                        onChange={(v) => patch({ sessionExpiryWarnMinutes: Number(v) })}
+                        options={[
+                          { value: "0", label: dict.common.off },
+                          { value: "5", label: "5 min" },
+                          { value: "10", label: "10 min" },
+                          { value: "15", label: "15 min" },
+                          { value: "30", label: "30 min" },
+                        ]}
+                      />
+                    </div>
+                  </div>
+
+                  <SwitchRow
+                    id="sw-desktop-hooks"
+                    title={dict.settings.connection.desktopHooksTitle}
+                    description={dict.settings.connection.desktopHooksDesc}
+                    checked={Boolean(settings.allowDesktopHooks)}
+                    onLabel={dict.common.on}
+                    offLabel={dict.common.off}
+                    onChange={(v) => patch({ allowDesktopHooks: v })}
                   />
                 </>
               )}
@@ -1447,7 +1501,7 @@ export function SettingsView({
               <div className="about-title-row">
                 <h1 className="about-title">{dict.appName}</h1>
                 <span className="about-version">
-                  v{envInfo?.appVersion || "1.6.0"}
+                  v{envInfo?.appVersion || "1.7.0"}
                 </span>
                 <span className="tag saved">{dict.settings.about.openSourceBadge}</span>
               </div>

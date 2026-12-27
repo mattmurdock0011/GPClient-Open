@@ -179,6 +179,8 @@ impl StorageManager {
             custom_include_routes: clean_vec(input.custom_include_routes),
             custom_exclude_routes: clean_vec(input.custom_exclude_routes),
             custom_dns: clean_vec(input.custom_dns),
+            post_connect_hook: input.post_connect_hook.trim().to_string(),
+            post_disconnect_hook: input.post_disconnect_hook.trim().to_string(),
         };
 
         if let Some(pos) = store.profiles.iter().position(|p| p.id == id) {
@@ -268,6 +270,8 @@ impl StorageManager {
             custom_include_routes: src.custom_include_routes,
             custom_exclude_routes: src.custom_exclude_routes,
             custom_dns: src.custom_dns,
+            post_connect_hook: src.post_connect_hook,
+            post_disconnect_hook: src.post_disconnect_hook,
         };
 
         store.profiles.push(cloned.clone());

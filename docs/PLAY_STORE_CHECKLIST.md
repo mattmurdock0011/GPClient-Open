@@ -40,8 +40,8 @@ https://github.com/mattmurdock0011/GPClient-Open/blob/main/PRIVACY.md
 
 ### C. `VpnService` Policy Declaration
 Under **App content → VpnService**:
-- **Core Purpose:** User-initiated open-source corporate SSL/IPsec VPN client (Palo Alto GlobalProtect & Cisco AnyConnect).
-- **Encryption:** Pure-Rust RFC 4303 UDP ESP (AES-CBC + HMAC-SHA1/SHA256) and TLS 1.2/1.3 (`rustls`).
+- **Core Purpose:** User-initiated open-source corporate SSL/IPsec VPN client supporting all 7 enterprise protocols natively (Palo Alto GlobalProtect, Cisco AnyConnect, Fortinet FortiGate, Ivanti/Pulse Connect Secure, Juniper Network Connect, F5 BIG-IP APM, and Array Networks SSL VPN).
+- **Encryption:** Pure-Rust RFC 4303 UDP ESP (AES-CBC + HMAC-SHA1/SHA256) and TLS 1.2/1.3 (`rustls`) with X.509 SPKI `pin-sha256:` certificate pinning, `allowBackup="false"`, and `FLAG_SECURE` screen-capture protection.
 - **Prominent Disclosure:** Displayed natively by Android's `VpnService.prepare()` system consent dialog and documented in `PRIVACY.md`.
 - **No Ad Fraud / Traffic Manipulation:** Confirmed — never injects ads, alters third-party traffic, or redirects traffic through developer-controlled servers.
 
@@ -65,22 +65,22 @@ Under **App content → Foreground service permissions**:
 ### Turkish (`tr-TR`)
 - **App Name:** `GPClient Open`
 - **Short Description (≤ 80 chars):**  
-  `Açık kaynaklı GlobalProtect ve Cisco AnyConnect VPN istemcisi (tek SMS, ESP).`
+  `Açık kaynaklı kurumsal VPN: GlobalProtect, AnyConnect, Fortinet, Pulse, F5.`
 - **Full Description Highlights:**
-  - Palo Alto GlobalProtect (tek SMS, SAML/SSO, HIP, UDP ESP + GPST TLS) ve Cisco AnyConnect (CSTP) desteği
-  - Donanım destekli `AndroidKeyStore` AES-256-GCM şifre kasası ve biyometrik kilit
-  - Uygulama bazlı bölünmüş tünel, özel rota/DNS, Kill Switch ve Always-On VPN uyumluluğu
+  - Root gerektirmeyen 7 kurumsal VPN protokolü: Palo Alto GlobalProtect (tek SMS, SAML/SSO, HIP, UDP ESP + GPST TLS), Cisco AnyConnect, Fortinet FortiGate, Ivanti/Pulse, Juniper NC, F5 BIG-IP APM ve Array Networks
+  - Yerleşik RFC 6238 TOTP kimlik doğrulayıcı + QR tarayıcı, donanım destekli `AndroidKeyStore` AES-256-GCM şifre kasası, `FLAG_SECURE` ve biyometrik kilit
+  - Uygulama bazlı bölünmüş tünel, özel rota/DNS, Yerel LAN erişimi, kurumsal proxy (`--proxy`), Kill Switch ve Always-On VPN uyumluluğu
   - PC ↔ Telefon PIN şifreli QR profil aktarımı ve `.gpclient` çoklu profil yedeği
   - Reklamsız, telemetrisiz, %100 açık kaynak (GPL-3.0)
 
 ### English (`en-US`)
 - **App Name:** `GPClient Open`
 - **Short Description (≤ 80 chars):**  
-  `Open-source GlobalProtect & Cisco AnyConnect VPN client with ESP, SAML & split.`
+  `Open-source corporate VPN: GlobalProtect, AnyConnect, Fortinet, Pulse & F5.`
 - **Full Description Highlights:**
-  - Native rootless Palo Alto GlobalProtect (single-SMS, SAML/SSO, HIP, UDP ESP + GPST TLS) and Cisco AnyConnect (CSTP)
-  - Hardware-backed `AndroidKeyStore` AES-256-GCM credential vault and biometric app lock
-  - Per-app split tunneling, custom CIDR routes & DNS, Kill Switch, and Always-On VPN compatibility
+  - Native rootless support for all 7 corporate protocols: Palo Alto GlobalProtect (single-SMS, SAML/SSO, HIP, UDP ESP + GPST TLS), Cisco AnyConnect, Fortinet FortiGate, Ivanti/Pulse, Juniper NC, F5 BIG-IP APM, and Array Networks
+  - Built-in RFC 6238 TOTP authenticator + QR scanner, hardware-backed `AndroidKeyStore` AES-256-GCM vault, `FLAG_SECURE` screen protection, and biometric lock
+  - Per-app split tunneling, custom CIDR/hostname routes & DNS, Allow Local LAN, corporate HTTP/SOCKS5 proxy, Kill Switch, and Always-On VPN compatibility
   - Encrypted QR profile transfer (4-digit PIN) and multi-profile `.gpclient` vault backups
   - Zero ads, zero telemetry, 100% open source (GPL-3.0)
 

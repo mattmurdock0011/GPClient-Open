@@ -260,15 +260,64 @@ pub fn run() {
                 let _ = handle_session.emit("vpn://store", next_store);
             }));
 
-            // Trusted Wi-Fi automation background monitor (polls only when rule is active)
+            // Trusted Wi-Fi automation + Desktop session-expiry warning background monitor
             let handle_wifi = app.handle().clone();
             std::thread::spawn(move || {
                 let mut last_auto_triggered_ssid: Option<String> = None;
+                #[cfg(desktop)]
+                let mut last_expiry_warned_session: Option<i64> = None;
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(12));
                     let Some(st) = handle_wifi.try_state::<AppState>() else {
                         continue;
                     };
+
+                    #[cfg(desktop)]
+                    {
+                        let status = st.backend.status();
+                        let (warn_mins, notify_enabled, lang) = {
+                            let store = st.store.lock().unwrap();
+                            (
+                                store.settings.session_expiry_warn_minutes,
+                                store.settings.desktop_notifications,
+                                store.settings.language.clone(),
+                            )
+                        };
+                        if status.state == VpnState::Connected && warn_mins > 0 {
+                            if let (Some(conn_ms), Some(exp_ms)) =
+                                (status.connected_at_epoch_ms, status.session_expires_at_epoch_ms)
+                            {
+                                let rem_ms = exp_ms - chrono::Utc::now().timestamp_millis();
+                                let warn_window_ms = (warn_mins as i64) * 60_000;
+                                if rem_ms > 0
+                                    && rem_ms <= warn_window_ms
+                                    && last_expiry_warned_session != Some(conn_ms)
+                                {
+                                    last_expiry_warned_session = Some(conn_ms);
+                                    let mins_left = ((rem_ms + 59_999) / 60_000).max(1);
+                                    if notify_enabled {
+                                        let body = if lang.eq_ignore_ascii_case("tr") {
+                                            format!(
+                                                "VPN oturumu ~{mins_left} dk içinde sona erecek — yenilemek için GPClient Open'ı açın."
+                                            )
+                                        } else {
+                                            format!(
+                                                "VPN session expires in ~{mins_left} min — open GPClient Open to refresh."
+                                            )
+                                        };
+                                        desktop_os::send_desktop_notification(
+                                            &handle_wifi,
+                                            "GPClient Open",
+                                            &body,
+                                        );
+                                    }
+                                }
+                            }
+                        } else if status.state != VpnState::Connected {
+                            last_expiry_warned_session = None;
+                        }
+                    }
+
                     let (action, trusted_ssids) = {
                         let store = st.store.lock().unwrap();
                         (

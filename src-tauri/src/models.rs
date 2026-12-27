@@ -71,6 +71,10 @@ pub struct VpnProfile {
     pub custom_exclude_routes: Vec<String>,
     #[serde(default)]
     pub custom_dns: Vec<String>,
+    #[serde(default)]
+    pub post_connect_hook: String,
+    #[serde(default)]
+    pub post_disconnect_hook: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,6 +104,10 @@ pub struct SaveProfileInput {
     pub custom_exclude_routes: Vec<String>,
     #[serde(default)]
     pub custom_dns: Vec<String>,
+    #[serde(default)]
+    pub post_connect_hook: String,
+    #[serde(default)]
+    pub post_disconnect_hook: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,6 +160,12 @@ pub struct AppSettings {
     pub android_kill_switch: bool,
     #[serde(default)]
     pub allow_lan: bool,
+    #[serde(default)]
+    pub proxy_url: String,
+    #[serde(default)]
+    pub allow_desktop_hooks: bool,
+    #[serde(default = "default_expiry_warn_minutes")]
+    pub session_expiry_warn_minutes: u32,
 
     // Host Profile (HIP)
     pub hip_enabled: bool,
@@ -229,6 +243,9 @@ impl Default for AppSettings {
             auto_reconnect_on_wake: true,
             android_kill_switch: false,
             allow_lan: false,
+            proxy_url: String::new(),
+            allow_desktop_hooks: false,
+            session_expiry_warn_minutes: default_expiry_warn_minutes(),
 
             hip_enabled: false,
             hip_generation_mode: "auto".to_string(),
@@ -374,6 +391,8 @@ pub struct VpnStatusSnapshot {
     pub exclude_routes: Vec<String>,
     #[serde(default)]
     pub session_expires_at: Option<String>,
+    #[serde(default)]
+    pub session_expires_at_epoch_ms: Option<i64>,
 }
 
 impl Default for VpnStatusSnapshot {
@@ -402,6 +421,7 @@ impl Default for VpnStatusSnapshot {
             include_routes: Vec::new(),
             exclude_routes: Vec::new(),
             session_expires_at: None,
+            session_expires_at_epoch_ms: None,
         }
     }
 }
@@ -499,6 +519,10 @@ fn default_traffic_routing() -> String {
 
 fn default_proxy_port() -> u16 {
     1080
+}
+
+fn default_expiry_warn_minutes() -> u32 {
+    10
 }
 
 fn map_locale_to_supported(locale: &str) -> Option<String> {

@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.7.0 (2026-12-27) — iOS Foundation, Corporate Proxy, Expiry Alerts & Desktop Hooks
+
+### Added
+- **iOS (iPhone / iPad) Network Extension & Rust FFI Foundation:** Added tracked Swift `NEPacketTunnelProvider` (`PacketTunnelProvider.swift`), host `NETunnelProviderManager` controller (`IosVpnManager.swift`), shared App Group hardware Keychain + Face ID/Touch ID vault (`IosSecurityBridge.swift`), C-ABI header (`gpclient_ios.h`), entitlements, Rust `ios_ffi.rs` (`IosVpnBackend`), `scripts/sync-ios-project.mjs`, and [`docs/IOS_BUILD_GUIDE.md`](docs/IOS_BUILD_GUIDE.md).
+- **Corporate HTTP / HTTPS / SOCKS5 Proxy Support (`--proxy`):** Added strictly validated corporate proxy configuration under *Settings → Connection* (`proxyUrl`) wired to Desktop OpenConnect (`--proxy=...`), GlobalProtect native HTTP auth, and all 7 rootless Android VPN engines (including pure-Rust HTTP `CONNECT` + RFC 1928/1929 SOCKS5 TCP tunneling), with automatic URL credential redaction (`[REDACTED]@`) across all logs.
+- **Session Expiry Monitor & One-Click Refresh:** Parses localized OpenConnect session expiry timestamps and GlobalProtect gateway tunnel lifetimes into `sessionExpiresAtEpochMs`, triggers a native Desktop notification before expiration (configurable 5–30 min), and displays a live countdown bar with a one-click **Refresh Session** action inside the connected status card.
+- **Opt-In Desktop Post-Connect / Post-Disconnect Automation Hooks:** Added per-profile *Post-Connect* and *Post-Disconnect* local command fields on Desktop (*Profile → Advanced Options*), gated behind an explicit global *Desktop Automation Hooks* toggle (disabled by default for security), with 30-second execution timeouts, sanitized `GPCLIENT_VPN_*` env vars, scrubbed output logging, and strict exclusion from QR imports.
+
 ## v1.6.0 (2026-12-27) — Complete 7/7 Rootless Android Protocol Parity
 
 ### Added

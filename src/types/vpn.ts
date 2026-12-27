@@ -60,6 +60,8 @@ export interface VpnProfile {
   customIncludeRoutes?: string[];
   customExcludeRoutes?: string[];
   customDns?: string[];
+  postConnectHook?: string;
+  postDisconnectHook?: string;
 }
 
 export interface SaveProfileInput {
@@ -79,6 +81,8 @@ export interface SaveProfileInput {
   customIncludeRoutes?: string[];
   customExcludeRoutes?: string[];
   customDns?: string[];
+  postConnectHook?: string;
+  postDisconnectHook?: string;
 }
 
 export interface AppSettings {
@@ -113,6 +117,9 @@ export interface AppSettings {
   autoReconnectOnWake?: boolean;
   androidKillSwitch?: boolean;
   allowLan?: boolean;
+  proxyUrl?: string;
+  allowDesktopHooks?: boolean;
+  sessionExpiryWarnMinutes?: number;
 
   hipEnabled: boolean;
   hipGenerationMode: "auto" | "custom_script";
@@ -197,6 +204,7 @@ export interface VpnStatusSnapshot {
   includeRoutes?: string[];
   excludeRoutes?: string[];
   sessionExpiresAt?: string | null;
+  sessionExpiresAtEpochMs?: number | null;
 }
 
 export interface LogEntry {

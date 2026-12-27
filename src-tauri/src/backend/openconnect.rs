@@ -100,6 +100,7 @@ struct SessionRuntime {
     requested_hip_md5: Option<String>,
     hip_submitted: bool,
     telemetry_running: bool,
+    post_connect_hook_ran: bool,
     last_wake_detected_at: Option<Instant>,
     last_wake_reconnect_at: Option<Instant>,
 }
@@ -145,6 +146,7 @@ impl Default for SessionRuntime {
             requested_hip_md5: None,
             hip_submitted: false,
             telemetry_running: false,
+            post_connect_hook_ran: false,
             last_wake_detected_at: None,
             last_wake_reconnect_at: None,
         }
@@ -287,6 +289,9 @@ impl OpenConnectDesktopBackend {
             args.push("--csd-wrapper".to_string());
             args.push(settings.hip_script_path.trim().to_string());
         }
+        if let Some(proxy) = gp_auth::validate_proxy_url(&settings.proxy_url)? {
+            args.push(format!("--proxy={proxy}"));
+        }
         if let Some(script_path) = script_override.filter(|s| !s.trim().is_empty()) {
             args.push(format!("--script={script_path}"));
         }
@@ -370,6 +375,9 @@ impl OpenConnectDesktopBackend {
         {
             args.push("--csd-wrapper".to_string());
             args.push(settings.hip_script_path.trim().to_string());
+        }
+        if let Some(proxy) = gp_auth::validate_proxy_url(&settings.proxy_url)? {
+            args.push(format!("--proxy={proxy}"));
         }
         if let Some(script_path) = script_override.filter(|s| !s.trim().is_empty()) {
             args.push(format!("--script={script_path}"));
@@ -511,8 +519,15 @@ impl OpenConnectDesktopBackend {
         if let Some((gw_host, cookie, identity, ignore_cert, hip_enabled, known_md5)) = task_data {
             let backend = Arc::clone(self);
             let ip = client_ip.to_string();
+            let proxy_url = {
+                let rt = self.runtime.lock().unwrap();
+                rt.active_settings
+                    .as_ref()
+                    .map(|s| s.proxy_url.clone())
+                    .unwrap_or_default()
+            };
             std::thread::spawn(move || {
-                match gp_auth::build_http_client(&identity, ignore_cert) {
+                match gp_auth::build_http_client_with_proxy(&identity, ignore_cert, Some(proxy_url.as_str())) {
                     Ok(client) => {
                         match gp_auth::submit_hip_report_if_needed(
                             &client,
@@ -685,7 +700,7 @@ impl OpenConnectDesktopBackend {
         let snap = self.status();
         self.emit_state(snap);
 
-        let args_display = args.join(" ");
+        let args_display = crate::diagnostics::scrub_sensitive_line(&args.join(" "));
         self.emit_log("INFO", format!("[GPClient Open] Starting: openconnect {args_display}"));
 
         let backend_chunk = Arc::clone(self);
@@ -1159,6 +1174,7 @@ impl OpenConnectDesktopBackend {
                 self.persist_discovered_gateways_if_needed();
                 self.emit_state(snap);
                 self.maybe_submit_hip_report(&ip);
+                self.maybe_run_post_connect_hook(&ip);
                 self.start_desktop_telemetry_loop(ip);
                 return;
             }
@@ -1356,8 +1372,34 @@ impl OpenConnectDesktopBackend {
         }
 
         self.emit_log("INFO", format!("[GPClient Open] Session ended (code: {exit_code})."));
-        let (snap, session_entry) = {
+        let (snap, session_entry, disconnect_hook_ctx) = {
             let mut rt = self.runtime.lock().unwrap();
+            let was_connected = rt.status.connected_at_epoch_ms.is_some() || rt.post_connect_hook_ran;
+            let hook_ctx = if was_connected {
+                let allow = rt
+                    .active_settings
+                    .as_ref()
+                    .map(|s| s.allow_desktop_hooks)
+                    .unwrap_or(false);
+                let prof = rt
+                    .original_portal_profile
+                    .clone()
+                    .or_else(|| rt.active_profile.clone());
+                if allow {
+                    prof.and_then(|p| {
+                        let cmd = p.post_disconnect_hook.trim().to_string();
+                        if cmd.is_empty() {
+                            None
+                        } else {
+                            Some((cmd, p, rt.status.assigned_ip.clone()))
+                        }
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let recorded = rt.status.connected_at_epoch_ms.map(|start_ms| {
                 let end_ms = Utc::now().timestamp_millis();
                 let dur = ((end_ms - start_ms).max(0) / 1000) as u64;
@@ -1409,8 +1451,11 @@ impl OpenConnectDesktopBackend {
             rt.requested_hip_md5 = None;
             rt.hip_submitted = false;
             rt.telemetry_running = false;
+            rt.post_connect_hook_ran = false;
             rt.process = None;
             rt.status.connected_at_epoch_ms = None;
+            rt.status.session_expires_at = None;
+            rt.status.session_expires_at_epoch_ms = None;
             rt.status.pending_sms_prompt = None;
             rt.status.pending_saml_url = None;
             rt.status.pending_cert_server = None;
@@ -1439,13 +1484,151 @@ impl OpenConnectDesktopBackend {
                 rt.status.message = format!("Connection failed (code: {exit_code}). Check logs for details.");
             }
 
-            (rt.status.clone(), recorded)
+            (rt.status.clone(), recorded, hook_ctx)
         };
 
+        if let Some((cmd, prof, assigned_ip)) = disconnect_hook_ctx {
+            self.spawn_desktop_hook("disconnected", cmd, prof, assigned_ip);
+        }
         if let Some(entry) = session_entry {
             self.emit_session_recorded(entry);
         }
         self.emit_state(snap);
+    }
+
+    fn maybe_run_post_connect_hook(self: &Arc<Self>, assigned_ip: &str) {
+        let hook_ctx = {
+            let mut rt = self.runtime.lock().unwrap();
+            if rt.post_connect_hook_ran {
+                return;
+            }
+            let allow = rt
+                .active_settings
+                .as_ref()
+                .map(|s| s.allow_desktop_hooks)
+                .unwrap_or(false);
+            if !allow {
+                return;
+            }
+            let prof = rt
+                .original_portal_profile
+                .clone()
+                .or_else(|| rt.active_profile.clone());
+            match prof {
+                Some(p) if !p.post_connect_hook.trim().is_empty() => {
+                    rt.post_connect_hook_ran = true;
+                    Some((p.post_connect_hook.trim().to_string(), p))
+                }
+                _ => None,
+            }
+        };
+        if let Some((cmd, prof)) = hook_ctx {
+            self.spawn_desktop_hook("connected", cmd, prof, assigned_ip.to_string());
+        }
+    }
+
+    fn spawn_desktop_hook(
+        self: &Arc<Self>,
+        event: &'static str,
+        command: String,
+        profile: VpnProfile,
+        assigned_ip: String,
+    ) {
+        let backend = Arc::clone(self);
+        std::thread::spawn(move || {
+            use std::process::{Command, Stdio};
+            backend.emit_log(
+                "INFO",
+                format!(
+                    "[GPClient Open] Running {event} automation hook for {}...",
+                    profile.name
+                ),
+            );
+            #[cfg(windows)]
+            let mut cmd = {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let mut c = Command::new("cmd.exe");
+                c.args(["/C", &command]).creation_flags(CREATE_NO_WINDOW);
+                c
+            };
+            #[cfg(not(windows))]
+            let mut cmd = {
+                let mut c = Command::new("/bin/sh");
+                c.args(["-c", &command]);
+                c
+            };
+            cmd.env("GPCLIENT_VPN_EVENT", event)
+                .env("GPCLIENT_VPN_PROFILE", &profile.name)
+                .env("GPCLIENT_VPN_SERVER", &profile.server)
+                .env("GPCLIENT_VPN_IP", &assigned_ip)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+
+            let Ok(mut child) = cmd.spawn() else {
+                backend.emit_log(
+                    "WARN",
+                    format!("[GPClient Open] Failed to launch {event} automation hook."),
+                );
+                return;
+            };
+
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut timed_out = false;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            let _ = child.kill();
+                            timed_out = true;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            if timed_out {
+                backend.emit_log(
+                    "WARN",
+                    format!("[GPClient Open] Automation hook ({event}) timed out after 30s and was terminated."),
+                );
+                return;
+            }
+
+            match child.wait_with_output() {
+                Ok(out) => {
+                    let code = out.status.code().unwrap_or(-1);
+                    let combined = format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    let snippet = crate::diagnostics::scrub_sensitive_line(combined.trim());
+                    if snippet.is_empty() {
+                        backend.emit_log(
+                            if code == 0 { "INFO" } else { "WARN" },
+                            format!("[GPClient Open] Automation hook ({event}) exited with code {code}."),
+                        );
+                    } else {
+                        let short: String = snippet.chars().take(240).collect();
+                        backend.emit_log(
+                            if code == 0 { "INFO" } else { "WARN" },
+                            format!("[GPClient Open] Automation hook ({event}, code {code}): {short}"),
+                        );
+                    }
+                }
+                Err(e) => {
+                    backend.emit_log(
+                        "WARN",
+                        format!("[GPClient Open] Automation hook ({event}) read error: {e}"),
+                    );
+                }
+            }
+        });
     }
     fn fail_native_auth(&self, message: String) {
         let snap_opt = {
@@ -1875,7 +2058,11 @@ impl OpenConnectDesktopBackend {
         }
 
         let mut identity = GpClientIdentity::from_settings(&settings);
-        let client = match gp_auth::build_http_client(&identity, settings.ignore_cert_errors) {
+        let client = match gp_auth::build_http_client_with_proxy(
+            &identity,
+            settings.ignore_cert_errors,
+            Some(settings.proxy_url.as_str()),
+        ) {
             Ok(c) => c,
             Err(e) => {
                 self.fail_native_auth(e);
@@ -2243,7 +2430,12 @@ impl OpenConnectDesktopBackend {
         if let Some(ver) = policy.portal_version.as_deref() {
             identity = identity.with_version(ver);
         }
-        let gw_client = gp_auth::build_http_client(&identity, settings.ignore_cert_errors).unwrap_or(client);
+        let gw_client = gp_auth::build_http_client_with_proxy(
+            &identity,
+            settings.ignore_cert_errors,
+            Some(settings.proxy_url.as_str()),
+        )
+        .unwrap_or(client);
 
         let has_override_cookie =
             policy.user_auth_cookie.is_some() || policy.prelogon_user_auth_cookie.is_some();
@@ -3137,11 +3329,121 @@ pub fn apply_openconnect_inspector_line(status: &mut VpnStatusSnapshot, line: &s
         let exp = rest.trim();
         if !exp.is_empty() {
             status.session_expires_at = Some(exp.to_string());
+            if let Some(epoch_ms) = parse_session_expiry_epoch_ms(exp) {
+                status.session_expires_at_epoch_ms = Some(epoch_ms);
+            }
             return true;
         }
     }
 
+    if status.session_expires_at_epoch_ms.is_none()
+        && trimmed.starts_with("Tunnel timeout (rekey interval) is ")
+    {
+        if let Some(mins) = trimmed
+            .trim_start_matches("Tunnel timeout (rekey interval) is ")
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<i64>().ok())
+        {
+            if (1..=10080).contains(&mins) {
+                let exp_ms = Utc::now().timestamp_millis() + mins * 60_000;
+                status.session_expires_at_epoch_ms = Some(exp_ms);
+                if status.session_expires_at.is_none() {
+                    if let Some(dt) = chrono::DateTime::from_timestamp_millis(exp_ms) {
+                        status.session_expires_at = Some(
+                            dt.with_timezone(&Local)
+                                .format("%Y-%m-%d %H:%M")
+                                .to_string(),
+                        );
+                    }
+                }
+                return true;
+            }
+        }
+    }
+
     false
+}
+
+/// Parses OpenConnect `Session authentication will expire at ...` timestamps across English RFC 2822
+/// and localized Windows/Linux month names (e.g. `Mon, 28 Dec 2026 02:01:56 UTC` or `Pzt, 28 Ara 2026 02:35:25`).
+pub fn parse_session_expiry_epoch_ms(raw: &str) -> Option<i64> {
+    use chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
+
+    let trimmed = raw.trim();
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(trimmed) {
+        return Some(dt.timestamp_millis());
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.timestamp_millis());
+    }
+
+    let tokens: Vec<&str> = trimmed
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut day: Option<u32> = None;
+    let mut month: Option<u32> = None;
+    let mut year: Option<i32> = None;
+    let mut time_opt: Option<NaiveTime> = None;
+    let mut is_utc = false;
+
+    for tok in &tokens {
+        let low = tok.to_ascii_lowercase();
+        if low == "utc" || low == "gmt" || low == "z" {
+            is_utc = true;
+            continue;
+        }
+        if tok.contains(':') && time_opt.is_none() {
+            if let Ok(t) = NaiveTime::parse_from_str(tok, "%H:%M:%S")
+                .or_else(|_| NaiveTime::parse_from_str(tok, "%H:%M"))
+            {
+                time_opt = Some(t);
+                continue;
+            }
+        }
+        if month.is_none() {
+            let m = match low.as_str() {
+                "jan" | "oca" | "ene" | "janv" | "jan." => Some(1),
+                "feb" | "sub" | "şub" | "fev" | "fév" | "févr" | "feb." => Some(2),
+                "mar" | "mrt" | "mär" | "mars" | "mar." => Some(3),
+                "apr" | "nis" | "abr" | "avr" | "apr." => Some(4),
+                "may" | "mayis" | "mayıs" | "mai" => Some(5),
+                "jun" | "haz" | "juin" | "jun." => Some(6),
+                "jul" | "tem" | "juil" | "jul." => Some(7),
+                "aug" | "agu" | "ağu" | "ago" | "aou" | "aoû" | "août" => Some(8),
+                "sep" | "sept" | "eyl" => Some(9),
+                "oct" | "eki" | "okt" => Some(10),
+                "nov" | "kas" => Some(11),
+                "dec" | "ara" | "dez" | "dic" | "déc" => Some(12),
+                _ => None,
+            };
+            if m.is_some() {
+                month = m;
+                continue;
+            }
+        }
+        if let Ok(num) = tok.parse::<i32>() {
+            if (2020..=2100).contains(&num) && year.is_none() {
+                year = Some(num);
+            } else if (1..=31).contains(&num) && day.is_none() {
+                day = Some(num as u32);
+            }
+        }
+    }
+
+    let date = NaiveDate::from_ymd_opt(year?, month?, day?)?;
+    let naive = NaiveDateTime::new(date, time_opt?);
+    if is_utc {
+        Some(Utc.from_utc_datetime(&naive).timestamp_millis())
+    } else {
+        Local
+            .from_local_datetime(&naive)
+            .single()
+            .map(|dt| dt.timestamp_millis())
+            .or_else(|| Some(Utc.from_utc_datetime(&naive).timestamp_millis()))
+    }
 }
 
 fn extract_challenge_message(recent: &[String], current: &str) -> String {
@@ -3285,6 +3587,8 @@ mod tests {
             custom_include_routes: Vec::new(),
             custom_exclude_routes: Vec::new(),
             custom_dns: Vec::new(),
+            post_connect_hook: String::new(),
+            post_disconnect_hook: String::new(),
         };
         let mut settings = AppSettings::default();
         settings.reported_os = "win".into();
@@ -3321,6 +3625,8 @@ mod tests {
             custom_include_routes: Vec::new(),
             custom_exclude_routes: Vec::new(),
             custom_dns: Vec::new(),
+            post_connect_hook: String::new(),
+            post_disconnect_hook: String::new(),
         };
         let settings = AppSettings::default();
         assert!(OpenConnectDesktopBackend::build_cli_args(&profile, &settings).is_err());
@@ -3359,6 +3665,8 @@ mod tests {
             custom_include_routes: Vec::new(),
             custom_exclude_routes: Vec::new(),
             custom_dns: Vec::new(),
+            post_connect_hook: String::new(),
+            post_disconnect_hook: String::new(),
         };
 
         let usable = usable_cached_gateways(&portal);
@@ -3430,6 +3738,8 @@ mod tests {
             custom_include_routes: vec!["10.0.0.0/8".into(), "bad;route".into()],
             custom_exclude_routes: vec!["192.168.1.0/24".into()],
             custom_dns: vec!["10.0.0.53".into(), "1.1.1.1".into()],
+            post_connect_hook: String::new(),
+            post_disconnect_hook: String::new(),
         };
 
         let win_cmd = build_custom_vpnc_wrapper_content(
@@ -3510,5 +3820,44 @@ mod tests {
         assert!(is_safe_file_arg(r"C:\Certs\client.p12"));
         assert!(!is_safe_file_arg("--script=evil.sh"));
         assert!(!is_safe_file_arg("cert.pem\n--script=evil.sh"));
+    }
+
+    #[test]
+    fn builds_proxy_arg_and_parses_localized_session_expiry() {
+        let mut settings = AppSettings::default();
+        settings.proxy_url = "socks5://127.0.0.1:1080".to_string();
+        let profile = VpnProfile {
+            id: "p1".to_string(),
+            name: "Corp".to_string(),
+            server: "vpn.example.com".to_string(),
+            protocol: VpnProtocol::Gp,
+            use_direct_gateway: true,
+            auth_group: String::new(),
+            username: "alice".to_string(),
+            has_saved_password: true,
+            has_totp_secret: false,
+            pinned: false,
+            environment: String::new(),
+            server_cert_pin: String::new(),
+            notes: String::new(),
+            last_connected_at: None,
+            cached_gateways: Vec::new(),
+            preferred_gateway: None,
+            custom_include_routes: Vec::new(),
+            custom_exclude_routes: Vec::new(),
+            custom_dns: Vec::new(),
+            post_connect_hook: String::new(),
+            post_disconnect_hook: String::new(),
+        };
+        let args = OpenConnectDesktopBackend::build_cli_args(&profile, &settings).unwrap();
+        assert!(args.iter().any(|a| a == "--proxy=socks5://127.0.0.1:1080"));
+
+        settings.proxy_url = "http://proxy:8080; calc.exe".to_string();
+        assert!(OpenConnectDesktopBackend::build_cli_args(&profile, &settings).is_err());
+
+        let utc_ms = parse_session_expiry_epoch_ms("Mon, 28 Dec 2026 02:01:56 UTC").unwrap();
+        assert!(utc_ms > 1_790_000_000_000);
+        let tr_ms = parse_session_expiry_epoch_ms("Pzt, 28 Ara 2026 02:35:25 GMT").unwrap();
+        assert!(tr_ms > utc_ms);
     }
 }

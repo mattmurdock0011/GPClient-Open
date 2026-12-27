@@ -35,6 +35,7 @@ interface ConnectViewProps {
   logs: LogEntry[];
   autoReadSmsOtp?: boolean;
   receivedSmsOtp?: { code: string; seq: number } | null;
+  sessionExpiryWarnMinutes?: number;
   setupHint?: string | null;
   dict: Dictionary;
   onSelectProfile: (id: string) => void;
@@ -46,6 +47,7 @@ interface ConnectViewProps {
   onDeleteProfile: (profile: VpnProfile) => void;
   onConnect: (profileId: string, oneTimePassword?: string) => Promise<void>;
   onDisconnect: () => Promise<void>;
+  onRefreshSession?: () => Promise<void>;
   onSubmitSms: (code: string) => Promise<void>;
   onSubmitSaml: (cookie: string) => Promise<void>;
   onOpenExternalUrl: (url: string) => Promise<void>;
@@ -88,6 +90,7 @@ export function ConnectView({
   logs,
   autoReadSmsOtp = true,
   receivedSmsOtp = null,
+  sessionExpiryWarnMinutes = 10,
   setupHint = null,
   dict,
   onSelectProfile,
@@ -99,6 +102,7 @@ export function ConnectView({
   onDeleteProfile,
   onConnect,
   onDisconnect,
+  onRefreshSession,
   onSubmitSms,
   onSubmitSaml,
   onOpenExternalUrl,
@@ -340,6 +344,24 @@ export function ConnectView({
   const protocolShort = (code: VpnProfile["protocol"]) =>
     PROTOCOL_OPTIONS.find((p) => p.value === code)?.short ?? code.toUpperCase();
 
+  const expiryRemainingSecs =
+    status.state === "connected" && status.sessionExpiresAtEpochMs
+      ? Math.floor((status.sessionExpiresAtEpochMs - nowMs) / 1000)
+      : null;
+
+  const showExpiryWarning =
+    status.state === "connected" &&
+    sessionExpiryWarnMinutes > 0 &&
+    expiryRemainingSecs != null &&
+    expiryRemainingSecs > 0 &&
+    expiryRemainingSecs <= sessionExpiryWarnMinutes * 60;
+
+  const formatRemaining = (secs: number) => {
+    const m = Math.floor(secs / 60);
+    const s = secs % 60;
+    return `${m}m ${String(s).padStart(2, "0")}s`;
+  };
+
   return (
     <div className="content-container">
       {envInfo && !envInfo.openconnectAvailable && (
@@ -471,6 +493,27 @@ export function ConnectView({
                   {(status.txBps ?? 0) > 0 ? ` (${formatRate(status.txBps)})` : ""}
                 </span>
               </div>
+            </div>
+          )}
+
+          {showExpiryWarning && expiryRemainingSecs != null && (
+            <div className="expiry-warn-bar" role="status">
+              <span>
+                {dict.connect.sessionExpiringWarn.replace(
+                  "{time}",
+                  formatRemaining(expiryRemainingSecs)
+                )}
+              </span>
+              {onRefreshSession && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => void onRefreshSession()}
+                >
+                  <IconRefresh size={12} />
+                  <span>{dict.connect.refreshSessionBtn}</span>
+                </button>
+              )}
             </div>
           )}
 

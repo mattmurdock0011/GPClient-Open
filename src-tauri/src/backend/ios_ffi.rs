@@ -1,0 +1,325 @@
+#![allow(dead_code)]
+
+//! Cross-platform iOS Network Extension (`NEPacketTunnelProvider`) IPC schema and C-ABI FFI bridge.
+//!
+//! - Shared JSON payload structs (`IosTunnelStartRequest`, `IosTunnelNetworkConfig`, `IosTunnelTelemetry`)
+//!   are compiled and unit-tested on all platforms to guarantee wire stability between Swift and Rust.
+//! - On `target_os = "ios"`, `IosVpnBackend` implements `VpnBackend` and exchanges session commands
+//!   with `IosVpnManager.swift` / `PacketTunnelProvider.swift` via C-ABI FFI and App Group IPC.
+
+use serde::{Deserialize, Serialize};
+
+pub const IOS_APP_GROUP_ID: &str = "group.org.gpclientopen.ios";
+pub const IOS_TUNNEL_BUNDLE_ID: &str = "org.gpclientopen.desktop.PacketTunnel";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IosTunnelStartRequest {
+    pub profile_id: String,
+    pub profile_name: String,
+    pub protocol: String,
+    pub server: String,
+    pub username: String,
+    pub auth_group: String,
+    pub use_direct_gateway: bool,
+    pub server_cert_pin: String,
+    pub ignore_cert_errors: bool,
+    pub proxy_url: String,
+    pub mtu: Option<u32>,
+    pub allow_lan: bool,
+    pub kill_switch: bool,
+    pub custom_include_routes: Vec<String>,
+    pub custom_exclude_routes: Vec<String>,
+    pub custom_dns: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IosTunnelNetworkConfig {
+    pub gateway_address: String,
+    pub assigned_ipv4: String,
+    pub subnet_mask: String,
+    pub mtu: u32,
+    pub dns_servers: Vec<String>,
+    pub include_routes: Vec<String>,
+    pub exclude_routes: Vec<String>,
+    pub include_all_networks: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IosTunnelTelemetry {
+    pub state: String,
+    pub assigned_ip: String,
+    pub gateway_ip: String,
+    pub tunnel_protocol: String,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub latency_ms: Option<u32>,
+    pub session_expires_at: Option<String>,
+}
+
+pub fn serialize_ios_start_request(req: &IosTunnelStartRequest) -> Result<String, String> {
+    serde_json::to_string(req).map_err(|e| format!("Failed to serialize iOS tunnel request: {e}"))
+}
+
+pub fn parse_ios_network_config(json: &str) -> Result<IosTunnelNetworkConfig, String> {
+    serde_json::from_str(json).map_err(|e| format!("Failed to parse iOS network config: {e}"))
+}
+
+pub fn parse_ios_telemetry(json: &str) -> Result<IosTunnelTelemetry, String> {
+    serde_json::from_str(json).map_err(|e| format!("Failed to parse iOS telemetry: {e}"))
+}
+
+#[cfg(target_os = "ios")]
+mod ios_runtime {
+    use super::*;
+    use std::ffi::{CStr, CString};
+    use std::os::raw::c_char;
+    use std::sync::{Arc, Mutex};
+
+    use chrono::Local;
+
+    use crate::backend::VpnBackend;
+    use crate::models::{
+        AppSettings, GatewayOption, LogEntry, SessionHistoryEntry, VpnProfile, VpnState,
+        VpnStatusSnapshot,
+    };
+    use crate::storage::StorageManager;
+
+    pub type StateCallback = Arc<dyn Fn(VpnStatusSnapshot) + Send + Sync>;
+    pub type LogCallback = Arc<dyn Fn(LogEntry) + Send + Sync>;
+    pub type GatewayCacheCallback =
+        Arc<dyn Fn(String, Vec<GatewayOption>, Option<String>) + Send + Sync>;
+    pub type HipSubmittedCallback = Arc<dyn Fn(String) + Send + Sync>;
+    pub type SessionRecordedCallback = Arc<dyn Fn(SessionHistoryEntry) + Send + Sync>;
+
+    unsafe extern "C" {
+        fn gpclient_swift_start_tunnel(config_json: *const c_char) -> i32;
+        fn gpclient_swift_stop_tunnel() -> i32;
+        fn gpclient_swift_submit_otp(code: *const c_char) -> i32;
+    }
+
+    pub struct IosVpnBackend {
+        status: Mutex<VpnStatusSnapshot>,
+        logs: Mutex<Vec<LogEntry>>,
+        storage: Arc<StorageManager>,
+        on_state: Mutex<Option<StateCallback>>,
+        on_log: Mutex<Option<LogCallback>>,
+    }
+
+    impl IosVpnBackend {
+        pub fn new(storage: Arc<StorageManager>) -> Arc<Self> {
+            Arc::new(Self {
+                status: Mutex::new(VpnStatusSnapshot::default()),
+                logs: Mutex::new(Vec::new()),
+                storage,
+                on_state: Mutex::new(None),
+                on_log: Mutex::new(None),
+            })
+        }
+
+        pub fn set_callbacks(&self, on_state: StateCallback, on_log: LogCallback) {
+            *self.on_state.lock().unwrap() = Some(on_state);
+            *self.on_log.lock().unwrap() = Some(on_log);
+        }
+
+        pub fn set_gateway_cache_callback(&self, _cb: GatewayCacheCallback) {}
+        pub fn set_hip_callback(&self, _cb: HipSubmittedCallback) {}
+        pub fn set_session_callback(&self, _cb: SessionRecordedCallback) {}
+
+        pub fn get_logs(&self) -> Vec<LogEntry> {
+            self.logs.lock().unwrap().clone()
+        }
+
+        pub fn clear_logs(&self) {
+            self.logs.lock().unwrap().clear();
+        }
+
+        fn emit_log(&self, level: &str, message: String) {
+            let entry = LogEntry {
+                timestamp: Local::now().format("%H:%M:%S").to_string(),
+                level: level.to_string(),
+                message: message.clone(),
+            };
+            self.logs.lock().unwrap().push(entry.clone());
+            self.storage.append_log_line(level, &message);
+            if let Some(cb) = self.on_log.lock().unwrap().as_ref() {
+                cb(entry);
+            }
+        }
+
+        fn emit_state(&self, snap: VpnStatusSnapshot) {
+            if let Some(cb) = self.on_state.lock().unwrap().as_ref() {
+                cb(snap);
+            }
+        }
+    }
+
+    impl VpnBackend for Arc<IosVpnBackend> {
+        fn backend_kind(&self) -> &'static str {
+            "ios-nepackettunnel-ffi"
+        }
+
+        fn status(&self) -> VpnStatusSnapshot {
+            self.status.lock().unwrap().clone()
+        }
+
+        fn connect(
+            &self,
+            profile: &VpnProfile,
+            _password: String,
+            settings: &AppSettings,
+        ) -> Result<(), String> {
+            let req = IosTunnelStartRequest {
+                profile_id: profile.id.clone(),
+                profile_name: profile.name.clone(),
+                protocol: format!("{:?}", profile.protocol).to_ascii_lowercase(),
+                server: profile.server.clone(),
+                username: profile.username.clone(),
+                auth_group: profile.auth_group.clone(),
+                use_direct_gateway: profile.use_direct_gateway,
+                server_cert_pin: profile.server_cert_pin.clone(),
+                ignore_cert_errors: settings.ignore_cert_errors,
+                proxy_url: settings.proxy_url.clone(),
+                mtu: settings.mtu,
+                allow_lan: settings.allow_lan,
+                kill_switch: settings.android_kill_switch,
+                custom_include_routes: profile.custom_include_routes.clone(),
+                custom_exclude_routes: profile.custom_exclude_routes.clone(),
+                custom_dns: profile.custom_dns.clone(),
+            };
+            let json = serialize_ios_start_request(&req)?;
+            let c_json = CString::new(json).map_err(|_| "Invalid NUL byte in tunnel request".to_string())?;
+            let rc = unsafe { gpclient_swift_start_tunnel(c_json.as_ptr()) };
+            if rc != 0 {
+                return Err(format!("iOS Network Extension failed to start (code {rc})."));
+            }
+            let snap = {
+                let mut st = self.status.lock().unwrap();
+                st.state = VpnState::Connecting;
+                st.active_profile_id = Some(profile.id.clone());
+                st.active_server = profile.server.clone();
+                st.message = format!("Starting iOS NEPacketTunnelProvider ({})...", profile.server);
+                st.clone()
+            };
+            self.emit_log("INFO", "[GPClient Open] Requested iOS NEPacketTunnelProvider start.".to_string());
+            self.emit_state(snap);
+            Ok(())
+        }
+
+        fn submit_sms(&self, code: &str) -> Result<(), String> {
+            let c_code = CString::new(code.trim()).map_err(|_| "Invalid OTP code".to_string())?;
+            let rc = unsafe { gpclient_swift_submit_otp(c_code.as_ptr()) };
+            if rc != 0 {
+                return Err(format!("Failed to forward OTP to iOS PacketTunnelProvider (code {rc})."));
+            }
+            Ok(())
+        }
+
+        fn submit_saml(&self, _prelogin_cookie: &str, _username: Option<&str>) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn select_gateway(&self, _gateway_name: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn respond_cert(&self, _accept: bool) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn disconnect(&self) -> Result<(), String> {
+            let _ = unsafe { gpclient_swift_stop_tunnel() };
+            let snap = {
+                let mut st = self.status.lock().unwrap();
+                st.state = VpnState::Disconnected;
+                st.message = "Disconnected.".to_string();
+                st.assigned_ip.clear();
+                st.clone()
+            };
+            self.emit_state(snap);
+            Ok(())
+        }
+    }
+
+    /// Returns the compiled Rust core version string for the Swift Network Extension.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn gpclient_rust_version() -> *mut c_char {
+        CString::new(env!("CARGO_PKG_VERSION"))
+            .map(CString::into_raw)
+            .unwrap_or(std::ptr::null_mut())
+    }
+
+    /// Frees a C string previously allocated by Rust FFI.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn gpclient_rust_free_string(ptr: *mut c_char) {
+        if !ptr.is_null() {
+            unsafe {
+                let _ = CString::from_raw(ptr);
+            }
+        }
+    }
+
+    /// Validates a JSON start payload from Swift before launching a tunnel session inside the Extension.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn gpclient_rust_validate_start_json(json_ptr: *const c_char) -> i32 {
+        if json_ptr.is_null() {
+            return -1;
+        }
+        let Ok(raw) = unsafe { CStr::from_ptr(json_ptr) }.to_str() else {
+            return -2;
+        };
+        match serde_json::from_str::<IosTunnelStartRequest>(raw) {
+            Ok(req) if !req.server.trim().is_empty() => 0,
+            _ => -3,
+        }
+    }
+}
+
+#[cfg(target_os = "ios")]
+pub use ios_runtime::IosVpnBackend;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_ios_tunnel_ipc_payloads() {
+        let req = IosTunnelStartRequest {
+            profile_id: "p-ios-1".to_string(),
+            profile_name: "Corp iOS".to_string(),
+            protocol: "gp".to_string(),
+            server: "vpn.example.com".to_string(),
+            username: "jdoe".to_string(),
+            auth_group: "staff".to_string(),
+            use_direct_gateway: false,
+            server_cert_pin: "pin-sha256:AAAA".to_string(),
+            ignore_cert_errors: false,
+            proxy_url: "http://proxy.corp.local:8080".to_string(),
+            mtu: Some(1360),
+            allow_lan: true,
+            kill_switch: false,
+            custom_include_routes: vec!["10.0.0.0/8".to_string()],
+            custom_exclude_routes: vec!["192.168.1.0/24".to_string()],
+            custom_dns: vec!["10.0.0.53".to_string()],
+        };
+        let encoded = serialize_ios_start_request(&req).unwrap();
+        let decoded: IosTunnelStartRequest = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, req);
+
+        let net_json = r#"{
+            "gatewayAddress":"203.0.113.10",
+            "assignedIpv4":"10.44.0.15",
+            "subnetMask":"255.255.255.255",
+            "mtu":1360,
+            "dnsServers":["10.0.0.53"],
+            "includeRoutes":["0.0.0.0/0"],
+            "excludeRoutes":["192.168.0.0/16"],
+            "includeAllNetworks":false
+        }"#;
+        let net = parse_ios_network_config(net_json).unwrap();
+        assert_eq!(net.assigned_ipv4, "10.44.0.15");
+        assert_eq!(net.mtu, 1360);
+    }
+}
