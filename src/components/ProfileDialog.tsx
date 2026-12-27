@@ -1,8 +1,24 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Dictionary } from "../i18n";
-import { PROTOCOL_OPTIONS, type SaveProfileInput, type VpnProfile, type VpnProtocol } from "../types/vpn";
+import { vpnApi } from "../services/tauriApi";
+import {
+  PROTOCOL_OPTIONS,
+  type SaveProfileInput,
+  type TotpCodeSnapshot,
+  type VpnProfile,
+  type VpnProtocol,
+} from "../types/vpn";
 import { AppSelect } from "./AppSelect";
-import { IconClose, IconEye, IconEyeOff } from "./Icons";
+import {
+  IconCamera,
+  IconCheck,
+  IconClose,
+  IconCopy,
+  IconEye,
+  IconEyeOff,
+  IconQr,
+  IconRefresh,
+} from "./Icons";
 
 interface ProfileDialogProps {
   open: boolean;
@@ -10,6 +26,7 @@ interface ProfileDialogProps {
   dict: Dictionary;
   onClose: () => void;
   onSave: (input: SaveProfileInput) => Promise<void>;
+  onDuplicate?: (profileId: string) => Promise<void>;
   onClearPassword: (profileId: string) => Promise<void>;
   onClearTotp: (profileId: string) => Promise<void>;
   onClearGatewayCache: (profileId: string) => Promise<void>;
@@ -21,11 +38,16 @@ export function ProfileDialog({
   dict,
   onClose,
   onSave,
+  onDuplicate,
   onClearPassword,
   onClearTotp,
   onClearGatewayCache,
 }: ProfileDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const totpFileRef = useRef<HTMLInputElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const scanRafRef = useRef<number | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
 
   const [name, setName] = useState("");
   const [protocol, setProtocol] = useState<VpnProtocol>("gp");
@@ -36,6 +58,12 @@ export function ProfileDialog({
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [totpSecret, setTotpSecret] = useState("");
+  const [totpNotice, setTotpNotice] = useState<string | null>(null);
+  const [totpCameraActive, setTotpCameraActive] = useState(false);
+  const [liveTotp, setLiveTotp] = useState<TotpCodeSnapshot | null>(null);
+  const [totpCopied, setTotpCopied] = useState(false);
+  const [gwLatencies, setGwLatencies] = useState<Record<string, number | null>>({});
+  const [probingGw, setProbingGw] = useState(false);
   const [serverCertPin, setServerCertPin] = useState("");
   const [notes, setNotes] = useState("");
   const [customIncludeRoutes, setCustomIncludeRoutes] = useState("");
@@ -44,6 +72,44 @@ export function ProfileDialog({
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  const stopTotpCamera = () => {
+    if (scanRafRef.current !== null) {
+      cancelAnimationFrame(scanRafRef.current);
+      scanRafRef.current = null;
+    }
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((tr) => tr.stop());
+      streamRef.current = null;
+    }
+    setTotpCameraActive(false);
+  };
+
+  useEffect(() => {
+    return () => stopTotpCamera();
+  }, []);
+
+  useEffect(() => {
+    if (!open || !editing?.hasTotpSecret) {
+      setLiveTotp(null);
+      return;
+    }
+    let active = true;
+    const poll = async () => {
+      try {
+        const snap = await vpnApi.getProfileTotpCode(editing.id);
+        if (active) setLiveTotp(snap);
+      } catch {
+        if (active) setLiveTotp(null);
+      }
+    };
+    void poll();
+    const id = window.setInterval(() => void poll(), 1000);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
+  }, [open, editing?.id, editing?.hasTotpSecret]);
 
   const protocolSelectOptions = useMemo(
     () =>
@@ -61,6 +127,10 @@ export function ProfileDialog({
 
     if (open) {
       setError(null);
+      setTotpNotice(null);
+      setGwLatencies({});
+      setProbingGw(false);
+      stopTotpCamera();
       setPassword("");
       setTotpSecret("");
       setShowPassword(false);
@@ -93,9 +163,108 @@ export function ProfileDialog({
       }
       if (!dlg.open) dlg.showModal();
     } else if (dlg.open) {
+      stopTotpCamera();
       dlg.close();
     }
   }, [open, editing]);
+
+  const applyScannedTotpQr = (rawText: string): boolean => {
+    const trimmed = rawText.trim();
+    if (!trimmed.toLowerCase().startsWith("otpauth://")) {
+      return false;
+    }
+    setTotpSecret(trimmed);
+    setTotpNotice(dict.profileDialog.totpQrImported);
+    setError(null);
+    return true;
+  };
+
+  const handleStartTotpCamera = async () => {
+    setError(null);
+    setTotpNotice(null);
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setError(dict.qrTransfer.errCameraUnavailable);
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: "environment" },
+        audio: false,
+      });
+      streamRef.current = stream;
+      setTotpCameraActive(true);
+      const { default: jsQR } = await import("jsqr");
+      window.setTimeout(() => {
+        const video = videoRef.current;
+        if (!video) return;
+        video.srcObject = stream;
+        void video.play();
+        const canvas = document.createElement("canvas");
+        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+        const tick = () => {
+          if (!streamRef.current || !videoRef.current || !ctx) return;
+          if (video.readyState >= video.HAVE_ENOUGH_DATA && video.videoWidth > 0) {
+            canvas.width = video.videoWidth;
+            canvas.height = video.videoHeight;
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+            const code = jsQR(imgData.data, imgData.width, imgData.height);
+            if (code?.data) {
+              if (applyScannedTotpQr(code.data)) {
+                stopTotpCamera();
+                return;
+              }
+            }
+          }
+          scanRafRef.current = requestAnimationFrame(tick);
+        };
+        scanRafRef.current = requestAnimationFrame(tick);
+      }, 60);
+    } catch {
+      stopTotpCamera();
+      setError(dict.qrTransfer.errCameraUnavailable);
+    }
+  };
+
+  const handlePickTotpQrImage = async (file: File | undefined) => {
+    if (!file) return;
+    setError(null);
+    setTotpNotice(null);
+    try {
+      const [{ default: jsQR }, bitmap] = await Promise.all([
+        import("jsqr"),
+        createImageBitmap(file),
+      ]);
+      const canvas = document.createElement("canvas");
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      ctx.drawImage(bitmap, 0, 0);
+      const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const decoded = jsQR(imgData.data, imgData.width, imgData.height);
+      if (!decoded?.data || !applyScannedTotpQr(decoded.data)) {
+        setError(dict.profileDialog.totpQrInvalid);
+      }
+    } catch {
+      setError(dict.profileDialog.totpQrInvalid);
+    }
+  };
+
+  const handleProbeCachedGateways = async () => {
+    if (!editing || editing.cachedGateways.length === 0) return;
+    setProbingGw(true);
+    try {
+      const res = await vpnApi.probeGatewaysLatency(editing.cachedGateways);
+      const map: Record<string, number | null> = {};
+      for (const item of res) {
+        map[item.host] = item.latencyMs;
+      }
+      setGwLatencies(map);
+    } finally {
+      setProbingGw(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -237,16 +406,34 @@ export function ProfileDialog({
                     .replace("{count}", String(editing.cachedGateways.length))
                     .replace(
                       "{list}",
-                      editing.cachedGateways.map((g) => g.name).join(", ")
+                      editing.cachedGateways
+                        .map((g) => {
+                          if (g.host in gwLatencies) {
+                            const ms = gwLatencies[g.host];
+                            return `${g.name} (${ms != null ? `${ms} ms` : dict.connect.gatewayUnreachable})`;
+                          }
+                          return g.name;
+                        })
+                        .join(", ")
                     )}
                 </span>
-                <button
-                  type="button"
-                  className="inline-link-btn"
-                  onClick={() => onClearGatewayCache(editing.id)}
-                >
-                  {t.clearGatewayCache}
-                </button>
+                <span className="cached-gw-actions">
+                  <button
+                    type="button"
+                    className="inline-link-btn"
+                    disabled={probingGw}
+                    onClick={() => void handleProbeCachedGateways()}
+                  >
+                    {probingGw ? dict.connect.gatewayProbing : dict.connect.gatewayProbeBtn}
+                  </button>
+                  <button
+                    type="button"
+                    className="inline-link-btn"
+                    onClick={() => onClearGatewayCache(editing.id)}
+                  >
+                    {t.clearGatewayCache}
+                  </button>
+                </span>
               </div>
             )}
 
@@ -338,6 +525,67 @@ export function ProfileDialog({
                   autoComplete="off"
                   spellCheck={false}
                 />
+                <div className="totp-qr-row">
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() =>
+                      totpCameraActive ? stopTotpCamera() : void handleStartTotpCamera()
+                    }
+                  >
+                    <IconCamera size={13} />
+                    <span>
+                      {totpCameraActive ? dict.qrTransfer.stopCameraBtn : t.scanTotpQrBtn}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => totpFileRef.current?.click()}
+                  >
+                    <IconQr size={13} />
+                    <span>{t.pickTotpQrBtn}</span>
+                  </button>
+                  <input
+                    ref={totpFileRef}
+                    type="file"
+                    accept="image/*"
+                    style={{ display: "none" }}
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = "";
+                      void handlePickTotpQrImage(f);
+                    }}
+                  />
+                  {liveTotp && (
+                    <button
+                      type="button"
+                      className="totp-live-pill"
+                      title={dict.connect.totpLiveCopyHint}
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(liveTotp.code);
+                          setTotpCopied(true);
+                          window.setTimeout(() => setTotpCopied(false), 1600);
+                        } catch {
+                          // ignore clipboard failure
+                        }
+                      }}
+                    >
+                      <span className="totp-live-digits">
+                        {liveTotp.code.slice(0, 3)} {liveTotp.code.slice(3)}
+                      </span>
+                      <span className="totp-live-ttl">{liveTotp.secondsRemaining}s</span>
+                      {totpCopied ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                    </button>
+                  )}
+                </div>
+                {totpNotice && <span className="field-help">{totpNotice}</span>}
+                {totpCameraActive && (
+                  <div className="qr-video-wrap" style={{ maxHeight: 190 }}>
+                    <video ref={videoRef} playsInline muted className="qr-video" />
+                  </div>
+                )}
               </div>
 
               <div className="field">
@@ -419,13 +667,36 @@ export function ProfileDialog({
           </details>
         </div>
 
-        <div className="dialog-footer">
-          <button type="button" className="btn" onClick={onClose}>
-            {dict.common.cancel}
-          </button>
-          <button type="submit" className="btn btn-primary" disabled={saving}>
-            {dict.common.save}
-          </button>
+        <div className={`dialog-footer ${editing && onDuplicate ? "dialog-footer-split" : ""}`}>
+          {editing && onDuplicate && (
+            <button
+              type="button"
+              className="btn"
+              disabled={saving}
+              onClick={async () => {
+                setSaving(true);
+                try {
+                  await onDuplicate(editing.id);
+                  onClose();
+                } catch (err) {
+                  setError(String(err));
+                } finally {
+                  setSaving(false);
+                }
+              }}
+            >
+              <IconRefresh size={13} />
+              <span>{t.duplicateProfileBtn}</span>
+            </button>
+          )}
+          <div className="dialog-footer-actions">
+            <button type="button" className="btn" onClick={onClose}>
+              {dict.common.cancel}
+            </button>
+            <button type="submit" className="btn btn-primary" disabled={saving}>
+              {dict.common.save}
+            </button>
+          </div>
         </div>
       </form>
     </dialog>

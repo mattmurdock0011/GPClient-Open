@@ -20,6 +20,7 @@ import { ProfileDialog } from "./components/ProfileDialog";
 import { LogsDialog } from "./components/LogsDialog";
 import { QrImportDialog, QrShareDialog } from "./components/QrTransferDialogs";
 import { BackupDialog } from "./components/BackupDialog";
+import { CommandPalette } from "./components/CommandPalette";
 import {
   BrandMark,
   IconArrowLeft,
@@ -32,6 +33,7 @@ import {
   IconKey,
   IconLock,
   IconPulse,
+  IconSearch,
   IconStatusGlyph,
 } from "./components/Icons";
 
@@ -95,6 +97,7 @@ export function App() {
   const [qrShareProfile, setQrShareProfile] = useState<VpnProfile | null>(null);
   const [qrImportOpen, setQrImportOpen] = useState(false);
   const [backupDialogOpen, setBackupDialogOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [receivedSmsOtp, setReceivedSmsOtp] = useState<{ code: string; seq: number } | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
@@ -114,6 +117,18 @@ export function App() {
     const onHash = () => setRoute(parseRouteFromHash());
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+
+  // Global keyboard shortcut: Ctrl/Cmd + K opens Command Palette
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCommandPaletteOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
   // Load initial state and subscribe to Tauri/Backend events
@@ -246,6 +261,11 @@ export function App() {
 
   const handleTogglePin = async (id: string) => {
     const updated = await vpnApi.toggleProfilePin(id);
+    setStore(updated);
+  };
+
+  const handleDuplicateProfile = async (id: string) => {
+    const updated = await vpnApi.duplicateProfile(id, dict.profileDialog.duplicateSuffix);
     setStore(updated);
   };
 
@@ -445,7 +465,7 @@ export function App() {
       {
         id: "settings/about",
         label: dict.nav.about,
-        subtitle: `v${envInfo?.appVersion || "1.3.1"}`,
+        subtitle: `v${envInfo?.appVersion || "1.4.0"}`,
         icon: <IconInfo className="nav-icon" />,
       },
     ];
@@ -539,6 +559,19 @@ export function App() {
             <div className="sidebar-brand-status">{dict.status[status.state]}</div>
           </div>
         </div>
+
+        <button
+          type="button"
+          className="sidebar-search-btn"
+          onClick={() => setCommandPaletteOpen(true)}
+          aria-label={dict.connect.commandPaletteBtn}
+        >
+          <span className="sidebar-search-lead">
+            <IconSearch size={14} />
+            <span>{dict.connect.commandPaletteBtn}</span>
+          </span>
+          <kbd className="cmd-kbd">Ctrl K</kbd>
+        </button>
 
         <nav className="sidebar-nav" aria-label="Main sections">
           <a
@@ -752,9 +785,69 @@ export function App() {
         dict={dict}
         onClose={() => setProfileDialogOpen(false)}
         onSave={handleSaveProfile}
+        onDuplicate={handleDuplicateProfile}
         onClearPassword={handleClearPassword}
         onClearTotp={handleClearTotp}
         onClearGatewayCache={handleClearGatewayCache}
+      />
+
+      <CommandPalette
+        open={commandPaletteOpen}
+        profiles={store.profiles}
+        activeProfileId={store.activeProfileId}
+        status={status}
+        isAndroid={envInfo?.os === "android"}
+        dict={dict}
+        onClose={() => setCommandPaletteOpen(false)}
+        onSelectAndConnectProfile={(profileId) => {
+          window.location.hash = "#/connect";
+          void (async () => {
+            await handleSelectProfile(profileId);
+            const prof = store.profiles.find((p) => p.id === profileId);
+            if (prof?.hasSavedPassword && (status.state === "disconnected" || status.state === "error")) {
+              try {
+                await handleConnect(profileId);
+              } catch {
+                // fallback to UI error display
+              }
+            }
+          })();
+        }}
+        onConnectActive={() => {
+          const targetId = store.activeProfileId ?? store.profiles[0]?.id;
+          if (!targetId) return;
+          window.location.hash = "#/connect";
+          void handleConnect(targetId).catch(() => {});
+        }}
+        onDisconnect={() => {
+          void vpnApi.disconnectVpn();
+        }}
+        onCopyVpnIp={() => {
+          if (status.assignedIp) {
+            void navigator.clipboard?.writeText(status.assignedIp).catch(() => {});
+          }
+        }}
+        onDuplicateActive={() => {
+          const targetId = store.activeProfileId ?? store.profiles[0]?.id;
+          if (targetId) void handleDuplicateProfile(targetId);
+        }}
+        onAddServer={() => {
+          window.location.hash = "#/connect";
+          setEditingProfile(null);
+          setProfileDialogOpen(true);
+        }}
+        onImportQr={() => setQrImportOpen(true)}
+        onOpenBackup={() => setBackupDialogOpen(true)}
+        onOpenLogs={() => {
+          if (envInfo?.os === "android") {
+            window.location.hash = "#/logs";
+          } else {
+            setLogsDialogOpen(true);
+          }
+        }}
+        onNavigate={(nextRoute) => {
+          window.location.hash = `#/${nextRoute}`;
+        }}
       />
 
       <LogsDialog

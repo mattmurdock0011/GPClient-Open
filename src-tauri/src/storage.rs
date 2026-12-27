@@ -206,6 +206,67 @@ impl StorageManager {
         Ok(())
     }
 
+    pub fn duplicate_profile(
+        &self,
+        store: &mut PersistedStore,
+        profile_id: &str,
+        suffix: &str,
+    ) -> Result<VpnProfile, String> {
+        let src = store
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+            .ok_or_else(|| "Selected VPN profile was not found.".to_string())?;
+
+        let new_id = Uuid::new_v4().to_string();
+        let clean_suffix = suffix.trim();
+        let new_name = if clean_suffix.is_empty() {
+            format!("{} (Copy)", src.name)
+        } else {
+            format!("{} ({clean_suffix})", src.name)
+        };
+
+        let mut has_saved_password = false;
+        if let Some(pw) = self.get_password(profile_id) {
+            if self.set_password(&new_id, &pw).is_ok() {
+                has_saved_password = true;
+            }
+        }
+        let mut has_totp_secret = false;
+        if let Some(totp) = self.get_totp_secret(profile_id) {
+            if self.set_totp_secret(&new_id, &totp).is_ok() {
+                has_totp_secret = true;
+            }
+        }
+
+        let cloned = VpnProfile {
+            id: new_id.clone(),
+            name: new_name,
+            server: src.server,
+            protocol: src.protocol,
+            use_direct_gateway: src.use_direct_gateway,
+            auth_group: src.auth_group,
+            username: src.username,
+            has_saved_password,
+            has_totp_secret,
+            pinned: false,
+            server_cert_pin: src.server_cert_pin,
+            notes: src.notes,
+            last_connected_at: None,
+            cached_gateways: src.cached_gateways,
+            preferred_gateway: src.preferred_gateway,
+            custom_include_routes: src.custom_include_routes,
+            custom_exclude_routes: src.custom_exclude_routes,
+            custom_dns: src.custom_dns,
+        };
+
+        store.profiles.push(cloned.clone());
+        store.active_profile_id = Some(new_id);
+        self.save_store(store)?;
+        Ok(cloned)
+    }
+
     pub fn update_profile_cached_gateways(
         &self,
         store: &mut PersistedStore,

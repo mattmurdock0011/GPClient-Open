@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.3.1)"
+        description: "Release tag (e.g. v1.4.0)"
         required: true
-        default: "v1.3.1"
+        default: "v1.4.0"
 
 permissions:
   contents: write
@@ -42,10 +42,11 @@ jobs:
           Cross-platform open-source **Desktop & Android** VPN client built with **Rust (Edition 2024) + Tauri v2**.
 
           ### What's New
-          - **Built-In RFC 6238 TOTP Authenticator (Zero-Click 2FA):** Optionally store a Base32 secret or `otpauth://` URI encrypted per profile (OS Keychain / hardware `AndroidKeyStore`) for automatic 6-digit TOTP submission on Desktop and Android.
-          - **Favorite Server Pinning & Auto-Connect on Launch:** Pin preferred VPN servers to the top of the list and Desktop tray menu via the star toggle, plus optional startup auto-connect for saved profiles.
-          - **5-Language Global Localization (`EN`, `DE`, `ES`, `FR`, `TR`):** Added German, Spanish, and French UI translations with automatic OS locale detection (English default globally) and localized Windows installer options.
-          - **Globalized Backend Diagnostics & Cleaner Settings:** Standardized all Rust backend connection logs and error strings to English and removed the unwired Local Proxy UI controls while preserving `config.json` compatibility.
+          - **New Brand Identity & Adaptive Platform Icons:** Redesigned desktop (Windows `.ico`, macOS `.icns`, Linux PNG), in-app, and Android Adaptive Icons crafted around the interlocking blue-and-emerald shield emblem.
+          - **TOTP QR Scanner (`otpauth://`) & Live 6-Digit Code Widget:** Scan corporate Okta/Microsoft/Google Authenticator QR codes directly from camera or gallery inside *Edit Profile*, and view/copy live 6-digit TOTP codes with a 30-second countdown right from the server list or profile dialog.
+          - **Allow Local LAN Bypass & Hostname-Based Split Routes:** Keep local printers, NAS, and LAN devices reachable (`192.168.0.0/16`, `172.16.0.0/12`, `169.254.0.0/16`) while connected to full-tunnel corporate VPNs, and enter hostnames (e.g. `jira.company.com`) alongside IPv4 CIDRs in per-profile split routes on Desktop and Android.
+          - **Command Palette (`Ctrl/Cmd+K`), Copy VPN IP, Gateway Latency Probe & Duplicate Profile:** Search/switch servers or actions from the keyboard, copy your assigned VPN IP in one click (UI + Desktop tray), view live parallel TCP/443 latency (`ms`) per gateway, and clone profiles cleanly.
+          - **Automated `SHA256SUMS.txt` & Strict In-App Verification + Continuous CI:** Every release now publishes `SHA256SUMS.txt` verified automatically by the Desktop in-app updater, backed by a dedicated cross-platform CI test workflow.
 
           See [`CHANGELOG.md`](https://github.com/mattmurdock0011/GPClient-Open/blob/main/CHANGELOG.md) for full details.
           EOF
@@ -229,19 +230,46 @@ jobs:
     if: ${{ !cancelled() && needs.create-release.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
-      - name: Publish release once platform builds are uploaded
+      - name: Generate and upload SHA256SUMS.txt, then publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
         run: |
-          ASSETS=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets" --jq 'length')
+          ASSETS_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets")
+          ASSETS=$(echo "$ASSETS_JSON" | jq 'length')
           echo "Uploaded assets count: ${ASSETS}"
-          if [ "${ASSETS}" -gt 0 ]; then
-            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
-              -F draft=false \
-              -f make_latest=true >/dev/null
-            echo "Release ${RELEASE_ID} published."
-          else
+          if [ "${ASSETS}" -eq 0 ]; then
             echo "No assets were uploaded; leaving release as draft."
             exit 1
           fi
+
+          # Remove any stale SHA256SUMS.txt before regenerating
+          OLD_SUM_ID=$(echo "$ASSETS_JSON" | jq -r '.[] | select(.name == "SHA256SUMS.txt") | .id' | head -n 1 || true)
+          if [ -n "$OLD_SUM_ID" ]; then
+            gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${OLD_SUM_ID}" >/dev/null || true
+          fi
+
+          mkdir -p release-checksums
+          echo "$ASSETS_JSON" | jq -r '.[] | select(.name != "SHA256SUMS.txt") | "\(.id)\t\(.name)"' | while IFS=$'\t' read -r AID ANAME; do
+            echo "Hashing ${ANAME}..."
+            curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/octet-stream" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/assets/${AID}" \
+              -o "release-checksums/${ANAME}"
+          done
+
+          (cd release-checksums && sha256sum * | sort -k2 > ../SHA256SUMS.txt)
+          cat SHA256SUMS.txt
+
+          UPLOAD_URL=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --jq '.upload_url' | sed 's/{?name,label}//')
+          curl -fsSL -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Content-Type: text/plain" \
+            --data-binary @SHA256SUMS.txt \
+            "${UPLOAD_URL}?name=SHA256SUMS.txt" >/dev/null
+
+          gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+            -F draft=false \
+            -f make_latest=true >/dev/null
+          echo "Release ${RELEASE_ID} published with SHA256SUMS.txt."

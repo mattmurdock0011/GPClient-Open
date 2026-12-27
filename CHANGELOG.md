@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.4.0 (2026-12-27)
+
+### Added
+- **New Cross-Platform Brand & Android Adaptive Icon:** Generated a custom interlocking cobalt-and-emerald shield icon across Windows (`.ico`), macOS (`.icns`), Linux PNG, in-app BrandMark/favicon, and Android Adaptive Icons (`#2F3E51` safe-padded foreground across `mdpi`–`xxxhdpi`).
+- **TOTP QR Scanner (`otpauth://`) & Live 6-Digit Code Widget:** Scan corporate Okta / Microsoft / Google Authenticator QR codes via camera or gallery image directly inside *Edit Profile*, and view/copy live 6-digit TOTP codes with a 30-second countdown right from the active VPN card or Edit Profile dialog.
+- **Allow Local LAN Access & Hostname-Based Split Routes:** Added *Allow Local LAN Access* (`allowLan`) under *Settings → Connection* to keep local printers, NAS, and LAN devices (`192.168.0.0/16`, `172.16.0.0/12`, `169.254.0.0/16`) reachable without overriding corporate `10.0.0.0/8` routes, plus RFC-1123 hostname resolution (`jira.company.com`) alongside IPv4 CIDRs in per-profile split routes on Desktop and Android.
+- **Command Palette (`Ctrl/Cmd+K`), Copy VPN IP, Gateway Latency Probe & Duplicate Profile:** Search/switch servers, settings, or actions from the keyboard, copy your assigned VPN IP in one click from both the UI telemetry bar and Desktop system tray, measure parallel TCP/443 RTT (`ms`) for GlobalProtect gateways, and duplicate existing profiles (including vault credentials) in one click.
+- **Automated `SHA256SUMS.txt` Verification & Continuous CI Workflow:** Release builds automatically compute and attach `SHA256SUMS.txt` verified strictly by the Desktop in-app updater (`parse_sha256sums_for_asset`), backed by a new cross-platform `.github/workflows/ci.yml` test gate on every push and pull request.
+
 ## v1.3.1 (2026-12-27)
 
 ### Added

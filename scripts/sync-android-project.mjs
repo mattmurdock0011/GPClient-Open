@@ -40,6 +40,24 @@ for (const [from, to] of [
   }
 }
 
+// Sync custom Android launcher icons (mipmap-* and ic_launcher_background.xml) from src-tauri/icons/android
+const androidIconsDir = path.join(root, "src-tauri", "icons", "android");
+if (fs.existsSync(androidIconsDir)) {
+  const copyDirRecursive = (src, dest) => {
+    fs.mkdirSync(dest, { recursive: true });
+    for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+      const s = path.join(src, entry.name);
+      const d = path.join(dest, entry.name);
+      if (entry.isDirectory()) {
+        copyDirRecursive(s, d);
+      } else {
+        fs.copyFileSync(s, d);
+      }
+    }
+  };
+  copyDirRecursive(androidIconsDir, resDest);
+}
+
 const buildGradlePath = path.join(appDir, "build.gradle.kts");
 const buildGradle = `import java.util.Properties
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
@@ -72,8 +90,8 @@ android {
         applicationId = "org.gpclientopen.desktop"
         minSdk = 26
         targetSdk = 35
-        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "10301").toInt()
-        versionName = tauriProperties.getProperty("tauri.android.versionName", "1.3.1")
+        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "10400").toInt()
+        versionName = tauriProperties.getProperty("tauri.android.versionName", "1.4.0")
     }
     signingConfigs {
         if (keystoreProperties.getProperty("storeFile") != null) {

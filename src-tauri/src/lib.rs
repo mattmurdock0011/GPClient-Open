@@ -330,6 +330,24 @@ pub fn run() {
                                     let _ = win.set_focus();
                                 }
                             }
+                            "copy_ip" => {
+                                let st = app_handle.state::<AppState>();
+                                let ip = st.backend.status().assigned_ip;
+                                if !ip.is_empty() && desktop_os::copy_to_desktop_clipboard(&ip).is_ok() {
+                                    let (notif_enabled, lang) = {
+                                        let store = st.store.lock().unwrap();
+                                        (store.settings.desktop_notifications, store.settings.language.clone())
+                                    };
+                                    if notif_enabled {
+                                        let title = if lang.eq_ignore_ascii_case("tr") {
+                                            "VPN IP Kopyalandı"
+                                        } else {
+                                            "VPN IP Copied"
+                                        };
+                                        desktop_os::send_desktop_notification(app_handle, title, &ip);
+                                    }
+                                }
+                            }
                             "disconnect" => {
                                 let st = app_handle.state::<AppState>();
                                 let b = Arc::clone(&st.backend);
@@ -426,6 +444,9 @@ pub fn run() {
             commands::delete_profile,
             commands::set_active_profile,
             commands::toggle_profile_pin,
+            commands::duplicate_profile,
+            commands::get_profile_totp_code,
+            commands::probe_gateways_latency,
             commands::clear_profile_password,
             commands::clear_profile_totp,
             commands::clear_profile_gateway_cache,
@@ -651,6 +672,16 @@ pub fn refresh_desktop_tray(app: &tauri::AppHandle) {
 
     if let Ok(hdr) = MenuItem::with_id(app, "status_hdr", header_label, false, None::<&str>) {
         let _ = menu.append(&hdr);
+    }
+    if status.state == VpnState::Connected && !status.assigned_ip.is_empty() {
+        let copy_label = if is_tr {
+            format!("VPN IP Kopyala ({})", status.assigned_ip)
+        } else {
+            format!("Copy VPN IP ({})", status.assigned_ip)
+        };
+        if let Ok(copy_item) = MenuItem::with_id(app, "copy_ip", copy_label, true, None::<&str>) {
+            let _ = menu.append(&copy_item);
+        }
     }
     if let Ok(sep) = PredefinedMenuItem::separator(app) {
         let _ = menu.append(&sep);

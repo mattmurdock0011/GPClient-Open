@@ -390,14 +390,20 @@ impl OpenConnectDesktopBackend {
         profile: &VpnProfile,
         settings: &AppSettings,
     ) -> Option<String> {
-        if profile.custom_include_routes.is_empty()
+        if !settings.allow_lan
+            && profile.custom_include_routes.is_empty()
             && profile.custom_exclude_routes.is_empty()
             && profile.custom_dns.is_empty()
         {
             return None;
         }
         let base_script = resolve_default_vpnc_script(&settings.openconnect_path)?;
-        let content = build_custom_vpnc_wrapper_content(profile, &base_script, cfg!(windows))?;
+        let content = build_custom_vpnc_wrapper_content(
+            profile,
+            settings.allow_lan,
+            &base_script,
+            cfg!(windows),
+        )?;
         let scripts_dir = self.storage.config_dir().join("scripts");
         if std::fs::create_dir_all(&scripts_dir).is_err() {
             return None;
@@ -2803,6 +2809,54 @@ pub fn parse_valid_ipv4(raw: &str) -> Option<Ipv4Addr> {
     raw.trim().parse::<Ipv4Addr>().ok()
 }
 
+/// Validates a strict RFC-1123 hostname (no whitespace, scheme, port, or shell metacharacters).
+pub fn is_valid_route_hostname(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 253 || !trimmed.contains('.') {
+        return false;
+    }
+    if trimmed.starts_with('.') || trimmed.ends_with('.') {
+        return false;
+    }
+    trimmed.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+/// Resolves a route entry (IPv4 CIDR, plain IPv4, or RFC-1123 hostname) into validated `(ip, prefix, mask)` tuples.
+pub fn resolve_route_entry_to_cidrs(raw: &str) -> Vec<(Ipv4Addr, u8, Ipv4Addr)> {
+    if let Some(parsed) = parse_valid_ipv4_cidr(raw) {
+        return vec![parsed];
+    }
+    let trimmed = raw.trim();
+    if !is_valid_route_hostname(trimmed) {
+        return Vec::new();
+    }
+    let mut resolved = Vec::new();
+    if let Ok(addrs) = (trimmed, 443u16).to_socket_addrs() {
+        for sock in addrs {
+            if let std::net::SocketAddr::V4(v4) = sock {
+                let entry = (*v4.ip(), 32u8, Ipv4Addr::new(255, 255, 255, 255));
+                if !resolved.contains(&entry) {
+                    resolved.push(entry);
+                }
+            }
+        }
+    }
+    resolved
+}
+
+/// Local LAN bypass subnets (excludes typical home/office LAN ranges without clobbering corporate 10.0.0.0/8).
+pub const LAN_BYPASS_CIDRS: &[(Ipv4Addr, u8, Ipv4Addr)] = &[
+    (Ipv4Addr::new(192, 168, 0, 0), 16, Ipv4Addr::new(255, 255, 0, 0)),
+    (Ipv4Addr::new(172, 16, 0, 0), 12, Ipv4Addr::new(255, 240, 0, 0)),
+    (Ipv4Addr::new(169, 254, 0, 0), 16, Ipv4Addr::new(255, 255, 0, 0)),
+];
+
 fn resolve_default_vpnc_script(openconnect_path: &str) -> Option<String> {
     #[cfg(windows)]
     {
@@ -2854,19 +2908,33 @@ fn resolve_default_vpnc_script(openconnect_path: &str) -> Option<String> {
 
 pub fn build_custom_vpnc_wrapper_content(
     profile: &VpnProfile,
+    allow_lan: bool,
     base_script: &str,
     is_windows: bool,
 ) -> Option<String> {
-    let inc: Vec<(Ipv4Addr, u8, Ipv4Addr)> = profile
-        .custom_include_routes
-        .iter()
-        .filter_map(|s| parse_valid_ipv4_cidr(s))
-        .collect();
-    let exc: Vec<(Ipv4Addr, u8, Ipv4Addr)> = profile
-        .custom_exclude_routes
-        .iter()
-        .filter_map(|s| parse_valid_ipv4_cidr(s))
-        .collect();
+    let mut inc: Vec<(Ipv4Addr, u8, Ipv4Addr)> = Vec::new();
+    for raw in &profile.custom_include_routes {
+        for entry in resolve_route_entry_to_cidrs(raw) {
+            if !inc.contains(&entry) {
+                inc.push(entry);
+            }
+        }
+    }
+    let mut exc: Vec<(Ipv4Addr, u8, Ipv4Addr)> = Vec::new();
+    for raw in &profile.custom_exclude_routes {
+        for entry in resolve_route_entry_to_cidrs(raw) {
+            if !exc.contains(&entry) {
+                exc.push(entry);
+            }
+        }
+    }
+    if allow_lan {
+        for &lan in LAN_BYPASS_CIDRS {
+            if !exc.contains(&lan) {
+                exc.push(lan);
+            }
+        }
+    }
     let dns: Vec<Ipv4Addr> = profile
         .custom_dns
         .iter()
@@ -3234,6 +3302,7 @@ mod tests {
 
         let win_cmd = build_custom_vpnc_wrapper_content(
             &profile,
+            true,
             r"C:\Program Files\OpenConnect\vpnc-script-win.js",
             true,
         )
@@ -3242,16 +3311,26 @@ mod tests {
         assert!(win_cmd.contains("CISCO_SPLIT_INC_0_ADDR=10.0.0.0"));
         assert!(win_cmd.contains("CISCO_SPLIT_INC_0_MASK=255.0.0.0"));
         assert!(win_cmd.contains("CISCO_SPLIT_EXC_!GP_IDX!_ADDR=192.168.1.0"));
+        assert!(win_cmd.contains("CISCO_SPLIT_EXC_!GP_IDX!_ADDR=192.168.0.0"));
+        assert!(win_cmd.contains("CISCO_SPLIT_EXC_!GP_IDX!_ADDR=172.16.0.0"));
         assert!(win_cmd.contains("INTERNAL_IP4_DNS=10.0.0.53 1.1.1.1"));
         assert!(!win_cmd.contains("bad;route"));
 
         let unix_sh = build_custom_vpnc_wrapper_content(
             &profile,
+            false,
             "/usr/share/vpnc-scripts/vpnc-script",
             false,
         )
         .unwrap();
         assert!(unix_sh.contains("export CISCO_SPLIT_INC=1"));
         assert!(unix_sh.contains("export INTERNAL_IP4_DNS=\"10.0.0.53 1.1.1.1\""));
+        assert!(!unix_sh.contains("172.16.0.0"));
+
+        assert!(is_valid_route_hostname("jira.company.com"));
+        assert!(is_valid_route_hostname("git-01.internal.corp"));
+        assert!(!is_valid_route_hostname("bad;calc.exe"));
+        assert!(!is_valid_route_hostname("https://jira.company.com"));
+        assert!(!is_valid_route_hostname("localhost"));
     }
 }

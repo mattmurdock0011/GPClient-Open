@@ -1463,10 +1463,10 @@ pub fn submit_hip_report_if_needed(
     let status = resp.status();
     let body_text = resp.text().unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("HIP raporu kabul edilmedi (HTTP {}).", status.as_u16()));
+        return Err(format!("HIP report was not accepted (HTTP {}).", status.as_u16()));
     }
     if let Some(err_msg) = parse_gp_error(&body_text) {
-        return Err(format!("HIP raporu reddedildi: {err_msg}"));
+        return Err(format!("HIP report rejected: {err_msg}"));
     }
 
     Ok(Some(generate_time))
@@ -1584,6 +1584,24 @@ pub fn check_github_latest_release(
                 .and_then(|d| d.strip_prefix("sha256:"))
                 .map(|s| s.to_string());
         }
+
+        // Fall back to official SHA256SUMS.txt manifest published alongside release assets
+        if asset_sha256.is_none() {
+            if let (Some(target_name), Some(sums_url)) = (
+                asset_name.as_deref(),
+                pick(&|n| n.eq_ignore_ascii_case("SHA256SUMS.txt"))
+                    .and_then(|a| a.get("browser_download_url"))
+                    .and_then(|v| v.as_str()),
+            ) {
+                if let Ok(sums_resp) = client.get(sums_url).send() {
+                    if sums_resp.status().is_success() {
+                        if let Ok(sums_text) = sums_resp.text() {
+                            asset_sha256 = parse_sha256sums_for_asset(&sums_text, target_name);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     Ok(crate::models::UpdateCheckResult {
@@ -1598,6 +1616,28 @@ pub fn check_github_latest_release(
         asset_size_bytes,
         asset_sha256,
     })
+}
+
+/// Parses a standard `sha256sum` manifest (`<64-hex>  <filename>`) and extracts the digest for `asset_name`.
+pub fn parse_sha256sums_for_asset(manifest_text: &str, asset_name: &str) -> Option<String> {
+    for line in manifest_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let hash = parts.next()?;
+        let rest = parts.next()?;
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let fname = rest.trim_start_matches('*').trim_start_matches("./");
+        let base = fname.rsplit(['/', '\\']).next().unwrap_or(fname);
+        if base.eq_ignore_ascii_case(asset_name) {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1666,6 +1706,25 @@ mod tests {
         assert!(compare_semver("1.0.3", "2.0.0"));
         assert!(!compare_semver("1.0.4", "1.0.4"));
         assert!(!compare_semver("1.0.4", "1.0.3"));
+    }
+
+    #[test]
+    fn parses_sha256sums_manifest_and_matches_asset() {
+        let manifest = "\
+# GPClient Open v1.4.0 Checksums
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  GPClient-Open_1.4.0_x64-setup.exe
+BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB *./GPClient-Open_1.4.0_android-arm.apk
+not-a-valid-hash  broken.bin
+";
+        assert_eq!(
+            parse_sha256sums_for_asset(manifest, "GPClient-Open_1.4.0_x64-setup.exe").as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(
+            parse_sha256sums_for_asset(manifest, "GPClient-Open_1.4.0_android-arm.apk").as_deref(),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+        assert_eq!(parse_sha256sums_for_asset(manifest, "missing.dmg"), None);
     }
 
     #[test]

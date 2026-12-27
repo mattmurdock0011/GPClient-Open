@@ -786,6 +786,7 @@ impl AndroidVpnBackend {
             &mut tunnel_cfg.exclude_routes,
             &mut tunnel_cfg.dns_servers,
             &profile,
+            settings.allow_lan && !settings.android_kill_switch,
         );
 
         self.emit_log(
@@ -1647,6 +1648,7 @@ X-CSTP-Address-Type: IPv4\r\n\r\n"
             &mut cstp_cfg.exclude_routes,
             &mut cstp_cfg.dns_servers,
             &profile,
+            settings.allow_lan && !settings.android_kill_switch,
         );
 
         let tun_fd = match jni_establish_vpn_tunnel(
@@ -1981,6 +1983,7 @@ X-CSTP-Address-Type: IPv4\r\n\r\n"
             &mut forti_cfg.exclude_routes,
             &mut forti_cfg.dns_servers,
             &profile,
+            settings.allow_lan && !settings.android_kill_switch,
         );
 
         let (host_only, port) = match bare.rsplit_once(':') {
@@ -2554,28 +2557,73 @@ fn normalize_valid_cidr(raw: &str) -> Option<String> {
     Some(format!("{ip}/{prefix}"))
 }
 
+fn resolve_route_entry_android(raw: &str) -> Vec<String> {
+    if let Some(cidr) = normalize_valid_cidr(raw) {
+        return vec![cidr];
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 253
+        || !trimmed.contains('.')
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('.')
+        || !trimmed.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if let Ok(addrs) = (trimmed, 443u16).to_socket_addrs() {
+        for sock in addrs {
+            if let std::net::SocketAddr::V4(v4) = sock {
+                let cidr = format!("{}/32", v4.ip());
+                if !out.contains(&cidr) {
+                    out.push(cidr);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn apply_profile_custom_network(
     include_routes: &mut Vec<String>,
     exclude_routes: &mut Vec<String>,
     dns_servers: &mut Vec<String>,
     profile: &VpnProfile,
+    allow_lan: bool,
 ) {
-    let custom_inc: Vec<String> = profile
-        .custom_include_routes
-        .iter()
-        .filter_map(|s| normalize_valid_cidr(s))
-        .collect();
+    let mut custom_inc: Vec<String> = Vec::new();
+    for raw in &profile.custom_include_routes {
+        for cidr in resolve_route_entry_android(raw) {
+            if !custom_inc.contains(&cidr) {
+                custom_inc.push(cidr);
+            }
+        }
+    }
     if !custom_inc.is_empty() {
         *include_routes = custom_inc;
     }
 
-    for exc in profile
-        .custom_exclude_routes
-        .iter()
-        .filter_map(|s| normalize_valid_cidr(s))
-    {
-        if !exclude_routes.contains(&exc) {
-            exclude_routes.push(exc);
+    for raw in &profile.custom_exclude_routes {
+        for exc in resolve_route_entry_android(raw) {
+            if !exclude_routes.contains(&exc) {
+                exclude_routes.push(exc);
+            }
+        }
+    }
+
+    if allow_lan {
+        for lan in ["192.168.0.0/16", "172.16.0.0/12", "169.254.0.0/16"] {
+            let s = lan.to_string();
+            if !exclude_routes.contains(&s) {
+                exclude_routes.push(s);
+            }
         }
     }
 

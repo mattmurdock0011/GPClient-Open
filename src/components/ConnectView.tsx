@@ -1,14 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Dictionary } from "../i18n";
+import { vpnApi } from "../services/tauriApi";
 import {
   PROTOCOL_OPTIONS,
   type EnvironmentInfo,
   type LogEntry,
+  type TotpCodeSnapshot,
   type VpnProfile,
   type VpnStatusSnapshot,
 } from "../types/vpn";
 import { AppSelect } from "./AppSelect";
 import {
+  IconCheck,
+  IconCopy,
   IconDownload,
   IconEdit,
   IconEye,
@@ -114,6 +118,11 @@ export function ConnectView({
   const [saveCertPin, setSaveCertPin] = useState(true);
   const [actionError, setActionError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(Date.now());
+  const [ipCopied, setIpCopied] = useState(false);
+  const [liveTotp, setLiveTotp] = useState<TotpCodeSnapshot | null>(null);
+  const [totpCopied, setTotpCopied] = useState(false);
+  const [gatewayLatencies, setGatewayLatencies] = useState<Record<string, number | null>>({});
+  const [probingGateways, setProbingGateways] = useState(false);
   const smsInputRef = useRef<HTMLInputElement>(null);
   const smsSubmitBtnRef = useRef<HTMLButtonElement>(null);
 
@@ -142,6 +151,43 @@ export function ConnectView({
   }, [status.state]);
 
   useEffect(() => {
+    if (!selectedProfile?.hasTotpSecret) {
+      setLiveTotp(null);
+      return;
+    }
+    let active = true;
+    const poll = async () => {
+      try {
+        const snap = await vpnApi.getProfileTotpCode(selectedProfile.id);
+        if (active) setLiveTotp(snap);
+      } catch {
+        if (active) setLiveTotp(null);
+      }
+    };
+    void poll();
+    const id = window.setInterval(() => void poll(), 1000);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
+  }, [selectedProfile?.id, selectedProfile?.hasTotpSecret]);
+
+  const probePendingGateways = async (gws: typeof status.pendingGateways) => {
+    if (gws.length === 0) return;
+    setProbingGateways(true);
+    try {
+      const results = await vpnApi.probeGatewaysLatency(gws);
+      const next: Record<string, number | null> = {};
+      for (const r of results) {
+        next[r.host] = r.latencyMs;
+      }
+      setGatewayLatencies(next);
+    } finally {
+      setProbingGateways(false);
+    }
+  };
+
+  useEffect(() => {
     if (status.state === "waiting_for_sms") {
       setSmsCode("");
       setSmsAutoFilled(false);
@@ -149,6 +195,8 @@ export function ConnectView({
     }
     if (status.state === "waiting_for_gateway_selection" && status.pendingGateways.length > 0) {
       setSelectedGateway(status.pendingGateways[0].name);
+      setGatewayLatencies({});
+      void probePendingGateways(status.pendingGateways);
     }
   }, [status.state, status.pendingGateways]);
 
@@ -271,6 +319,29 @@ export function ConnectView({
                       ? `${selectedProfile.name} (${selectedProfile.server})`
                       : dict.connect.emptyTitle)}
                 </p>
+                {liveTotp && selectedProfile?.hasTotpSecret && (
+                  <button
+                    type="button"
+                    className="totp-live-pill totp-live-pill-inline"
+                    title={dict.connect.totpLiveCopyHint}
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(liveTotp.code);
+                        setTotpCopied(true);
+                        window.setTimeout(() => setTotpCopied(false), 1600);
+                      } catch {
+                        // ignore clipboard failure
+                      }
+                    }}
+                  >
+                    <span className="totp-live-tag">{dict.connect.totpBadge}</span>
+                    <span className="totp-live-digits">
+                      {liveTotp.code.slice(0, 3)} {liveTotp.code.slice(3)}
+                    </span>
+                    <span className="totp-live-ttl">{liveTotp.secondsRemaining}s</span>
+                    {totpCopied ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                  </button>
+                )}
               </div>
             </div>
 
@@ -288,7 +359,28 @@ export function ConnectView({
             <div className="telemetry-inline" aria-label="Tunnel telemetry">
               <div className="telemetry-item">
                 <span className="telemetry-label">{dict.connect.assignedIp}</span>
-                <span className="telemetry-value">{status.assignedIp || "—"}</span>
+                <span className="telemetry-value telemetry-value-row">
+                  <span>{status.assignedIp || "—"}</span>
+                  {status.assignedIp && (
+                    <button
+                      type="button"
+                      className="telemetry-copy-btn"
+                      aria-label={dict.connect.copyIpLabel}
+                      title={ipCopied ? dict.common.copied : dict.connect.copyIpLabel}
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(status.assignedIp);
+                          setIpCopied(true);
+                          window.setTimeout(() => setIpCopied(false), 1600);
+                        } catch {
+                          // ignore clipboard failure
+                        }
+                      }}
+                    >
+                      {ipCopied ? <IconCheck size={13} /> : <IconCopy size={13} />}
+                    </button>
+                  )}
+                </span>
               </div>
               <div className="telemetry-item">
                 <span className="telemetry-label">{dict.connect.tunnelMode}</span>
@@ -446,13 +538,34 @@ export function ConnectView({
                 ariaLabel={dict.connect.gatewaySelectLabel}
                 value={selectedGateway || status.pendingGateways[0].name}
                 onChange={(v) => setSelectedGateway(v)}
-                options={status.pendingGateways.map((gw) => ({
-                  value: gw.name,
-                  label: gw.name,
-                  meta: gw.host || (gw.priority !== null ? `p${gw.priority}` : undefined),
-                }))}
+                options={status.pendingGateways.map((gw) => {
+                  const hasProbe = gw.host in gatewayLatencies;
+                  const ms = gatewayLatencies[gw.host];
+                  const rttLabel = hasProbe
+                    ? ms != null
+                      ? `${ms} ms`
+                      : dict.connect.gatewayUnreachable
+                    : null;
+                  const baseMeta = gw.host || (gw.priority !== null ? `p${gw.priority}` : "");
+                  return {
+                    value: gw.name,
+                    label: gw.name,
+                    meta: rttLabel ? (baseMeta ? `${rttLabel} • ${baseMeta}` : rttLabel) : baseMeta || undefined,
+                  };
+                })}
               />
             </div>
+            <button
+              type="button"
+              className="btn btn-lg"
+              disabled={probingGateways}
+              onClick={() => void probePendingGateways(status.pendingGateways)}
+            >
+              <IconRefresh size={14} />
+              <span>
+                {probingGateways ? dict.connect.gatewayProbing : dict.connect.gatewayProbeBtn}
+              </span>
+            </button>
             <button type="submit" className="btn btn-primary btn-lg">
               {dict.connect.gatewaySubmit}
             </button>

@@ -548,6 +548,16 @@ export function SettingsView({
                 onChange={(v) => patch({ forceTcpTransport: v })}
               />
 
+              <SwitchRow
+                id="sw-allow-lan"
+                title={dict.settings.connection.allowLanTitle}
+                description={dict.settings.connection.allowLanDesc}
+                checked={Boolean(settings.allowLan)}
+                onLabel={dict.common.on}
+                offLabel={dict.common.off}
+                onChange={(v) => patch({ allowLan: v })}
+              />
+
               {!isAndroid && (
                 <>
                   <SwitchRow
@@ -1396,7 +1406,7 @@ export function SettingsView({
               <div className="about-title-row">
                 <h1 className="about-title">{dict.appName}</h1>
                 <span className="about-version">
-                  v{envInfo?.appVersion || "1.3.1"}
+                  v{envInfo?.appVersion || "1.4.0"}
                 </span>
                 <span className="tag saved">{dict.settings.about.openSourceBadge}</span>
               </div>

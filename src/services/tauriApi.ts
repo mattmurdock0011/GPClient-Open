@@ -1,6 +1,8 @@
 import type {
   AppSettings,
   EnvironmentInfo,
+  GatewayLatencyResult,
+  GatewayOption,
   HipPreviewReport,
   InstalledAppInfo,
   LanguageCode,
@@ -8,6 +10,7 @@ import type {
   NetworkDiagnosticsResult,
   PersistedStore,
   SaveProfileInput,
+  TotpCodeSnapshot,
   UpdateCheckResult,
   UpdateProgressEvent,
   VpnStatusSnapshot,
@@ -70,6 +73,7 @@ const previewSettings: AppSettings = {
   trustedWifiAction: "none",
   autoReconnectOnWake: true,
   androidKillSwitch: false,
+  allowLan: false,
   hipEnabled: false,
   hipGenerationMode: "auto",
   hipScriptPath: "",
@@ -215,7 +219,7 @@ export const vpnApi = {
       {
         os: "windows",
         arch: "x86_64",
-        appVersion: "1.3.1",
+        appVersion: "1.4.0",
         openconnectPath: "C:\\Program Files\\OpenConnect\\openconnect.exe",
         openconnectAvailable: true,
         openconnectVersion: "OpenConnect version v9.12 (Browser Preview)",
@@ -296,6 +300,46 @@ export const vpnApi = {
     const p = previewStore.profiles.find((x) => x.id === profileId);
     if (p) p.pinned = !p.pinned;
     return structuredClone(previewStore);
+  },
+
+  async duplicateProfile(profileId: string, suffix?: string): Promise<PersistedStore> {
+    if (isTauriRuntime()) {
+      return invokeTauri("duplicate_profile", { profileId, suffix: suffix ?? "Copy" });
+    }
+    const src = previewStore.profiles.find((x) => x.id === profileId);
+    if (src) {
+      const copy = {
+        ...structuredClone(src),
+        id: `prof-${Date.now()}`,
+        name: `${src.name} (${suffix || "Copy"})`,
+        pinned: false,
+        lastConnectedAt: null,
+      };
+      previewStore.profiles.push(copy);
+      previewStore.activeProfileId = copy.id;
+    }
+    return structuredClone(previewStore);
+  },
+
+  async getProfileTotpCode(profileId: string): Promise<TotpCodeSnapshot> {
+    if (isTauriRuntime()) {
+      return invokeTauri("get_profile_totp_code", { profileId });
+    }
+    const sec = Math.floor(Date.now() / 1000);
+    const step = Math.floor(sec / 30);
+    const code = String(((step * 7919 + profileId.length * 104729) % 900000) + 100000);
+    return { code, secondsRemaining: 30 - (sec % 30) };
+  },
+
+  async probeGatewaysLatency(gateways: GatewayOption[]): Promise<GatewayLatencyResult[]> {
+    if (isTauriRuntime()) {
+      return invokeTauri("probe_gateways_latency", { gateways });
+    }
+    return gateways.map((g, idx) => ({
+      name: g.name,
+      host: g.host,
+      latencyMs: 18 + idx * 14,
+    }));
   },
 
   async clearProfilePassword(profileId: string): Promise<PersistedStore> {
@@ -472,7 +516,7 @@ export const vpnApi = {
       osName: "windows",
       hostName: "DESKTOP-LOCAL",
       architecture: "x86_64",
-      xmlPreview: `<?xml version="1.0" encoding="UTF-8"?>\n<hip-report name="hip-report">\n  <host-info>\n    <os>windows</os>\n    <arch>x86_64</arch>\n    <client-version>GPClient Open 1.3.1</client-version>\n  </host-info>\n</hip-report>`,
+      xmlPreview: `<?xml version="1.0" encoding="UTF-8"?>\n<hip-report name="hip-report">\n  <host-info>\n    <os>windows</os>\n    <arch>x86_64</arch>\n    <client-version>GPClient Open 1.4.0</client-version>\n  </host-info>\n</hip-report>`,
     };
   },
 
@@ -489,7 +533,7 @@ export const vpnApi = {
     return {
       os: "windows",
       arch: "x86_64",
-      appVersion: "1.3.1",
+      appVersion: "1.4.0",
       openconnectPath: "C:\\Program Files\\OpenConnect\\openconnect.exe",
       openconnectAvailable: true,
       openconnectVersion: "OpenConnect version v9.12 (Browser Preview)",
@@ -505,8 +549,8 @@ export const vpnApi = {
     }
     return {
       updateAvailable: false,
-      currentVersion: "1.3.1",
-      latestVersion: "1.3.1",
+      currentVersion: "1.4.0",
+      latestVersion: "1.4.0",
       releaseUrl: "https://github.com/mattmurdock0011/GPClient-Open/releases/latest",
       publishedAt: null,
       releaseNotes: "",

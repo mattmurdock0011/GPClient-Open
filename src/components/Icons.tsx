@@ -5,24 +5,21 @@ interface IconProps {
 
 export function BrandMark({ size = 28 }: { size?: number }) {
   return (
-    <svg
+    <img
+      src="/app-icon.png"
       width={size}
       height={size}
-      viewBox="0 0 32 32"
-      fill="none"
+      alt=""
       aria-hidden="true"
-    >
-      <rect x="2" y="2" width="28" height="28" rx="7" fill="#161B22" />
-      <circle cx="16" cy="16" r="9.2" stroke="#2563EB" strokeWidth="2.6" />
-      <path
-        d="M12.5 14.5V12.2C12.5 10.3 14.1 8.8 16 8.8C17.9 8.8 19.5 10.3 19.5 12.2V14.5"
-        stroke="#F1F5F9"
-        strokeWidth="2"
-        strokeLinecap="round"
-      />
-      <rect x="10.5" y="14.5" width="11" height="8.5" rx="2" fill="#10B981" />
-      <circle cx="16" cy="18.6" r="1.4" fill="#0F172A" />
-    </svg>
+      draggable={false}
+      style={{
+        display: "block",
+        width: size,
+        height: size,
+        borderRadius: Math.max(6, Math.round(size * 0.22)),
+        flexShrink: 0,
+      }}
+    />
   );
 }
 
@@ -311,6 +308,32 @@ export function IconStar({
       aria-hidden="true"
     >
       <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
+    </svg>
+  );
+}
+
+export function IconCopy({ size = 14, className }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+      <rect x="9" y="9" width="13" height="13" rx="2" />
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+    </svg>
+  );
+}
+
+export function IconSearch({ size = 15, className }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+      <circle cx="11" cy="11" r="7.5" />
+      <path d="m20 20-3.8-3.8" />
+    </svg>
+  );
+}
+
+export function IconCommand({ size = 14, className }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+      <path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3Z" />
     </svg>
   );
 }

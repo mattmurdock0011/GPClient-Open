@@ -9,9 +9,9 @@ use tauri::{AppHandle, State};
 use crate::backend::{gp_auth, PlatformBackend, VpnBackend};
 use crate::diagnostics;
 use crate::models::{
-    AppSettings, EnvironmentInfo, HipPreviewReport, InstalledAppInfo, LogEntry,
-    NetworkDiagnosticsResult, PersistedStore, SaveProfileInput, UpdateCheckResult,
-    UpdateProgressEvent, VpnProfile, VpnStatusSnapshot,
+    AppSettings, EnvironmentInfo, GatewayLatencyResult, GatewayOption, HipPreviewReport,
+    InstalledAppInfo, LogEntry, NetworkDiagnosticsResult, PersistedStore, SaveProfileInput,
+    TotpCodeSnapshot, UpdateCheckResult, UpdateProgressEvent, VpnProfile, VpnStatusSnapshot,
 };
 use crate::storage::StorageManager;
 use tauri::Emitter;
@@ -100,6 +100,93 @@ pub fn toggle_profile_pin(
     #[cfg(not(desktop))]
     let _ = app;
     Ok(cloned)
+}
+
+#[tauri::command]
+pub fn duplicate_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    profile_id: String,
+    suffix: Option<String>,
+) -> Result<PersistedStore, String> {
+    let mut store = state.store.lock().unwrap();
+    state
+        .storage
+        .duplicate_profile(&mut store, &profile_id, suffix.as_deref().unwrap_or("Copy"))?;
+    let cloned = store.clone();
+    drop(store);
+    #[cfg(desktop)]
+    crate::refresh_desktop_tray(&app);
+    #[cfg(not(desktop))]
+    let _ = app;
+    Ok(cloned)
+}
+
+#[tauri::command]
+pub fn get_profile_totp_code(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<TotpCodeSnapshot, String> {
+    let secret = state
+        .storage
+        .get_totp_secret(&profile_id)
+        .ok_or_else(|| "No TOTP secret configured for this profile.".to_string())?;
+    let (code, seconds_remaining) = crate::totp::generate_totp_with_remaining(&secret)?;
+    Ok(TotpCodeSnapshot {
+        code,
+        seconds_remaining,
+    })
+}
+
+#[tauri::command]
+pub async fn probe_gateways_latency(
+    gateways: Vec<GatewayOption>,
+) -> Result<Vec<GatewayLatencyResult>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::net::{TcpStream, ToSocketAddrs};
+        use std::time::{Duration, Instant};
+
+        let handles: Vec<_> = gateways
+            .into_iter()
+            .take(16)
+            .map(|gw| {
+                std::thread::spawn(move || {
+                    let bare = gw
+                        .host
+                        .trim()
+                        .trim_start_matches("https://")
+                        .trim_start_matches("http://")
+                        .trim_end_matches('/');
+                    let (host_only, port) = match bare.rsplit_once(':') {
+                        Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(443)),
+                        None => (bare.to_string(), 443),
+                    };
+                    let latency_ms = (host_only.as_str(), port)
+                        .to_socket_addrs()
+                        .ok()
+                        .and_then(|mut it| it.next())
+                        .and_then(|addr| {
+                            let start = Instant::now();
+                            TcpStream::connect_timeout(&addr, Duration::from_millis(1200))
+                                .ok()
+                                .map(|_| start.elapsed().as_millis().max(1) as u32)
+                        });
+                    GatewayLatencyResult {
+                        name: gw.name,
+                        host: gw.host,
+                        latency_ms,
+                    }
+                })
+            })
+            .collect();
+
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| format!("Gateway latency probe failed: {e}"))
 }
 
 #[tauri::command]

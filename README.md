@@ -1,5 +1,9 @@
 # GPClient Open
 
+[![CI](https://github.com/mattmurdock0011/GPClient-Open/actions/workflows/ci.yml/badge.svg)](https://github.com/mattmurdock0011/GPClient-Open/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/mattmurdock0011/GPClient-Open)](https://github.com/mattmurdock0011/GPClient-Open/releases/latest)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
+
 Open-source, cross-platform **Desktop & Android** VPN client built with **Rust**, **Tauri v2**, and **React 19 / TypeScript**, supporting **Palo Alto GlobalProtect** (single-SMS auth, SAML/SSO, real HIP reporting, UDP ESP + GPST TLS), **Cisco AnyConnect** (Desktop + native Android CSTP), and **Fortinet FortiGate SSL VPN** (Desktop + native Android PPP-TLS), plus Pulse, Juniper NC, F5, and Array on Desktop.
 
 Designed for connecting cleanly to multiple corporate VPN servers with hardware-backed encrypted credential storage, **built-in RFC 6238 TOTP zero-click 2FA**, favorite pinning & auto-connect on launch, PC ↔ Phone QR profile transfer, encrypted `.gpclient` multi-profile backups, live traffic & latency telemetry, one-click DNS/IPv6 leak diagnostics, native Material 3 mobile UI, and **5-language global auto-locale** (`EN`, `DE`, `ES`, `FR`, `TR` — defaulting globally to English).
@@ -23,8 +27,9 @@ Designed for connecting cleanly to multiple corporate VPN servers with hardware-
 
 ## Features
 
-- **Built-In RFC 6238 TOTP Authenticator (Zero-Click 2FA)** — Optionally store a Base32 secret or `otpauth://` URI per profile in the OS Keychain / hardware `AndroidKeyStore` vault so GPClient Open computes and submits fresh 6-digit TOTP codes automatically on both Desktop and Android (GlobalProtect, AnyConnect, Fortinet).
-- **Favorite Server Pinning, Auto-Connect & Dynamic System Tray (Desktop)** — Pin favorite profiles to the top of both the server list and the 32×32 status-colored tray switcher, enable automatic startup connection (`autoConnectOnLaunch`), real Windows/macOS/Linux login autostart & silent `--minimized` tray launch, native OS notifications, and a configurable global connect/disconnect hotkey (`Ctrl/Cmd+Alt+V`).
+- **Built-In RFC 6238 TOTP Authenticator, QR Scanner & Live Code Widget** — Scan corporate `otpauth://` QR codes from camera or gallery (or paste Base32 secrets) into the OS Keychain / hardware `AndroidKeyStore`, view & copy live 6-digit TOTP codes with a 30s countdown, and enjoy zero-click 2FA auto-submission on Desktop and Android.
+- **Command Palette (`Ctrl/Cmd+K`), Favorite Pinning, Copy VPN IP & Dynamic System Tray** — Search/switch servers or actions from the keyboard, duplicate profiles in one click, copy your VPN IP from the telemetry bar or Desktop tray, pin favorites to the top, enable startup auto-connect, OS login autostart, native notifications, and global hotkeys (`Ctrl/Cmd+Alt+V`).
+- **Allow Local LAN Access & Hostname-Based Split Routes (Desktop + Android)** — Keep local printers, NAS, and LAN devices reachable (`192.168.0.0/16`, `172.16.0.0/12`, `169.254.0.0/16`) on full-tunnel VPNs, and configure per-profile Include/Exclude routes using IPv4 CIDRs or RFC-1123 hostnames (`jira.company.com`) alongside custom DNS.
 - **5-Language Global Auto-Locale (`EN`, `DE`, `ES`, `FR`, `TR`)** — Automatically matches the device/OS locale across English, German, Spanish, French, and Turkish (defaulting worldwide to English), with instant switching in *Settings → General*.
 - **One-Click Connection & DNS/IPv6 Leak Test + Session History** — Inspect public IPv4 exit address, IPv6 exposure, active DNS resolvers, and gateway TCP/443 latency right inside *Diagnostics*, review the last 30 VPN sessions, and export a sanitized `.txt` diagnostics report with credentials/cookies automatically redacted.
 - **Per-Profile Custom Split Routes & Custom DNS (Desktop + Android)** — Configure custom Include CIDRs, Exclude CIDRs, and custom IPv4 DNS servers per profile under *Advanced Options*, applied natively on Android (`VpnService`) and Desktop (validated `vpnc-script` wrapper) and preserved in QR Share and `.gpclient` backups.
@@ -45,7 +50,7 @@ Designed for connecting cleanly to multiple corporate VPN servers with hardware-
   - Share any single profile via QR code or `gpclient://import?...` link with optional **AES-256-GCM 4-digit PIN** password protection (camera scan, gallery image decode, or link paste).
   - Export/restore all profiles in a single passphrase-protected **PBKDF2-SHA256 (200k iterations) + AES-256-GCM** `.gpclient` vault file.
 - **Desktop In-App Updater & Windows OpenConnect Setup Helper**
-  - Live GitHub Releases check in *Settings → About* with one-click download progress, **SHA-256 integrity verification**, and automatic installer launch on Desktop.
+  - Live GitHub Releases check in *Settings → About* with one-click download progress, **strict `SHA256SUMS.txt` cryptographic verification**, and automatic installer launch on Desktop.
   - One-click OpenConnect install helper and live **Rescan** button on Windows.
 - **Multi-Protocol Matrix**
   | Protocol | OpenConnect Flag | Desktop | Android |
@@ -117,7 +122,7 @@ npm install
 npm run tauri dev
 npm run tauri build
 
-# Run Rust unit tests (25 tests: RFC 6238 TOTP, ESP RFC 4303, AnyConnect CSTP, Fortinet PPP-TLS, SAML, HIP/MD5, CIDR/DNS wrapper, diagnostics scrubber, OTP, semver, ConPTY)
+# Run Rust unit tests (26 tests: RFC 6238 TOTP, SHA256SUMS verifier, LAN bypass/hostname routes, ESP RFC 4303, AnyConnect CSTP, Fortinet PPP-TLS, SAML, HIP/MD5, diagnostics scrubber, OTP, semver, ConPTY)
 cd src-tauri && cargo test --lib
 ```
 

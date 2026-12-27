@@ -102,13 +102,20 @@ pub fn generate_totp_at(secret_raw: &str, unix_secs: u64) -> Result<String, Stri
     Ok(format!("{otp:06}"))
 }
 
-/// Generates the current 6-digit RFC 6238 TOTP code using system wall-clock time.
-pub fn generate_totp_now(secret_raw: &str) -> Result<String, String> {
+/// Generates the current 6-digit RFC 6238 TOTP code and remaining validity seconds (1..=30).
+pub fn generate_totp_with_remaining(secret_raw: &str) -> Result<(String, u64), String> {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| format!("System clock error: {e}"))?
         .as_secs();
-    generate_totp_at(secret_raw, secs)
+    let code = generate_totp_at(secret_raw, secs)?;
+    let remaining = 30 - (secs % 30);
+    Ok((code, remaining))
+}
+
+/// Generates the current 6-digit RFC 6238 TOTP code using system wall-clock time.
+pub fn generate_totp_now(secret_raw: &str) -> Result<String, String> {
+    generate_totp_with_remaining(secret_raw).map(|(code, _)| code)
 }
 
 #[cfg(test)]

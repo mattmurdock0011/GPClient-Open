@@ -25,6 +25,17 @@ export interface GatewayOption {
   priority: number | null;
 }
 
+export interface GatewayLatencyResult {
+  name: string;
+  host: string;
+  latencyMs: number | null;
+}
+
+export interface TotpCodeSnapshot {
+  code: string;
+  secondsRemaining: number;
+}
+
 export type LanguageCode = "en" | "de" | "es" | "fr" | "tr";
 export type ThemeMode = "light" | "system" | "dark";
 
@@ -98,6 +109,7 @@ export interface AppSettings {
   trustedWifiAction: "none" | "disconnect" | "auto_connect_untrusted";
   autoReconnectOnWake?: boolean;
   androidKillSwitch?: boolean;
+  allowLan?: boolean;
 
   hipEnabled: boolean;
   hipGenerationMode: "auto" | "custom_script";

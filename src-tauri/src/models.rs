@@ -146,6 +146,8 @@ pub struct AppSettings {
     pub auto_reconnect_on_wake: bool,
     #[serde(default)]
     pub android_kill_switch: bool,
+    #[serde(default)]
+    pub allow_lan: bool,
 
     // Host Profile (HIP)
     pub hip_enabled: bool,
@@ -222,6 +224,7 @@ impl Default for AppSettings {
             trusted_wifi_action: default_wifi_action(),
             auto_reconnect_on_wake: true,
             android_kill_switch: false,
+            allow_lan: false,
 
             hip_enabled: false,
             hip_generation_mode: "auto".to_string(),
@@ -312,6 +315,21 @@ pub struct GatewayOption {
     pub name: String,
     pub host: String,
     pub priority: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayLatencyResult {
+    pub name: String,
+    pub host: String,
+    pub latency_ms: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TotpCodeSnapshot {
+    pub code: String,
+    pub seconds_remaining: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
