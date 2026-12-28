@@ -74,6 +74,7 @@ struct SessionRuntime {
     saw_dns_or_connect_error: bool,
     last_connect_error: Option<String>,
     used_windows_split_hostnames: bool,
+    session_generation: u64,
 
     // Kept in memory only during active handshake (cleared on Connected/Error/Disconnect)
     pending_password: String,
@@ -132,6 +133,7 @@ impl Default for SessionRuntime {
             saw_dns_or_connect_error: false,
             last_connect_error: None,
             used_windows_split_hostnames: false,
+            session_generation: 0,
             pending_password: String::new(),
             session_password: String::new(),
             pending_cert_password: String::new(),
@@ -708,6 +710,7 @@ impl OpenConnectDesktopBackend {
             rt.saw_https_connected = false;
             rt.saw_dns_or_connect_error = false;
             rt.last_connect_error = None;
+            rt.session_generation = rt.session_generation.wrapping_add(1);
 
             rt.pending_password = password.clone();
             rt.session_password = password;
@@ -1268,6 +1271,13 @@ impl OpenConnectDesktopBackend {
             }
         }
 
+        #[cfg(windows)]
+        if !is_partial {
+            if let Some(split_ctx) = parse_split_dns_context_line(line) {
+                self.maybe_spawn_windows_post_connect_split_dns(split_ctx);
+            }
+        }
+
         // 6. Tunnel connected / IP assigned
         if let Some(cap) = ASSIGNED_IP_REGEX.captures(line) {
             if let Some(ip_m) = cap.get(1) {
@@ -1586,6 +1596,7 @@ impl OpenConnectDesktopBackend {
             let connect_error_msg = rt.last_connect_error.take();
             let cleanup_nrpt = rt.used_windows_split_hostnames;
             rt.used_windows_split_hostnames = false;
+            rt.session_generation = rt.session_generation.wrapping_add(1);
             rt.saw_ssl_vpn_prelogin = false;
             rt.saw_gateway_missing = false;
             rt.saw_https_connected = false;
@@ -1654,6 +1665,350 @@ impl OpenConnectDesktopBackend {
             self.emit_session_recorded(entry);
         }
         self.emit_state(snap);
+    }
+
+    #[cfg(windows)]
+    fn maybe_spawn_windows_post_connect_split_dns(self: &Arc<Self>, ctx: SplitDnsContext) {
+        let setup = {
+            let mut rt = self.runtime.lock().unwrap();
+            if rt.user_requested_disconnect
+                || rt.process.is_none()
+                || matches!(
+                    rt.status.state,
+                    VpnState::Disconnected | VpnState::Disconnecting | VpnState::Error
+                )
+            {
+                return;
+            }
+            let prof = rt
+                .original_portal_profile
+                .clone()
+                .or_else(|| rt.active_profile.clone());
+            let Some(profile) = prof else {
+                return;
+            };
+            if !profile.custom_dns.is_empty() {
+                return;
+            }
+            let mut hostnames: Vec<String> = Vec::new();
+            for raw in &profile.custom_include_routes {
+                if parse_valid_ipv4_cidr(raw).is_none() {
+                    if let Some(host) = normalize_route_hostname(raw) {
+                        if !hostnames.contains(&host) {
+                            hostnames.push(host);
+                        }
+                    }
+                }
+            }
+            if hostnames.is_empty() {
+                return;
+            }
+
+            let mut excluded_hosts: Vec<String> = Vec::new();
+            for candidate in [
+                rt.active_profile.as_ref().map(|p| p.server.as_str()),
+                rt.original_portal_profile.as_ref().map(|p| p.server.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(h) = normalize_route_hostname(candidate) {
+                    if !excluded_hosts.contains(&h) {
+                        excluded_hosts.push(h);
+                    }
+                }
+            }
+
+            let mut known_route_ips: std::collections::HashSet<Ipv4Addr> =
+                std::collections::HashSet::new();
+            for route in &rt.status.include_routes {
+                if let Some(ip_str) = route.strip_suffix("/32") {
+                    if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
+                        known_route_ips.insert(ip);
+                    }
+                }
+            }
+
+            rt.used_windows_split_hostnames = true;
+            (rt.session_generation, hostnames, excluded_hosts, known_route_ips)
+        };
+
+        let (generation, hostnames, excluded_hosts, mut known_route_ips) = setup;
+        let backend = Arc::clone(self);
+        std::thread::spawn(move || {
+            use std::collections::HashMap;
+            use std::os::windows::process::CommandExt;
+            use std::process::{Command, Stdio};
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+            let is_still_active = |b: &Arc<OpenConnectDesktopBackend>| -> bool {
+                let rt = b.runtime.lock().unwrap();
+                rt.session_generation == generation
+                    && !rt.user_requested_disconnect
+                    && rt.process.is_some()
+                    && !matches!(
+                        rt.status.state,
+                        VpnState::Disconnected | VpnState::Disconnecting | VpnState::Error
+                    )
+            };
+
+            let sleep_while_active = |b: &Arc<OpenConnectDesktopBackend>, total_ms: u64| -> bool {
+                let mut elapsed = 0u64;
+                while elapsed < total_ms {
+                    if !is_still_active(b) {
+                        return false;
+                    }
+                    let step = (total_ms - elapsed).min(100);
+                    std::thread::sleep(Duration::from_millis(step));
+                    elapsed += step;
+                }
+                is_still_active(b)
+            };
+
+            // Wait briefly for vpnc-script to exit and OpenConnect to enter its main packet loop
+            // so Wintun begins forwarding UDP/53 queries through the tunnel.
+            if !sleep_while_active(&backend, 700) {
+                return;
+            }
+
+            let dns_list = ctx
+                .dns_servers
+                .iter()
+                .map(|ip| ip.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+
+            let mut pending_hosts = hostnames;
+            let mut nrpt_hosts: Vec<String> = Vec::new();
+            let mut last_errors: HashMap<String, String> = HashMap::new();
+
+            for attempt in 0..5usize {
+                if attempt > 0 && !sleep_while_active(&backend, 1200) {
+                    return;
+                }
+                if pending_hosts.is_empty() || !is_still_active(&backend) {
+                    break;
+                }
+
+                let mut still_pending: Vec<String> = Vec::new();
+                for host in pending_hosts {
+                    if !is_still_active(&backend) {
+                        return;
+                    }
+
+                    let mut resolved_ok: Option<(Ipv4Addr, DnsAResponse)> = None;
+                    for &dns_ip in &ctx.dns_servers {
+                        if !is_still_active(&backend) {
+                            return;
+                        }
+                        match query_dns_a_records_udp(
+                            dns_ip,
+                            Some(ctx.vpn_ip),
+                            &host,
+                            Duration::from_secs(2),
+                        ) {
+                            Ok(resp) if !resp.ips.is_empty() => {
+                                resolved_ok = Some((dns_ip, resp));
+                                break;
+                            }
+                            Ok(_) => {
+                                last_errors.insert(
+                                    host.clone(),
+                                    format!("no IPv4 A record returned by {dns_ip}"),
+                                );
+                            }
+                            Err(e) => {
+                                last_errors.insert(host.clone(), e);
+                            }
+                        }
+                    }
+
+                    if let Some((dns_ip, resp)) = resolved_ok {
+                        let ips_str = resp
+                            .ips
+                            .iter()
+                            .map(|ip| ip.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        backend.emit_log(
+                            "INFO",
+                            format!(
+                                "[GPClient Open] Resolved {host} via VPN DNS ({dns_ip}) -> {ips_str}"
+                            ),
+                        );
+
+                        if !nrpt_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
+                            nrpt_hosts.push(host.clone());
+                        }
+                        for cname in &resp.cnames {
+                            if is_valid_route_hostname(cname)
+                                && !excluded_hosts
+                                    .iter()
+                                    .any(|e| e.eq_ignore_ascii_case(cname))
+                                && !nrpt_hosts.iter().any(|h| h.eq_ignore_ascii_case(cname))
+                            {
+                                nrpt_hosts.push(cname.clone());
+                            }
+                        }
+
+                        let mut routes_updated = false;
+                        for ip in resp.ips {
+                            if known_route_ips.contains(&ip) {
+                                continue;
+                            }
+                            if !is_still_active(&backend) {
+                                return;
+                            }
+                            let output = Command::new("route.exe")
+                                .args([
+                                    "add",
+                                    &ip.to_string(),
+                                    "mask",
+                                    "255.255.255.255",
+                                    &ctx.vpn_ip.to_string(),
+                                    "if",
+                                    &ctx.tun_idx.to_string(),
+                                ])
+                                .creation_flags(CREATE_NO_WINDOW)
+                                .stdin(Stdio::null())
+                                .output();
+                            match output {
+                                Ok(out) if out.status.success() => {
+                                    known_route_ips.insert(ip);
+                                    let cidr = format!("{ip}/32");
+                                    backend.emit_log(
+                                        "INFO",
+                                        format!(
+                                            "[GPClient Open] Added VPN split-include route for {host}: {cidr}"
+                                        ),
+                                    );
+                                    let mut rt = backend.runtime.lock().unwrap();
+                                    if rt.session_generation == generation
+                                        && !rt.status.include_routes.contains(&cidr)
+                                    {
+                                        rt.status.include_routes.push(cidr);
+                                        routes_updated = true;
+                                    }
+                                }
+                                Ok(out) => {
+                                    let detail = format!(
+                                        "{} {}",
+                                        String::from_utf8_lossy(&out.stdout).trim(),
+                                        String::from_utf8_lossy(&out.stderr).trim()
+                                    )
+                                    .trim()
+                                    .to_string();
+                                    backend.emit_log(
+                                        "WARN",
+                                        format!(
+                                            "[GPClient Open] Failed to add VPN split-include route {ip}/32 for {host} (exit {:?}): {detail}",
+                                            out.status.code()
+                                        ),
+                                    );
+                                }
+                                Err(e) => {
+                                    backend.emit_log(
+                                        "WARN",
+                                        format!(
+                                            "[GPClient Open] Failed to invoke route.exe for {ip}/32 ({host}): {e}"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+
+                        if routes_updated {
+                            let snap_opt = {
+                                let rt = backend.runtime.lock().unwrap();
+                                if rt.session_generation == generation {
+                                    Some(rt.status.clone())
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(snap) = snap_opt {
+                                backend.emit_state(snap);
+                            }
+                        }
+                    } else {
+                        still_pending.push(host);
+                    }
+                }
+
+                pending_hosts = still_pending;
+            }
+
+            if !is_still_active(&backend) {
+                return;
+            }
+
+            for host in &pending_hosts {
+                let reason = last_errors
+                    .get(host)
+                    .map(|s| s.as_str())
+                    .unwrap_or("DNS query timed out");
+                backend.emit_log(
+                    "WARN",
+                    format!(
+                        "[GPClient Open] Could not resolve {host} via VPN DNS ({dns_list}): {reason}"
+                    ),
+                );
+            }
+
+            if nrpt_hosts.is_empty() {
+                return;
+            }
+
+            let ps_script = build_windows_nrpt_apply_script(&nrpt_hosts, &ctx.dns_servers);
+            let ps_out = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    &ps_script,
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .output();
+
+            // If user disconnected while PowerShell was applying NRPT, immediately clean it up.
+            if !is_still_active(&backend) {
+                spawn_windows_nrpt_cleanup();
+                return;
+            }
+
+            match ps_out {
+                Ok(out) if out.status.success() => {
+                    backend.emit_log(
+                        "INFO",
+                        format!(
+                            "[GPClient Open] Scoped VPN split-DNS active for: {} (DNS: {dns_list})",
+                            nrpt_hosts.join(", ")
+                        ),
+                    );
+                }
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    backend.emit_log(
+                        "WARN",
+                        format!(
+                            "[GPClient Open] Failed to apply scoped Windows NRPT split-DNS rules (exit {:?}): {stderr}",
+                            out.status.code()
+                        ),
+                    );
+                }
+                Err(e) => {
+                    backend.emit_log(
+                        "WARN",
+                        format!(
+                            "[GPClient Open] Failed to invoke PowerShell for scoped Windows NRPT split-DNS rules: {e}"
+                        ),
+                    );
+                }
+            }
+        });
     }
 
     fn maybe_run_post_connect_hook(self: &Arc<Self>, assigned_ip: &str) {
@@ -2148,6 +2503,7 @@ impl OpenConnectDesktopBackend {
             rt.saw_https_connected = false;
             rt.saw_dns_or_connect_error = false;
             rt.last_connect_error = None;
+            rt.session_generation = rt.session_generation.wrapping_add(1);
             rt.pending_password.clear();
             rt.session_password.clear();
             rt.password_sent = true;
@@ -3022,7 +3378,7 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
     }
 
     fn disconnect(&self) -> Result<(), String> {
-        let (sms_tx, gw_tx, saml_tx, proc_opt, snap_opt) = {
+        let (sms_tx, gw_tx, saml_tx, proc_opt, snap_opt, cleanup_nrpt) = {
             let mut rt = self.runtime.lock().unwrap();
             rt.pending_password.clear();
             rt.session_password.clear();
@@ -3032,6 +3388,7 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
             rt.native_auth_active = false;
             rt.telemetry_running = false;
             rt.user_requested_disconnect = true;
+            rt.session_generation = rt.session_generation.wrapping_add(1);
             let sms_tx = rt.native_sms_tx.take();
             let gw_tx = rt.native_gw_tx.take();
             let saml_tx = rt.native_saml_tx.take();
@@ -3043,13 +3400,22 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
             if proc.as_ref().map(|p| p.is_running()).unwrap_or(false) {
                 rt.status.state = VpnState::Disconnecting;
                 rt.status.message = "Disconnecting cleanly...".to_string();
-                (sms_tx, gw_tx, saml_tx, proc, Some(rt.status.clone()))
+                (sms_tx, gw_tx, saml_tx, proc, Some(rt.status.clone()), false)
             } else {
+                let cleanup = rt.used_windows_split_hostnames;
+                rt.used_windows_split_hostnames = false;
                 rt.status.state = VpnState::Disconnected;
                 rt.status.message = "".to_string();
-                (sms_tx, gw_tx, saml_tx, None, Some(rt.status.clone()))
+                (sms_tx, gw_tx, saml_tx, None, Some(rt.status.clone()), cleanup)
             }
         };
+
+        #[cfg(windows)]
+        if cleanup_nrpt {
+            spawn_windows_nrpt_cleanup();
+        }
+        #[cfg(not(windows))]
+        let _ = cleanup_nrpt;
 
         if let Some(tx) = sms_tx {
             let _ = tx.send(None);
@@ -3444,7 +3810,7 @@ fn spawn_windows_nrpt_cleanup() {
                 "-ExecutionPolicy",
                 "Bypass",
                 "-Command",
-                "Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq 'GPClientOpen' } | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue",
+                "Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq 'GPClientOpen' } | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue; Clear-DnsClientCache -ErrorAction SilentlyContinue",
             ])
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
@@ -3452,6 +3818,299 @@ fn spawn_windows_nrpt_cleanup() {
             .stderr(Stdio::null())
             .status();
     });
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitDnsContext {
+    pub tun_idx: u32,
+    pub vpn_ip: Ipv4Addr,
+    pub dns_servers: Vec<Ipv4Addr>,
+}
+
+/// Parses the post-connect split-DNS metadata emitted by `gpclient_vpnc_wrapper.js`:
+/// `[GPClient Open] Split-DNS context: tun=20 ip=10.44.25.236 dns=10.218.128.140,10.207.128.119`
+pub fn parse_split_dns_context_line(line: &str) -> Option<SplitDnsContext> {
+    let marker = "[GPClient Open] Split-DNS context:";
+    let idx = line.find(marker)?;
+    let rest = line[idx + marker.len()..].trim();
+    let mut tun_idx: Option<u32> = None;
+    let mut vpn_ip: Option<Ipv4Addr> = None;
+    let mut dns_servers: Vec<Ipv4Addr> = Vec::new();
+    for tok in rest.split_whitespace() {
+        if let Some(v) = tok.strip_prefix("tun=") {
+            tun_idx = v.trim().parse::<u32>().ok();
+        } else if let Some(v) = tok.strip_prefix("ip=") {
+            vpn_ip = v.trim().parse::<Ipv4Addr>().ok();
+        } else if let Some(v) = tok.strip_prefix("dns=") {
+            for part in v.split(',') {
+                if let Ok(ip) = part.trim().parse::<Ipv4Addr>() {
+                    if !dns_servers.contains(&ip) {
+                        dns_servers.push(ip);
+                    }
+                }
+            }
+        }
+    }
+    let tun = tun_idx?;
+    let ip = vpn_ip?;
+    if dns_servers.is_empty() {
+        return None;
+    }
+    Some(SplitDnsContext {
+        tun_idx: tun,
+        vpn_ip: ip,
+        dns_servers,
+    })
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DnsAResponse {
+    pub ips: Vec<Ipv4Addr>,
+    pub cnames: Vec<String>,
+}
+
+/// Builds an RFC 1035 standard recursive UDP DNS A-record query packet.
+pub fn build_dns_a_query(tx_id: u16, hostname: &str) -> Option<Vec<u8>> {
+    let clean = hostname.trim().trim_end_matches('.');
+    if clean.is_empty() || clean.len() > 253 {
+        return None;
+    }
+    let mut packet = Vec::with_capacity(12 + clean.len() + 6);
+    packet.extend_from_slice(&tx_id.to_be_bytes());
+    packet.extend_from_slice(&[0x01, 0x00]); // Standard query, RD=1
+    packet.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
+    packet.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT = 0
+    packet.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT = 0
+    packet.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT = 0
+    for label in clean.split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 {
+            return None;
+        }
+        packet.push(bytes.len() as u8);
+        packet.extend_from_slice(bytes);
+    }
+    packet.push(0); // Root label
+    packet.extend_from_slice(&1u16.to_be_bytes()); // QTYPE = A (1)
+    packet.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN (1)
+    Some(packet)
+}
+
+fn read_dns_name(packet: &[u8], start: usize) -> Option<(String, usize)> {
+    let mut labels: Vec<String> = Vec::new();
+    let mut pos = start;
+    let mut next_offset: Option<usize> = None;
+    let mut jumps = 0u8;
+
+    loop {
+        if pos >= packet.len() {
+            return None;
+        }
+        let len = packet[pos];
+        if len == 0 {
+            let end = next_offset.unwrap_or(pos + 1);
+            return Some((labels.join("."), end));
+        }
+        if (len & 0xC0) == 0xC0 {
+            if pos + 1 >= packet.len() {
+                return None;
+            }
+            let ptr = (((len & 0x3F) as usize) << 8) | (packet[pos + 1] as usize);
+            if ptr >= packet.len() {
+                return None;
+            }
+            if next_offset.is_none() {
+                next_offset = Some(pos + 2);
+            }
+            jumps += 1;
+            if jumps > 16 {
+                return None;
+            }
+            pos = ptr;
+            continue;
+        }
+        if (len & 0xC0) != 0 {
+            return None;
+        }
+        let label_len = len as usize;
+        pos += 1;
+        if pos + label_len > packet.len() {
+            return None;
+        }
+        let label = std::str::from_utf8(&packet[pos..pos + label_len]).ok()?;
+        labels.push(label.to_ascii_lowercase());
+        pos += label_len;
+    }
+}
+
+/// Parses an RFC 1035 DNS response packet, extracting all IPv4 A records and CNAME targets
+/// from the Answer section while safely following 0xC0 name compression pointers.
+pub fn parse_dns_a_response(packet: &[u8], expected_tx_id: u16) -> Option<DnsAResponse> {
+    if packet.len() < 12 {
+        return None;
+    }
+    let tx_id = u16::from_be_bytes([packet[0], packet[1]]);
+    if tx_id != expected_tx_id {
+        return None;
+    }
+    let flags = u16::from_be_bytes([packet[2], packet[3]]);
+    let is_response = (flags & 0x8000) != 0;
+    let rcode = flags & 0x000F;
+    if !is_response || rcode != 0 {
+        return None;
+    }
+
+    let qdcount = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+    let ancount = u16::from_be_bytes([packet[6], packet[7]]) as usize;
+
+    let mut offset = 12usize;
+    for _ in 0..qdcount {
+        let (_, next) = read_dns_name(packet, offset)?;
+        offset = next;
+        if offset + 4 > packet.len() {
+            return None;
+        }
+        offset += 4;
+    }
+
+    let mut out = DnsAResponse::default();
+    for _ in 0..ancount {
+        let (_, next) = read_dns_name(packet, offset)?;
+        offset = next;
+        if offset + 10 > packet.len() {
+            return None;
+        }
+        let rtype = u16::from_be_bytes([packet[offset], packet[offset + 1]]);
+        let rclass = u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]);
+        let rdlength = u16::from_be_bytes([packet[offset + 8], packet[offset + 9]]) as usize;
+        offset += 10;
+        if offset + rdlength > packet.len() {
+            return None;
+        }
+        let rdata_start = offset;
+        offset += rdlength;
+
+        if rclass == 1 && rtype == 1 && rdlength == 4 {
+            let ip = Ipv4Addr::new(
+                packet[rdata_start],
+                packet[rdata_start + 1],
+                packet[rdata_start + 2],
+                packet[rdata_start + 3],
+            );
+            if !ip.is_unspecified() && !out.ips.contains(&ip) {
+                out.ips.push(ip);
+            }
+        } else if rclass == 1 && rtype == 5 && rdlength > 0 {
+            if let Some((cname, _)) = read_dns_name(packet, rdata_start) {
+                if !cname.is_empty() && !out.cnames.contains(&cname) {
+                    out.cnames.push(cname);
+                }
+            }
+        }
+    }
+
+    Some(out)
+}
+
+#[cfg(windows)]
+fn query_dns_a_records_udp(
+    dns_server: Ipv4Addr,
+    bind_ip: Option<Ipv4Addr>,
+    hostname: &str,
+    timeout: Duration,
+) -> Result<DnsAResponse, String> {
+    use std::net::{IpAddr, SocketAddr, UdpSocket};
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    static TX_COUNTER: AtomicU16 = AtomicU16::new(1);
+    let seed = (SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u16)
+        .unwrap_or(0))
+        ^ TX_COUNTER.fetch_add(1, Ordering::Relaxed).wrapping_mul(257);
+    let tx_id = if seed == 0 { 0x4750 } else { seed };
+
+    let query = build_dns_a_query(tx_id, hostname)
+        .ok_or_else(|| format!("invalid DNS query hostname: {hostname}"))?;
+
+    let socket = bind_ip
+        .and_then(|ip| UdpSocket::bind(SocketAddr::from((ip, 0))).ok())
+        .or_else(|| UdpSocket::bind("0.0.0.0:0").ok())
+        .ok_or_else(|| "failed to bind UDP socket for VPN DNS query".to_string())?;
+
+    socket
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| format!("failed to set UDP write timeout: {e}"))?;
+    let target = SocketAddr::from((dns_server, 53));
+    socket
+        .send_to(&query, target)
+        .map_err(|e| format!("UDP send to {dns_server}:53 failed: {e}"))?;
+
+    let deadline = Instant::now() + timeout;
+    let mut buf = [0u8; 1500];
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(format!("timed out querying {dns_server}:53 for {hostname}"));
+        }
+        let _ = socket.set_read_timeout(Some(deadline.saturating_duration_since(now)));
+        match socket.recv_from(&mut buf) {
+            Ok((len, src)) => {
+                if src.ip() != IpAddr::V4(dns_server) || len < 12 {
+                    continue;
+                }
+                let resp_tx = u16::from_be_bytes([buf[0], buf[1]]);
+                if resp_tx != tx_id {
+                    continue;
+                }
+                let flags = u16::from_be_bytes([buf[2], buf[3]]);
+                if (flags & 0x8000) == 0 {
+                    continue;
+                }
+                let rcode = flags & 0x000F;
+                if rcode != 0 {
+                    return Err(format!(
+                        "DNS server {dns_server} returned RCODE {rcode} for {hostname}"
+                    ));
+                }
+                return parse_dns_a_response(&buf[..len], tx_id).ok_or_else(|| {
+                    format!("malformed DNS response from {dns_server} for {hostname}")
+                });
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                return Err(format!("timed out querying {dns_server}:53 for {hostname}"));
+            }
+            Err(e) => {
+                return Err(format!("UDP recv from {dns_server}:53 failed: {e}"));
+            }
+        }
+    }
+}
+
+/// Builds a PowerShell command that replaces GPClientOpen-owned Windows NRPT rules
+/// with exact-FQDN rules scoped exclusively to `hosts` using `dns_servers`, then flushes DNS cache.
+pub fn build_windows_nrpt_apply_script(hosts: &[String], dns_servers: &[Ipv4Addr]) -> String {
+    let dns_arr = dns_servers
+        .iter()
+        .map(|ip| format!("'{ip}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut cmds = vec![
+        "$ErrorActionPreference = 'Stop'".to_string(),
+        "Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq 'GPClientOpen' } | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue".to_string(),
+    ];
+    for host in hosts {
+        if is_valid_route_hostname(host) && !dns_arr.is_empty() {
+            cmds.push(format!(
+                "Add-DnsClientNrptRule -Namespace '{host}' -NameServers @({dns_arr}) -Comment 'GPClientOpen' | Out-Null"
+            ));
+        }
+    }
+    cmds.push("Clear-DnsClientCache -ErrorAction SilentlyContinue".to_string());
+    cmds.join("; ")
 }
 
 fn escape_js_string(raw: &str) -> String {
@@ -3575,44 +4234,10 @@ function __gpRunCmd(cmd) {{\r\n\
     while (ex.Status === 0) {{ WScript.Sleep(20); }}\r\n\
     return {{ code: ex.ExitCode, out: out }};\r\n\
 }}\r\n\
-function __gpResolveViaDns(host, dnsIp) {{\r\n\
-    var res = __gpRunCmd(\"nslookup -timeout=2 -retry=1 -type=A \" + host + \" \" + dnsIp);\r\n\
-    var lines = (res.out || \"\").split(/\\r?\\n/);\r\n\
-    var inAnswer = false;\r\n\
-    var ips = [];\r\n\
-    var seen = {{}};\r\n\
-    for (var i = 0; i < lines.length; i++) {{\r\n\
-        var line = lines[i];\r\n\
-        if (!inAnswer) {{\r\n\
-            if (/^\\s*(?:Name|Nom|Nombre|Ad)\\s*:/i.test(line)) {{ inAnswer = true; }}\r\n\
-            continue;\r\n\
-        }}\r\n\
-        var matches = line.match(/\\b\\d{{1,3}}\\.\\d{{1,3}}\\.\\d{{1,3}}\\.\\d{{1,3}}\\b/g);\r\n\
-        if (matches) {{\r\n\
-            for (var j = 0; j < matches.length; j++) {{\r\n\
-                var ip = matches[j];\r\n\
-                if (ip !== dnsIp && !seen[ip]) {{ seen[ip] = true; ips.push(ip); }}\r\n\
-            }}\r\n\
-        }}\r\n\
-    }}\r\n\
-    return ips;\r\n\
-}}\r\n\
 function __gpCleanupNrpt() {{\r\n\
-    __gpRunCmd(\"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \\\"Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object {{ $_.Comment -eq 'GPClientOpen' }} | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue\\\"\");\r\n\
-}}\r\n\
-function __gpApplyNrpt(hosts, dnsIps) {{\r\n\
-    if (hosts.length === 0 || dnsIps.length === 0) return;\r\n\
-    var dnsArr = [];\r\n\
-    for (var i = 0; i < dnsIps.length; i++) {{ dnsArr.push(\"'\" + dnsIps[i] + \"'\"); }}\r\n\
-    var cmds = [\"Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object {{ $_.Comment -eq 'GPClientOpen' }} | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue\"];\r\n\
-    for (var k = 0; k < hosts.length; k++) {{\r\n\
-        cmds.push(\"Add-DnsClientNrptRule -Namespace '\" + hosts[k] + \"' -NameServers @(\" + dnsArr.join(\",\") + \") -Comment 'GPClientOpen' -ErrorAction SilentlyContinue | Out-Null\");\r\n\
-    }}\r\n\
-    __gpRunCmd('powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"' + cmds.join('; ') + '\"');\r\n\
-    __gpRunCmd(\"ipconfig /flushdns\");\r\n\
+    __gpRunCmd(\"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \\\"Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object {{ $_.Comment -eq 'GPClientOpen' }} | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue; Clear-DnsClientCache -ErrorAction SilentlyContinue\\\"\");\r\n\
 }}\r\n\
 var __gpOrigDnsList = __gpParseIpv4List(__gpOrigDns);\r\n\
-var __gpPreResolvedIps = {{}};\r\n\
 if (__gpHasCustomInc) {{\r\n\
     var __gpFinalInc = [];\r\n\
     var __gpIncSeen = {{}};\r\n\
@@ -3622,7 +4247,6 @@ if (__gpHasCustomInc) {{\r\n\
         if (!__gpIncSeen[key]) {{\r\n\
             __gpIncSeen[key] = true;\r\n\
             __gpFinalInc.push(row);\r\n\
-            if (row[2] === \"32\") {{ __gpPreResolvedIps[row[0]] = true; }}\r\n\
         }}\r\n\
     }}\r\n\
     if (__gpCustomDns.length === 0 && __gpIncHosts.length > 0 && __gpOrigDnsList.length > 0) {{\r\n\
@@ -3685,35 +4309,7 @@ while (__gpChild.Status === 0 || !__gpChild.StdOut.AtEndOfStream || !__gpChild.S
 }}\r\n\
 var __gpExitCode = __gpChild.ExitCode;\r\n\
 if (__gpReason === \"connect\" && __gpExitCode === 0 && __gpHasCustomInc && __gpCustomDns.length === 0 && __gpIncHosts.length > 0 && __gpOrigDnsList.length > 0) {{\r\n\
-    WScript.Sleep(250);\r\n\
-    var __gpGw = __gpTrim(__gpEnv(\"INTERNAL_IP4_ADDRESS\"));\r\n\
-    var __gpTun = __gpTrim(__gpEnv(\"TUNIDX\"));\r\n\
-    var __gpNrptHosts = [];\r\n\
-    var __gpAddedIps = {{}};\r\n\
-    for (var hi = 0; hi < __gpIncHosts.length; hi++) {{\r\n\
-        var h = __gpIncHosts[hi];\r\n\
-        var resolved = [];\r\n\
-        for (var dj = 0; dj < __gpOrigDnsList.length && resolved.length === 0; dj++) {{\r\n\
-            resolved = __gpResolveViaDns(h, __gpOrigDnsList[dj]);\r\n\
-        }}\r\n\
-        var hostNeedsNrpt = false;\r\n\
-        for (var ri = 0; ri < resolved.length; ri++) {{\r\n\
-            var rip = resolved[ri];\r\n\
-            if (!__gpPreResolvedIps[rip]) {{\r\n\
-                hostNeedsNrpt = true;\r\n\
-                if (!__gpAddedIps[rip] && __gpGw && __gpTun) {{\r\n\
-                    __gpAddedIps[rip] = true;\r\n\
-                    __gpRunCmd(\"route add \" + rip + \" mask 255.255.255.255 \" + __gpGw + \" if \" + __gpTun);\r\n\
-                    WScript.Echo(\"Configured Legacy IP split-include route: \" + rip + \"/32\");\r\n\
-                }}\r\n\
-            }}\r\n\
-        }}\r\n\
-        if (hostNeedsNrpt) {{ __gpNrptHosts.push(h); }}\r\n\
-    }}\r\n\
-    if (__gpNrptHosts.length > 0) {{\r\n\
-        __gpApplyNrpt(__gpNrptHosts, __gpOrigDnsList);\r\n\
-        WScript.Echo(\"[GPClient Open] Scoped VPN split-DNS active for: \" + __gpNrptHosts.join(\", \"));\r\n\
-    }}\r\n\
+    WScript.Echo(\"[GPClient Open] Split-DNS context: tun=\" + __gpTrim(__gpEnv(\"TUNIDX\")) + \" ip=\" + __gpTrim(__gpEnv(\"INTERNAL_IP4_ADDRESS\")) + \" dns=\" + __gpOrigDnsList.join(\",\"));\r\n\
 }} else if (__gpReason === \"disconnect\" && __gpHasCustomInc && __gpCustomDns.length === 0 && __gpIncHosts.length > 0) {{\r\n\
     __gpCleanupNrpt();\r\n\
     __gpRunCmd(\"ipconfig /flushdns\");\r\n\
@@ -4341,7 +4937,9 @@ mod tests {
         .expect("internal-only hostname must still generate Windows split-include wrapper");
         assert!(host_js.contains("var __gpHasCustomInc = true;"));
         assert!(host_js.contains("var __gpIncHosts = [\"internal-only.gpclient-test.invalid\"];"));
-        assert!(host_js.contains("Add-DnsClientNrptRule"));
+        assert!(host_js.contains("Split-DNS context:"));
+        assert!(host_js.contains("Remove-DnsClientNrptRule"));
+        assert!(!host_js.contains("nslookup"));
 
         #[cfg(windows)]
         {
@@ -4365,7 +4963,9 @@ mod tests {
             std::fs::write(&tmp_wrap, live_js).expect("write wrapper script");
             let out = std::process::Command::new("cscript.exe")
                 .args(["//nologo", &tmp_wrap.to_string_lossy()])
-                .env("reason", "pre-init")
+                .env("reason", "connect")
+                .env("TUNIDX", "20")
+                .env("INTERNAL_IP4_ADDRESS", "10.44.25.236")
                 .env("INTERNAL_IP4_DNS", "10.218.128.140 10.207.128.119")
                 .output()
                 .expect("run cscript.exe");
@@ -4380,6 +4980,19 @@ mod tests {
             assert!(
                 stdout.contains("INC=2 DNS= ADDR0=10.218.128.140"),
                 "unexpected wrapper env passed to base script: {stdout}"
+            );
+            let parsed_ctx = stdout
+                .lines()
+                .find_map(parse_split_dns_context_line)
+                .expect("wrapper must emit parseable Split-DNS context line on reason=connect");
+            assert_eq!(parsed_ctx.tun_idx, 20);
+            assert_eq!(parsed_ctx.vpn_ip, Ipv4Addr::new(10, 44, 25, 236));
+            assert_eq!(
+                parsed_ctx.dns_servers,
+                vec![
+                    Ipv4Addr::new(10, 218, 128, 140),
+                    Ipv4Addr::new(10, 207, 128, 119)
+                ]
             );
 
             // Also verify allow_lan-only mode appends to server-pushed CISCO_SPLIT_EXC and preserves VPN DNS
@@ -4589,5 +5202,125 @@ mod tests {
         assert!(!is_openconnect_https_established(
             "post https://istvpn.rnsmed.com/ssl-vpn/prelogin.esp?tmp=tmp"
         ));
+    }
+
+    #[test]
+    fn parses_split_dns_context_and_rfc1035_dns_packets() {
+        // Parse clean line and line concatenated with cscript copyright banner
+        let ctx = parse_split_dns_context_line(
+            "Telif Hakkı (C) Microsoft Corporation.[GPClient Open] Split-DNS context: tun=20 ip=10.44.25.236 dns=10.218.128.140,10.207.128.119",
+        )
+        .expect("should parse prefixed Split-DNS context line");
+        assert_eq!(ctx.tun_idx, 20);
+        assert_eq!(ctx.vpn_ip, Ipv4Addr::new(10, 44, 25, 236));
+        assert_eq!(
+            ctx.dns_servers,
+            vec![
+                Ipv4Addr::new(10, 218, 128, 140),
+                Ipv4Addr::new(10, 207, 128, 119),
+            ]
+        );
+        assert!(parse_split_dns_context_line("[GPClient Open] Split-DNS context: tun=20 ip=10.44.25.236 dns=").is_none());
+
+        // Build standard RFC 1035 A query
+        let query = build_dns_a_query(0x1234, "jira.turkcell.com.tr").expect("valid query");
+        assert_eq!(&query[0..6], &[0x12, 0x34, 0x01, 0x00, 0x00, 0x01]);
+        assert_eq!(&query[query.len() - 4..], &[0x00, 0x01, 0x00, 0x01]);
+        assert!(build_dns_a_query(1, "").is_none());
+
+        // Build synthetic DNS response: Question jira.turkcell.com.tr
+        // Answer 1: CNAME -> jira-int.turkcell.com.tr (using 0xC0 pointer to "turkcell.com.tr" at offset 17)
+        // Answer 2: A -> 10.200.14.25
+        // Answer 3: A -> 10.200.14.26
+        // Answer 4: A -> 0.0.0.0 (ignored)
+        // Answer 5: A -> 10.200.14.25 (duplicate, deduplicated)
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&0x1234u16.to_be_bytes()); // tx_id
+        resp.extend_from_slice(&[0x81, 0x80]); // QR=1, RD=1, RA=1, RCODE=0
+        resp.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+        resp.extend_from_slice(&5u16.to_be_bytes()); // ANCOUNT=5
+        resp.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT=0
+        resp.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT=0
+        // Question at offset 12: 4 "jira" (12..17), 8 "turkcell" (17..26), 3 "com" (26..30), 2 "tr" (30..33), 0 (33)
+        resp.extend_from_slice(&[4]);
+        resp.extend_from_slice(b"jira");
+        let turkcell_offset = resp.len();
+        assert_eq!(turkcell_offset, 17);
+        resp.extend_from_slice(&[8]);
+        resp.extend_from_slice(b"turkcell");
+        resp.extend_from_slice(&[3]);
+        resp.extend_from_slice(b"com");
+        resp.extend_from_slice(&[2]);
+        resp.extend_from_slice(b"tr");
+        resp.push(0);
+        resp.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // QTYPE=A, QCLASS=IN
+
+        // Answer 1: CNAME with compressed owner name (0xC0 0x0C) and compressed RDATA ("jira-int" + 0xC0 0x11)
+        resp.extend_from_slice(&[0xC0, 0x0C]);
+        resp.extend_from_slice(&[0x00, 0x05, 0x00, 0x01]); // TYPE=CNAME, CLASS=IN
+        resp.extend_from_slice(&60u32.to_be_bytes()); // TTL
+        let cname_rdata: Vec<u8> = [
+            &[8u8][..],
+            b"jira-int",
+            &[0xC0, turkcell_offset as u8],
+        ]
+        .concat();
+        resp.extend_from_slice(&(cname_rdata.len() as u16).to_be_bytes());
+        let cname_target_offset = resp.len();
+        resp.extend_from_slice(&cname_rdata);
+
+        // Answers 2..5: A records pointing to CNAME target
+        for ip in [
+            [10u8, 200, 14, 25],
+            [10, 200, 14, 26],
+            [0, 0, 0, 0],
+            [10, 200, 14, 25],
+        ] {
+            resp.extend_from_slice(&[0xC0, cname_target_offset as u8]);
+            resp.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // TYPE=A, CLASS=IN
+            resp.extend_from_slice(&60u32.to_be_bytes()); // TTL
+            resp.extend_from_slice(&4u16.to_be_bytes()); // RDLENGTH=4
+            resp.extend_from_slice(&ip);
+        }
+
+        let parsed = parse_dns_a_response(&resp, 0x1234).expect("valid DNS A+CNAME response");
+        assert_eq!(
+            parsed.ips,
+            vec![
+                Ipv4Addr::new(10, 200, 14, 25),
+                Ipv4Addr::new(10, 200, 14, 26),
+            ]
+        );
+        assert_eq!(parsed.cnames, vec!["jira-int.turkcell.com.tr".to_string()]);
+
+        // Reject mismatched tx_id and non-zero RCODE (NXDOMAIN)
+        assert!(parse_dns_a_response(&resp, 0x9999).is_none());
+        let mut nxdomain = resp.clone();
+        nxdomain[3] = 0x83; // RCODE=3
+        assert!(parse_dns_a_response(&nxdomain, 0x1234).is_none());
+
+        // Guard against compression pointer loops
+        let mut loop_pkt = vec![
+            0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01,
+        ];
+        assert!(parse_dns_a_response(&loop_pkt, 0x1234).is_none());
+        loop_pkt.clear();
+
+        // Verify NRPT PowerShell script safely scopes only valid hostnames and flushes DNS cache
+        let ps = build_windows_nrpt_apply_script(
+            &[
+                "jira.turkcell.com.tr".to_string(),
+                "bad;calc.exe".to_string(),
+            ],
+            &[
+                Ipv4Addr::new(10, 218, 128, 140),
+                Ipv4Addr::new(10, 207, 128, 119),
+            ],
+        );
+        assert!(ps.contains("Remove-DnsClientNrptRule"));
+        assert!(ps.contains("Add-DnsClientNrptRule -Namespace 'jira.turkcell.com.tr' -NameServers @('10.218.128.140','10.207.128.119') -Comment 'GPClientOpen'"));
+        assert!(ps.contains("Clear-DnsClientCache"));
+        assert!(!ps.contains("calc.exe"));
     }
 }
