@@ -186,7 +186,7 @@ npm run tauri build
 # Typecheck & bundle frontend
 npm run build
 
-# Run Rust checks & all 48 unit tests
+# Run Rust checks & all 49 unit tests
 cd src-tauri
 cargo check --all-targets
 cargo test --lib
