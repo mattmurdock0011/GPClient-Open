@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.8.2 (2026-12-28) — DNS / Connection Diagnostics, Portal Fallback & Windows UTF-8 ConPTY Fix
+
+### Fixed
+- **Direct Gateway Portal Fallback Guard & OpenConnect Error Reporting (`openconnect.rs`):** Tracked real HTTPS establishment and DNS/transport errors (`getaddrinfo failed`, `Failed to open HTTPS connection`, TLS/proxy failures) so Direct Gateway mode no longer falsely falls back to Portal mode on DNS or network errors, and surfaced the concrete failure reason directly in the UI error card.
+- **URL-Safe TLS Detection & Clear HTTP Root Causes (`gp_auth.rs`, `gpst_android.rs`, `commands.rs`):** Fixed `is_tls_or_cert_error` to inspect only `std::error::Error::source()` (fixing false positives where `/ssl-vpn/prelogin.esp` matched `"ssl"` on every gateway network error), added locale-independent Windows Schannel HRESULT (`CERT_E_*`, `SEC_E_*`) and WinSock DNS (`11001–11004`) detection, replaced mobile `FallbackToOpenConnect` TLS prompts with direct certificate guidance, and formatted `reqwest` errors cleanly across Desktop and all 7 Android protocol engines without leaking raw URL query strings.
+- **Windows 11 UTF-8 Beta (`ACP=65001`) ConPTY Fallback (`conpty_win.rs`):** Resolved the user locale's ANSI code page via `GetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_IDEFAULTANSICODEPAGE)` whenever `GetACP() == CP_UTF8`, eliminating `U+FFFD` replacement characters for non-UTF-8 MinGW/MSVCRT output on UTF-8-enabled Windows 11 systems.
+
 ## v1.8.1 (2026-12-27) — Windows ConPTY Encoding & Session Expiry Formatting Fix
 
 ### Fixed
