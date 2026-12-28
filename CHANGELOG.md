@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.8.4 (2026-12-28) — Zero-Setup OpenConnect Auto-Detection & Live Rescan Fix
+
+### Fixed
+- **Fresh-PC OpenConnect Discovery & Silent Verification (`models.rs`, `commands.rs`, `storage.rs`, `openconnect.rs`):** Fixed `refresh_environment`, `get_initial_state`, `connect_vpn`, and `load_store` so stale or bare `"openconnect.exe"` paths left over from first launch are re-discovered across standard Windows install directories (`Program Files`, `ProgramW6432`, `Program Files (x86)`, `OpenConnect-GUI`, `%LOCALAPPDATA%\Programs`, Scoop, WinGet, MSYS2), Windows Registry (`App Paths`, `SOFTWARE\OpenConnect`), package-manager shims (`chocolatey\bin`), and fresh Machine + User Registry `PATH` (without restarting the app). Verifies `--version` silently (`CREATE_NO_WINDOW`), persists the resolved absolute path to `config.json`, emits `vpn://store`, locates `choco.exe` directly in the setup helper, and expands `resolve_default_vpnc_script()` across standard OpenConnect/OpenConnect-GUI folders.
+- **Automatic Post-Install Detection & Manual Browse (`App.tsx`, `SettingsView.tsx`):** Automatically re-scans OpenConnect when returning focus to GPClient Open and polls every 3 seconds while setup is active until detected, plus adds a one-click **Browse** action next to the OpenConnect binary path in *Settings → Diagnostics*.
+
 ## v1.8.3 (2026-12-28) — Windows Custom Split-Include Routes (`.js` Wrapper) & Scoped Split-DNS Fix
 
 ### Fixed
