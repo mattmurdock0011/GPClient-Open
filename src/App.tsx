@@ -232,6 +232,47 @@ export function App() {
     return () => mq.removeEventListener("change", onMedia);
   }, [store?.settings.theme]);
 
+  // Auto-detect OpenConnect when returning from installer or while setup is in progress
+  useEffect(() => {
+    if (
+      !envInfo ||
+      envInfo.openconnectAvailable ||
+      envInfo.os === "android" ||
+      envInfo.os === "ios"
+    ) {
+      return;
+    }
+    let cancelled = false;
+    let inFlight = false;
+    const rescan = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      try {
+        const info = await vpnApi.refreshEnvironment();
+        if (!cancelled) {
+          setEnvInfo(info);
+          if (info.openconnectAvailable) {
+            setSetupHint(null);
+          }
+        }
+      } catch {
+        // ignore transient probe errors while installer runs
+      } finally {
+        inFlight = false;
+      }
+    };
+    const onFocus = () => {
+      void rescan();
+    };
+    window.addEventListener("focus", onFocus);
+    const timer = setupHint ? window.setInterval(() => void rescan(), 3000) : null;
+    return () => {
+      cancelled = true;
+      window.removeEventListener("focus", onFocus);
+      if (timer !== null) window.clearInterval(timer);
+    };
+  }, [envInfo?.openconnectAvailable, envInfo?.os, setupHint]);
+
   useEffect(() => {
     if (store?.settings.language) {
       document.documentElement.lang = store.settings.language;
@@ -400,6 +441,13 @@ export function App() {
     setEnvInfo(info);
     if (info.openconnectAvailable) {
       setSetupHint(null);
+      if (info.openconnectPath) {
+        setStore((prev) =>
+          prev && prev.settings.openconnectPath !== info.openconnectPath
+            ? { ...prev, settings: { ...prev.settings, openconnectPath: info.openconnectPath } }
+            : prev
+        );
+      }
     }
   };
 

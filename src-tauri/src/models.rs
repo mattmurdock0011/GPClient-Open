@@ -615,44 +615,487 @@ pub fn detect_system_language() -> String {
     }
 }
 
-pub fn resolve_openconnect_binary() -> String {
-    #[cfg(windows)]
-    {
-        let candidates = [
-            r"C:\Program Files\OpenConnect\openconnect.exe",
-            r"C:\Program Files (x86)\OpenConnect\openconnect.exe",
-        ];
-        for c in candidates {
-            if std::path::Path::new(c).exists() {
-                return c.to_string();
+#[cfg(windows)]
+fn expand_windows_env_vars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let Some(rel_end) = raw[i + 1..].find('%') {
+                let name = &raw[i + 1..i + 1 + rel_end];
+                if !name.is_empty() && !name.contains(['\\', '/', ';', ' ']) {
+                    if let Ok(val) = std::env::var(name) {
+                        out.push_str(&val);
+                        i += rel_end + 2;
+                        continue;
+                    }
+                }
             }
         }
-        "openconnect.exe".to_string()
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+#[cfg(windows)]
+fn query_windows_reg_value(key: &str, value_name: Option<&str>) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let mut cmd = Command::new("reg.exe");
+    cmd.arg("query").arg(key);
+    match value_name {
+        Some(v) => {
+            cmd.arg("/v").arg(v);
+        }
+        None => {
+            cmd.arg("/ve");
+        }
+    }
+    let out = cmd.creation_flags(CREATE_NO_WINDOW).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        for reg_type in ["REG_EXPAND_SZ", "REG_SZ"] {
+            if let Some((_, val)) = line.split_once(reg_type) {
+                let cleaned = val.trim();
+                if !cleaned.is_empty() {
+                    return Some(cleaned.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn read_windows_registry_path_dirs() -> Vec<String> {
+    let mut dirs = Vec::new();
+    for key in [
+        r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        r"HKCU\Environment",
+    ] {
+        if let Some(raw_path) = query_windows_reg_value(key, Some("Path")) {
+            let expanded = expand_windows_env_vars(&raw_path);
+            for part in expanded.split(';') {
+                let clean = part.trim().trim_matches('"');
+                if !clean.is_empty() {
+                    dirs.push(clean.to_string());
+                }
+            }
+        }
+    }
+    dirs
+}
+
+#[cfg(windows)]
+fn read_windows_registry_openconnect_candidates() -> Vec<String> {
+    let mut out = Vec::new();
+    for key in [
+        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\openconnect.exe",
+        r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\openconnect.exe",
+    ] {
+        if let Some(raw) = query_windows_reg_value(key, None) {
+            let clean = expand_windows_env_vars(raw.trim().trim_matches('"'));
+            if !clean.is_empty() {
+                out.push(clean);
+            }
+        }
+        if let Some(raw_dir) = query_windows_reg_value(key, Some("Path")) {
+            for part in expand_windows_env_vars(&raw_dir).split(';') {
+                let dir = part.trim().trim_matches('"');
+                if !dir.is_empty() {
+                    out.push(
+                        std::path::Path::new(dir)
+                            .join("openconnect.exe")
+                            .to_string_lossy()
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+    for key in [
+        r"HKLM\SOFTWARE\OpenConnect",
+        r"HKLM\SOFTWARE\WOW6432Node\OpenConnect",
+        r"HKCU\SOFTWARE\OpenConnect",
+    ] {
+        for val_name in ["InstallDir", "InstallLocation", "Path", ""] {
+            let vn = if val_name.is_empty() { None } else { Some(val_name) };
+            if let Some(raw) = query_windows_reg_value(key, vn) {
+                let clean = expand_windows_env_vars(raw.trim().trim_matches('"'));
+                let p = std::path::Path::new(&clean);
+                if p.is_file() {
+                    out.push(clean);
+                } else if !clean.is_empty() {
+                    out.push(p.join("openconnect.exe").to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn push_unique_candidate(list: &mut Vec<String>, candidate: String) {
+    let trimmed = candidate.trim().trim_matches('"').to_string();
+    if trimmed.is_empty() {
+        return;
+    }
+    let already = if cfg!(windows) {
+        list.iter().any(|existing| existing.eq_ignore_ascii_case(&trimmed))
+    } else {
+        list.iter().any(|existing| existing == &trimmed)
+    };
+    if !already {
+        list.push(trimmed);
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn collect_openconnect_candidates(configured: Option<&str>) -> Vec<String> {
+    let mut candidates = Vec::new();
+    let bin_name = if cfg!(windows) { "openconnect.exe" } else { "openconnect" };
+
+    // 1. User-configured path (file or directory containing openconnect)
+    if let Some(raw) = configured {
+        let clean = raw.trim().trim_matches('"');
+        let has_sep = clean.contains('\\') || clean.contains('/') || clean.contains(':');
+        if !clean.is_empty() && has_sep {
+            let p = std::path::Path::new(clean);
+            if p.is_dir() {
+                push_unique_candidate(&mut candidates, p.join(bin_name).to_string_lossy().to_string());
+            } else {
+                push_unique_candidate(&mut candidates, clean.to_string());
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        // 2. Real installation directories first (preferred over shims because vpnc-script-win.js sits alongside)
+        let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
+        let pf_w64 = std::env::var("ProgramW6432").unwrap_or_else(|_| pf.clone());
+        let pf_x86 =
+            std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".to_string());
+        let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let user_profile = std::env::var("USERPROFILE").unwrap_or_default();
+        let sys_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+        let choco_root =
+            std::env::var("ChocolateyInstall").unwrap_or_else(|_| r"C:\ProgramData\chocolatey".to_string());
+
+        for base in [
+            format!(r"{pf}\OpenConnect\{bin_name}"),
+            format!(r"{pf_w64}\OpenConnect\{bin_name}"),
+            format!(r"{pf_x86}\OpenConnect\{bin_name}"),
+            r"C:\Program Files\OpenConnect\openconnect.exe".to_string(),
+            r"C:\Program Files (x86)\OpenConnect\openconnect.exe".to_string(),
+            format!(r"{pf}\OpenConnect-GUI\{bin_name}"),
+            format!(r"{pf_w64}\OpenConnect-GUI\{bin_name}"),
+            format!(r"{pf_x86}\OpenConnect-GUI\{bin_name}"),
+            format!(r"{sys_drive}\OpenConnect\{bin_name}"),
+        ] {
+            push_unique_candidate(&mut candidates, base);
+        }
+
+        if !local_app.is_empty() {
+            push_unique_candidate(&mut candidates, format!(r"{local_app}\Programs\OpenConnect\{bin_name}"));
+            push_unique_candidate(
+                &mut candidates,
+                format!(r"{local_app}\Programs\OpenConnect-GUI\{bin_name}"),
+            );
+        }
+
+        if !user_profile.is_empty() {
+            push_unique_candidate(
+                &mut candidates,
+                format!(r"{user_profile}\scoop\apps\openconnect\current\{bin_name}"),
+            );
+        }
+
+        // Shallow scan of WinGet Packages directory for OpenConnect packages
+        if !local_app.is_empty() {
+            let winget_pkgs = std::path::Path::new(&local_app)
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Packages");
+            if let Ok(entries) = std::fs::read_dir(&winget_pkgs) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if !name.contains("openconnect") {
+                        continue;
+                    }
+                    let root = entry.path();
+                    push_unique_candidate(&mut candidates, root.join(bin_name).to_string_lossy().to_string());
+                    if let Ok(sub) = std::fs::read_dir(&root) {
+                        for s in sub.flatten() {
+                            if s.path().is_dir() {
+                                push_unique_candidate(
+                                    &mut candidates,
+                                    s.path().join(bin_name).to_string_lossy().to_string(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for msys in [
+            r"C:\msys64\mingw64\bin\openconnect.exe",
+            r"C:\msys64\ucrt64\bin\openconnect.exe",
+            r"C:\msys64\clang64\bin\openconnect.exe",
+            r"C:\msys64\usr\bin\openconnect.exe",
+        ] {
+            push_unique_candidate(&mut candidates, msys.to_string());
+        }
+
+        // 3. Windows Registry App Paths / OpenConnect install keys
+        for reg_cand in read_windows_registry_openconnect_candidates() {
+            push_unique_candidate(&mut candidates, reg_cand);
+        }
+
+        // 4. Package manager shims (Chocolatey, Scoop, WinGet)
+        push_unique_candidate(&mut candidates, format!(r"{choco_root}\bin\{bin_name}"));
+        push_unique_candidate(&mut candidates, r"C:\ProgramData\chocolatey\bin\openconnect.exe".to_string());
+        if !user_profile.is_empty() {
+            push_unique_candidate(&mut candidates, format!(r"{user_profile}\scoop\shims\{bin_name}"));
+        }
+        if !local_app.is_empty() {
+            push_unique_candidate(
+                &mut candidates,
+                format!(r"{local_app}\Microsoft\WinGet\Links\{bin_name}"),
+            );
+        }
+
+        // 5. Fresh Machine + User PATH from Windows Registry (catches installs done while app is running!)
+        for dir in read_windows_registry_path_dirs() {
+            push_unique_candidate(
+                &mut candidates,
+                std::path::Path::new(&dir)
+                    .join(bin_name)
+                    .to_string_lossy()
+                    .to_string(),
+            );
+        }
+
+        // 6. Current process PATH
+        if let Ok(proc_path) = std::env::var("PATH") {
+            for dir in proc_path.split(';') {
+                let clean = dir.trim().trim_matches('"');
+                if !clean.is_empty() {
+                    push_unique_candidate(
+                        &mut candidates,
+                        std::path::Path::new(clean)
+                            .join(bin_name)
+                            .to_string_lossy()
+                            .to_string(),
+                    );
+                }
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]
     {
-        let candidates = [
+        for c in [
             "/opt/homebrew/bin/openconnect",
+            "/opt/homebrew/sbin/openconnect",
             "/usr/local/bin/openconnect",
+            "/usr/local/sbin/openconnect",
             "/opt/local/bin/openconnect",
-        ];
-        for c in candidates {
-            if std::path::Path::new(c).exists() {
-                return c.to_string();
+            "/usr/bin/openconnect",
+            "/usr/sbin/openconnect",
+        ] {
+            push_unique_candidate(&mut candidates, c.to_string());
+        }
+        if let Ok(proc_path) = std::env::var("PATH") {
+            for dir in proc_path.split(':') {
+                let clean = dir.trim();
+                if !clean.is_empty() {
+                    push_unique_candidate(
+                        &mut candidates,
+                        std::path::Path::new(clean)
+                            .join(bin_name)
+                            .to_string_lossy()
+                            .to_string(),
+                    );
+                }
             }
         }
-        "openconnect".to_string()
     }
 
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios"))))]
     {
-        let candidates = ["/usr/sbin/openconnect", "/usr/bin/openconnect", "/usr/local/bin/openconnect"];
-        for c in candidates {
-            if std::path::Path::new(c).exists() {
-                return c.to_string();
+        for c in [
+            "/usr/sbin/openconnect",
+            "/usr/bin/openconnect",
+            "/usr/local/sbin/openconnect",
+            "/usr/local/bin/openconnect",
+            "/sbin/openconnect",
+        ] {
+            push_unique_candidate(&mut candidates, c.to_string());
+        }
+        if let Ok(proc_path) = std::env::var("PATH") {
+            for dir in proc_path.split(':') {
+                let clean = dir.trim();
+                if !clean.is_empty() {
+                    push_unique_candidate(
+                        &mut candidates,
+                        std::path::Path::new(clean)
+                            .join(bin_name)
+                            .to_string_lossy()
+                            .to_string(),
+                    );
+                }
             }
         }
+    }
+
+    candidates
+}
+
+/// Runs `openconnect --version` cleanly (without flashing a console window on Windows)
+/// and returns the first version line only if the binary actually executes cleanly.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn probe_openconnect_binary(path: &str) -> Option<String> {
+    let trimmed = path.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let has_sep = trimmed.contains('\\') || trimmed.contains('/') || trimmed.contains(':');
+    if has_sep && !std::path::Path::new(trimmed).is_file() {
+        return None;
+    }
+
+    let mut cmd = std::process::Command::new(trimmed);
+    cmd.arg("--version");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let out = cmd.output().ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let combined_lower = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+    if !out.status.success() && !combined_lower.contains("openconnect") {
+        return None;
+    }
+    let first = stdout
+        .lines()
+        .chain(stderr.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("OpenConnect")
+        .to_string();
+    Some(first)
+}
+
+/// Discovers a working OpenConnect executable across the configured path, standard install dirs,
+/// Windows Registry / fresh PATH, and package manager locations, returning `(resolved_path, version)`.
+pub fn discover_and_probe_openconnect(configured: Option<&str>) -> Option<(String, String)> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = configured;
+        return Some((
+            "builtin".to_string(),
+            "Built-in Rust GPST Engine (Android VpnService)".to_string(),
+        ));
+    }
+
+    #[cfg(target_os = "ios")]
+    {
+        let _ = configured;
+        return Some((
+            "builtin".to_string(),
+            "Built-in iOS Network Extension".to_string(),
+        ));
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        for cand in collect_openconnect_candidates(configured) {
+            if !std::path::Path::new(&cand).is_file() {
+                continue;
+            }
+            if let Some(version) = probe_openconnect_binary(&cand) {
+                return Some((cand, version));
+            }
+        }
+        // Final fallback: try bare executable name on process PATH
+        let bare = if cfg!(windows) { "openconnect.exe" } else { "openconnect" };
+        if let Some(version) = probe_openconnect_binary(bare) {
+            return Some((bare.to_string(), version));
+        }
+        None
+    }
+}
+
+#[allow(dead_code)]
+pub fn discover_openconnect_binary(configured: Option<&str>) -> Option<String> {
+    discover_and_probe_openconnect(configured).map(|(path, _)| path)
+}
+
+pub fn resolve_openconnect_binary() -> String {
+    if let Some((path, _)) = discover_and_probe_openconnect(None) {
+        return path;
+    }
+    if cfg!(windows) {
+        "openconnect.exe".to_string()
+    } else {
         "openconnect".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openconnect_candidate_discovery_prioritizes_explicit_and_standard_installs() {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let bare_cands = collect_openconnect_candidates(Some("openconnect.exe"));
+            assert!(!bare_cands.is_empty());
+            #[cfg(windows)]
+            {
+                // Bare "openconnect.exe" must NOT be added as a broken relative path;
+                // Program Files\OpenConnect must come before Chocolatey shims.
+                assert!(!bare_cands.iter().any(|c| c.eq_ignore_ascii_case("openconnect.exe")));
+                let pf_idx = bare_cands
+                    .iter()
+                    .position(|c| c.to_ascii_lowercase().ends_with(r"\openconnect\openconnect.exe"))
+                    .expect("Program Files OpenConnect candidate expected");
+                let choco_idx = bare_cands
+                    .iter()
+                    .position(|c| c.to_ascii_lowercase().contains(r"chocolatey\bin\openconnect.exe"))
+                    .expect("Chocolatey shim candidate expected");
+                assert!(pf_idx < choco_idx);
+                assert!(bare_cands
+                    .iter()
+                    .any(|c| c.to_ascii_lowercase().contains("openconnect-gui")));
+
+                // Verify %VAR% expansion helper
+                let expanded = expand_windows_env_vars("%SystemDrive%\\OpenConnect");
+                assert!(!expanded.contains('%') || std::env::var("SystemDrive").is_err());
+
+                // Verify bare "openconnect.exe" still detects installed OpenConnect on this machine if present
+                if std::path::Path::new(r"C:\Program Files\OpenConnect\openconnect.exe").is_file() {
+                    let (found_path, ver) = discover_and_probe_openconnect(Some("openconnect.exe"))
+                        .expect("must detect installed OpenConnect even when configured is bare openconnect.exe");
+                    assert!(std::path::Path::new(&found_path).is_file());
+                    assert!(ver.to_ascii_lowercase().contains("openconnect"));
+                }
+            }
+        }
     }
 }

@@ -26,9 +26,9 @@ pub struct AppState {
 
 #[tauri::command]
 pub fn get_initial_state(state: State<'_, AppState>) -> Result<(PersistedStore, VpnStatusSnapshot, EnvironmentInfo), String> {
+    let env_info = sync_and_build_env_info(None, &state);
     let store = state.store.lock().unwrap().clone();
     let status = state.backend.status();
-    let env_info = build_env_info(&state, &store.settings);
     Ok((store, status, env_info))
 }
 
@@ -304,12 +304,26 @@ pub fn reset_settings(app: AppHandle, state: State<'_, AppState>) -> Result<AppS
 
 #[tauri::command]
 pub fn connect_vpn(
+    app: AppHandle,
     state: State<'_, AppState>,
     profile_id: String,
     one_time_password: Option<String>,
 ) -> Result<(), String> {
     let (profile, settings) = {
         let mut store = state.store.lock().unwrap();
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let cur_path = store.settings.openconnect_path.clone();
+            if crate::models::probe_openconnect_binary(&cur_path).is_none() {
+                if let Some((resolved, _)) =
+                    crate::models::discover_and_probe_openconnect(Some(&cur_path))
+                {
+                    if resolved != store.settings.openconnect_path {
+                        store.settings.openconnect_path = resolved;
+                    }
+                }
+            }
+        }
         store.active_profile_id = Some(profile_id.clone());
         let p = store
             .profiles
@@ -320,6 +334,7 @@ pub fn connect_vpn(
         let p_clone: VpnProfile = p.clone();
         let s_clone = store.settings.clone();
         let _ = state.storage.save_store(&store);
+        let _ = app.emit("vpn://store", store.clone());
         (p_clone, s_clone)
     };
 
@@ -421,9 +436,8 @@ pub fn preview_hip_report(state: State<'_, AppState>) -> HipPreviewReport {
 }
 
 #[tauri::command]
-pub fn refresh_environment(state: State<'_, AppState>) -> EnvironmentInfo {
-    let settings = state.store.lock().unwrap().settings.clone();
-    build_env_info(&state, &settings)
+pub fn refresh_environment(app: AppHandle, state: State<'_, AppState>) -> EnvironmentInfo {
+    sync_and_build_env_info(Some(&app), &state)
 }
 
 #[tauri::command]
@@ -839,19 +853,43 @@ pub async fn download_and_launch_update(
 pub fn launch_openconnect_setup() -> Result<String, String> {
     #[cfg(windows)]
     {
-        let has_choco = Command::new("where.exe")
-            .arg("choco")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-        if has_choco {
+        let choco_root = std::env::var("ChocolateyInstall")
+            .unwrap_or_else(|_| r"C:\ProgramData\chocolatey".to_string());
+        let choco_candidates = [
+            format!(r"{choco_root}\bin\choco.exe"),
+            r"C:\ProgramData\chocolatey\bin\choco.exe".to_string(),
+        ];
+        let choco_exe = choco_candidates
+            .into_iter()
+            .find(|p| Path::new(p).is_file())
+            .or_else(|| {
+                Command::new("where.exe")
+                    .arg("choco")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .and_then(|o| {
+                        String::from_utf8_lossy(&o.stdout)
+                            .lines()
+                            .map(str::trim)
+                            .find(|l| !l.is_empty())
+                            .map(str::to_string)
+                    })
+            });
+
+        if let Some(choco_bin) = choco_exe {
+            let escaped = choco_bin.replace('\'', "''");
+            let ps_cmd = format!(
+                "Write-Host 'GPClient Open — Installing OpenConnect...' -ForegroundColor Cyan; \
+                 & '{escaped}' install openconnect -y; \
+                 Write-Host 'Installation complete. Return to GPClient Open or click Rescan.' -ForegroundColor Green"
+            );
             Command::new("powershell.exe")
-                .args([
-                    "-NoExit",
-                    "-Command",
-                    "Write-Host 'GPClient Open — Installing OpenConnect...' -ForegroundColor Cyan; choco install openconnect -y; Write-Host 'Installation complete. Click Rescan in GPClient Open.' -ForegroundColor Green",
-                ])
+                .args(["-NoExit", "-Command", &ps_cmd])
                 .spawn()
                 .map_err(|e| format!("Failed to open setup terminal: {e}"))?;
             return Ok("choco".to_string());
@@ -860,6 +898,7 @@ pub fn launch_openconnect_setup() -> Result<String, String> {
         // Chocolatey yoksa resmi OpenConnect kurulum rehberini tarayıcıda aç
         let _ = Command::new("cmd.exe")
             .args(["/C", "start", "", "https://www.infradead.org/openconnect/packages.html"])
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn();
         return Ok("browser".to_string());
     }
@@ -925,9 +964,33 @@ pub fn quit_app(app: AppHandle, state: State<'_, AppState>) {
     app.exit(0);
 }
 
-fn build_env_info(state: &State<'_, AppState>, settings: &AppSettings) -> EnvironmentInfo {
-    let oc_path = settings.openconnect_path.clone();
-    let (available, version) = probe_openconnect_version(&oc_path);
+fn sync_and_build_env_info(
+    app: Option<&AppHandle>,
+    state: &State<'_, AppState>,
+) -> EnvironmentInfo {
+    let configured = state.store.lock().unwrap().settings.openconnect_path.clone();
+    let discovered = crate::models::discover_and_probe_openconnect(Some(&configured));
+
+    let (oc_path, available, version) = match discovered {
+        Some((resolved_path, ver)) => {
+            let updated_store = {
+                let mut store = state.store.lock().unwrap();
+                if store.settings.openconnect_path != resolved_path {
+                    store.settings.openconnect_path = resolved_path.clone();
+                    let _ = state.storage.save_store(&store);
+                    Some(store.clone())
+                } else {
+                    None
+                }
+            };
+            if let (Some(app_handle), Some(next_store)) = (app, updated_store) {
+                let _ = app_handle.emit("vpn://store", next_store);
+            }
+            (resolved_path, true, ver)
+        }
+        None => (configured, false, "Not installed".to_string()),
+    };
+
     EnvironmentInfo {
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
@@ -941,24 +1004,25 @@ fn build_env_info(state: &State<'_, AppState>, settings: &AppSettings) -> Enviro
     }
 }
 
-fn probe_openconnect_version(path: &str) -> (bool, String) {
-    #[cfg(target_os = "android")]
-    {
-        let _ = path;
-        return (true, "Built-in Rust GPST Engine (Android VpnService)".to_string());
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        if cfg!(windows) && !Path::new(path).exists() {
-            return (false, "Not installed".to_string());
-        }
-        match Command::new(path).arg("--version").output() {
-            Ok(out) => {
-                let text = String::from_utf8_lossy(&out.stdout);
-                let first = text.lines().next().unwrap_or("OpenConnect").trim().to_string();
-                (true, first)
-            }
-            Err(_) => (false, "Not found".to_string()),
-        }
+fn build_env_info(state: &State<'_, AppState>, settings: &AppSettings) -> EnvironmentInfo {
+    let (oc_path, available, version) =
+        match crate::models::discover_and_probe_openconnect(Some(&settings.openconnect_path)) {
+            Some((resolved, ver)) => (resolved, true, ver),
+            None => (
+                settings.openconnect_path.clone(),
+                false,
+                "Not installed".to_string(),
+            ),
+        };
+    EnvironmentInfo {
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        openconnect_path: oc_path,
+        openconnect_available: available,
+        openconnect_version: version,
+        log_file_path: state.storage.log_file_path().to_string_lossy().to_string(),
+        config_file_path: state.storage.config_file_path().to_string_lossy().to_string(),
+        backend_kind: state.backend.backend_kind().to_string(),
     }
 }

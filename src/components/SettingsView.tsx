@@ -1413,12 +1413,31 @@ export function SettingsView({
               ) : (
                 <div className="setting-row setting-row-stack">
                   <div className="field">
-                    <label htmlFor="inp-oc-path">
-                      {dict.settings.diagnostics.enginePathTitle} —{" "}
-                      {envInfo?.openconnectAvailable
-                        ? dict.settings.diagnostics.engineStatusReady
-                        : dict.settings.diagnostics.engineStatusMissing}
-                    </label>
+                    <div className="field-label-row">
+                      <label htmlFor="inp-oc-path">
+                        {dict.settings.diagnostics.enginePathTitle} —{" "}
+                        {envInfo?.openconnectAvailable
+                          ? dict.settings.diagnostics.engineStatusReady
+                          : dict.settings.diagnostics.engineStatusMissing}
+                      </label>
+                      <button
+                        type="button"
+                        className="link-action"
+                        onClick={async () => {
+                          const filters =
+                            envInfo?.os === "windows"
+                              ? [{ name: "OpenConnect", extensions: ["exe"] }]
+                              : [{ name: "OpenConnect", extensions: ["*"] }];
+                          const picked = await vpnApi.pickFile(filters);
+                          if (picked) {
+                            await onUpdateSettings({ ...settings, openconnectPath: picked });
+                            await onRefreshEnv();
+                          }
+                        }}
+                      >
+                        {dict.common.browse}
+                      </button>
+                    </div>
                     <input
                       id="inp-oc-path"
                       type="text"

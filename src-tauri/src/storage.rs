@@ -54,13 +54,21 @@ impl StorageManager {
         let path = self.config_file_path();
         if let Ok(raw) = fs::read_to_string(&path) {
             if let Ok(mut parsed) = serde_json::from_str::<PersistedStore>(&raw) {
+                let mut needs_save = false;
                 if parsed.settings.openconnect_path.trim().is_empty()
-                    || !std::path::Path::new(&parsed.settings.openconnect_path).exists()
+                    || !std::path::Path::new(&parsed.settings.openconnect_path).is_file()
                 {
-                    parsed.settings.openconnect_path = resolve_openconnect_binary();
+                    let resolved = resolve_openconnect_binary();
+                    if resolved != parsed.settings.openconnect_path {
+                        parsed.settings.openconnect_path = resolved;
+                        needs_save = true;
+                    }
                 }
                 if parsed.settings.host_id.trim().is_empty() {
                     parsed.settings.host_id = Uuid::new_v4().to_string();
+                    needs_save = true;
+                }
+                if needs_save {
                     let _ = self.save_store(&parsed);
                 }
                 for p in &mut parsed.profiles {

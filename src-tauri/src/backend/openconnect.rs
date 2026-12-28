@@ -665,10 +665,19 @@ impl OpenConnectDesktopBackend {
         original_portal_profile: Option<VpnProfile>,
         selected_gateway_name: Option<String>,
     ) -> Result<(), String> {
-        let oc_path = settings.openconnect_path.trim().to_string();
-        if !Path::new(&oc_path).exists() && cfg!(windows) {
-            return Err(format!("openconnect.exe not found: {oc_path}"));
-        }
+        let oc_path = {
+            let configured = settings.openconnect_path.trim();
+            if !configured.is_empty() && Path::new(configured).is_file() {
+                configured.to_string()
+            } else if let Some(found) = crate::models::discover_openconnect_binary(Some(configured))
+            {
+                found
+            } else if cfg!(windows) {
+                return Err(format!("openconnect.exe not found: {configured}"));
+            } else {
+                configured.to_string()
+            }
+        };
 
         let script_override = self.maybe_prepare_custom_vpnc_script(profile, settings);
         let args = OpenConnectDesktopBackend::build_cli_args_with_script(
@@ -2095,10 +2104,19 @@ impl OpenConnectDesktopBackend {
         settings: &AppSettings,
         identity: &GpClientIdentity,
     ) -> Result<(), String> {
-        let oc_path = settings.openconnect_path.trim().to_string();
-        if !Path::new(&oc_path).exists() && cfg!(windows) {
-            return Err(format!("openconnect.exe not found: {oc_path}"));
-        }
+        let oc_path = {
+            let configured = settings.openconnect_path.trim();
+            if !configured.is_empty() && Path::new(configured).is_file() {
+                configured.to_string()
+            } else if let Some(found) = crate::models::discover_openconnect_binary(Some(configured))
+            {
+                found
+            } else if cfg!(windows) {
+                return Err(format!("openconnect.exe not found: {configured}"));
+            } else {
+                configured.to_string()
+            }
+        };
 
         let script_override = self.maybe_prepare_custom_vpnc_script(portal_profile, settings);
         let args = OpenConnectDesktopBackend::build_cookie_tunnel_args_with_script(
@@ -3353,16 +3371,32 @@ fn resolve_default_vpnc_script(openconnect_path: &str) -> Option<String> {
     {
         if let Some(parent) = Path::new(openconnect_path).parent() {
             let sibling = parent.join("vpnc-script-win.js");
-            if sibling.exists() {
+            if sibling.is_file() {
                 return Some(sibling.to_string_lossy().to_string());
             }
         }
-        for c in [
-            r"C:\Program Files\OpenConnect\vpnc-script-win.js",
-            r"C:\Program Files (x86)\OpenConnect\vpnc-script-win.js",
-        ] {
-            if Path::new(c).exists() {
-                return Some(c.to_string());
+        let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
+        let pf_w64 = std::env::var("ProgramW6432").unwrap_or_else(|_| pf.clone());
+        let pf_x86 = std::env::var("ProgramFiles(x86)")
+            .unwrap_or_else(|_| r"C:\Program Files (x86)".to_string());
+        let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let mut candidates = vec![
+            format!(r"{pf}\OpenConnect\vpnc-script-win.js"),
+            format!(r"{pf_w64}\OpenConnect\vpnc-script-win.js"),
+            format!(r"{pf_x86}\OpenConnect\vpnc-script-win.js"),
+            r"C:\Program Files\OpenConnect\vpnc-script-win.js".to_string(),
+            r"C:\Program Files (x86)\OpenConnect\vpnc-script-win.js".to_string(),
+            format!(r"{pf}\OpenConnect-GUI\vpnc-script-win.js"),
+            format!(r"{pf_w64}\OpenConnect-GUI\vpnc-script-win.js"),
+            format!(r"{pf_x86}\OpenConnect-GUI\vpnc-script-win.js"),
+        ];
+        if !local_app.is_empty() {
+            candidates.push(format!(r"{local_app}\Programs\OpenConnect\vpnc-script-win.js"));
+            candidates.push(format!(r"{local_app}\Programs\OpenConnect-GUI\vpnc-script-win.js"));
+        }
+        for c in candidates {
+            if Path::new(&c).is_file() {
+                return Some(c);
             }
         }
         None
