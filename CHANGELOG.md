@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.8.3 (2026-12-28) — Windows Custom Split-Include Routes (`.js` Wrapper) & Scoped Split-DNS Fix
+
+### Fixed
+- **Windows JScript `vpnc-script` Wrapper (`openconnect.rs`):** Replaced the broken `.cmd` batch wrapper (`gpclient_vpnc_wrapper.cmd`, rejected by Windows Script Host `cscript.exe` with exit code 1) with a native ES3 JScript wrapper (`gpclient_vpnc_wrapper.js`) that mutates process environment variables cleanly and delegates to `vpnc-script-win.js`, passing `--script` as separate CLI arguments and surfacing any script errors in live logs.
+- **Per-Profile Split-Include Routes & Scoped Windows Split-DNS (`openconnect.rs`):** When *Custom Include Routes* are configured without *Custom DNS*, prevents the Wintun adapter from hijacking or blackholing global host DNS/IPv6; resolves configured hostnames against VPN DNS post-connect to add split-horizon internal `/32` routes and scoped Windows NRPT rules (cleaned up automatically on disconnect and process exit).
+- **URL Route Normalization (`openconnect.rs` & `gpst_android.rs`):** Automatically extracts valid hostnames from pasted URLs (e.g. `https://jira.example.com/` -> `jira.example.com`) and supports internal-only include hostnames that only resolve inside the VPN tunnel.
+
 ## v1.8.2 (2026-12-28) — DNS / Connection Diagnostics, Portal Fallback & Windows UTF-8 ConPTY Fix
 
 ### Fixed
