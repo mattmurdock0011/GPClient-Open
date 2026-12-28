@@ -918,16 +918,212 @@ fn normalize_origin(host: &str) -> (String, String) {
     (format!("https://{clean}"), clean)
 }
 
-fn is_tls_or_cert_error(err: &reqwest::Error) -> bool {
-    let msg = format!("{err:?}").to_ascii_lowercase();
-    msg.contains("certificate")
-        || msg.contains("tls")
-        || msg.contains("ssl")
-        || msg.contains("schannel")
-        || msg.contains("unknown issuer")
-        || msg.contains("hostname")
-        || msg.contains("sec_e_")
-        || msg.contains("cert")
+fn collect_error_source_chain(
+    err: &(dyn std::error::Error + 'static),
+) -> (Vec<String>, String, Vec<i32>) {
+    let mut messages = Vec::new();
+    let mut debug_parts = Vec::new();
+    let mut os_codes = Vec::new();
+    let mut current = err.source();
+    while let Some(src) = current {
+        let text = src.to_string().trim().to_string();
+        if !text.is_empty() && !messages.iter().any(|m| m == &text) {
+            messages.push(text);
+        }
+        debug_parts.push(format!("{src:?}").to_ascii_lowercase());
+        if let Some(io_err) = src.downcast_ref::<std::io::Error>() {
+            if let Some(code) = io_err.raw_os_error() {
+                if !os_codes.contains(&code) {
+                    os_codes.push(code);
+                }
+            }
+        }
+        current = src.source();
+    }
+    (messages, debug_parts.join(" | "), os_codes)
+}
+
+fn is_dns_cause(messages_lower: &str, debug_lower: &str, os_codes: &[i32]) -> bool {
+    // WinSock DNS codes: WSAHOST_NOT_FOUND(11001), WSATRY_AGAIN(11002), WSANO_RECOVERY(11003), WSANO_DATA(11004)
+    if os_codes
+        .iter()
+        .any(|c| matches!(*c, 11001 | 11002 | 11003 | 11004))
+    {
+        return true;
+    }
+    let combined = format!("{messages_lower} | {debug_lower}");
+    [
+        "dns error",
+        "failed to lookup address",
+        "lookup address information",
+        "no such host",
+        "name or service not known",
+        "nodename nor servname",
+        "temporary failure in name resolution",
+        "no address associated with hostname",
+        "failed to resolve",
+    ]
+    .iter()
+    .any(|needle| combined.contains(needle))
+}
+
+fn is_proxy_cause(messages_lower: &str, debug_lower: &str) -> bool {
+    let combined = format!("{messages_lower} | {debug_lower}");
+    combined.contains("proxy") || combined.contains("tunnel error") || combined.contains("socks")
+}
+
+fn is_timeout_cause(is_reqwest_timeout: bool, messages_lower: &str, os_codes: &[i32]) -> bool {
+    is_reqwest_timeout
+        || os_codes.contains(&10060)
+        || messages_lower.contains("timed out")
+        || messages_lower.contains("timeout")
+}
+
+fn is_tls_cause(messages_lower: &str, debug_lower: &str, os_codes: &[i32]) -> bool {
+    if is_dns_cause(messages_lower, debug_lower, os_codes) {
+        return false;
+    }
+    // Windows CryptoAPI / Schannel HRESULT ranges: TRUST_E_*/CERT_E_* and SEC_E_*
+    const CERT_E_MIN: i32 = 0x800B_0100u32 as i32;
+    const CERT_E_MAX: i32 = 0x800B_0114u32 as i32;
+    const SEC_E_MIN: i32 = 0x8009_0300u32 as i32;
+    const SEC_E_MAX: i32 = 0x8009_036Fu32 as i32;
+    if os_codes
+        .iter()
+        .any(|c| (CERT_E_MIN..=CERT_E_MAX).contains(c) || (SEC_E_MIN..=SEC_E_MAX).contains(c))
+    {
+        return true;
+    }
+    let combined = format!("{messages_lower} | {debug_lower}");
+    [
+        "certificate",
+        "sertifika",
+        "zertifikat",
+        "certificat",
+        "certificado",
+        "unknown issuer",
+        "untrusted",
+        "self-signed",
+        "self signed",
+        "invalid peer",
+        "schannel",
+        "native_tls",
+        "openssl",
+        "rustls",
+        "webpki",
+        "x509",
+        "sec_e_",
+        "cert_e_",
+        "trust_e_",
+        "tls",
+        "ssl",
+        "handshake",
+    ]
+    .iter()
+    .any(|needle| combined.contains(needle))
+}
+
+fn extract_best_error_detail(messages: &[String]) -> Option<String> {
+    let picked = messages
+        .iter()
+        .rev()
+        .find(|m| {
+            let low = m.to_ascii_lowercase();
+            !matches!(
+                low.as_str(),
+                "client error (connect)" | "dns error" | "tcp connect error" | "connect error"
+            )
+        })
+        .or_else(|| messages.last())?;
+
+    let trimmed = picked.trim();
+    if let Some(rest) = trimmed.strip_prefix("failed to lookup address information:") {
+        let cleaned = rest.trim();
+        if !cleaned.is_empty() {
+            return Some(cleaned.to_string());
+        }
+    }
+    Some(trimmed.to_string())
+}
+
+/// Inspects only the underlying `source()` error chain of a `reqwest::Error` (never the request URL)
+/// so `/ssl-vpn/prelogin.esp` or hostnames containing `ssl`/`tls`/`cert` never trigger false positives.
+pub fn is_tls_or_cert_error(err: &reqwest::Error) -> bool {
+    let (messages, debug_lower, os_codes) = collect_error_source_chain(err);
+    let messages_lower = messages.join(" | ").to_ascii_lowercase();
+    is_tls_cause(&messages_lower, &debug_lower, &os_codes)
+}
+
+/// Returns a concise, URL-free description of the underlying network/TLS error cause.
+pub fn describe_reqwest_error(err: &reqwest::Error) -> String {
+    let (messages, _, _) = collect_error_source_chain(err);
+    if let Some(detail) = extract_best_error_detail(&messages) {
+        return detail;
+    }
+    if err.is_timeout() {
+        return "request timed out".to_string();
+    }
+    if err.is_connect() {
+        return "connection failed".to_string();
+    }
+    "network request failed".to_string()
+}
+
+/// Formats a `reqwest::Error` with its real underlying cause (DNS, timeout, proxy, TLS, TCP connect)
+/// without leaking long query-string URLs into logs or the UI.
+pub fn format_reqwest_error(action: &str, host: &str, err: &reqwest::Error) -> String {
+    let (_, clean_host) = normalize_origin(host);
+    let display_host = if !clean_host.is_empty() {
+        clean_host
+    } else {
+        err.url()
+            .and_then(|u| u.host_str())
+            .unwrap_or("server")
+            .to_string()
+    };
+
+    let (messages, debug_lower, os_codes) = collect_error_source_chain(err);
+    let messages_lower = messages.join(" | ").to_ascii_lowercase();
+    let detail = extract_best_error_detail(&messages);
+
+    if is_dns_cause(&messages_lower, &debug_lower, &os_codes) {
+        return match detail {
+            Some(d) => format!(
+                "DNS lookup failed for {display_host} ({d}). Check the server address and network/DNS connection."
+            ),
+            None => format!(
+                "DNS lookup failed for {display_host}. Check the server address and network/DNS connection."
+            ),
+        };
+    }
+
+    if is_timeout_cause(err.is_timeout(), &messages_lower, &os_codes) {
+        return format!(
+            "{action} ({display_host}) timed out. Check your internet connection, firewall, or proxy settings."
+        );
+    }
+
+    if is_proxy_cause(&messages_lower, &debug_lower) {
+        let d = detail.unwrap_or_else(|| "proxy unreachable".to_string());
+        return format!(
+            "Proxy connection failed for {display_host}: {d}. Check your proxy settings."
+        );
+    }
+
+    if is_tls_cause(&messages_lower, &debug_lower, &os_codes) {
+        let d = detail.unwrap_or_else(|| "TLS handshake failed".to_string());
+        return format!("TLS certificate/handshake error for {display_host}: {d}");
+    }
+
+    if err.is_connect() {
+        let d = detail.unwrap_or_else(|| "connection failed".to_string());
+        return format!(
+            "Could not connect to {display_host}: {d}. Check the server address, firewall, or proxy settings."
+        );
+    }
+
+    let d = detail.unwrap_or_else(|| describe_reqwest_error(err));
+    format!("{action} ({display_host}): {d}")
 }
 
 /// Calls `POST /{global-protect|ssl-vpn}/prelogin.esp` matching official GlobalProtect parameters.
@@ -976,11 +1172,22 @@ pub fn prelogin(
         Ok(r) => r,
         Err(e) => {
             if is_tls_or_cert_error(&e) {
-                return Ok(GpHttpOutcome::FallbackToOpenConnect(format!(
-                    "Delegating certificate verification to OpenConnect prompt: {e}"
-                )));
+                let detail = describe_reqwest_error(&e);
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                {
+                    return Ok(GpHttpOutcome::FallbackToOpenConnect(format!(
+                        "Delegating certificate verification to OpenConnect prompt ({detail})"
+                    )));
+                }
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                {
+                    let (_, display_host) = normalize_origin(host);
+                    return Err(format!(
+                        "TLS certificate verification failed for {display_host}: {detail}. Pin the server certificate or enable Ignore Certificate Errors in SSL/TLS settings."
+                    ));
+                }
             }
-            return Err(format!("Prelogin request failed ({host}): {e}"));
+            return Err(format_reqwest_error("Prelogin request failed", host, &e));
         }
     };
 
@@ -1055,7 +1262,7 @@ pub fn portal_getconfig_with_prelogin_cookie(
         .post(&url)
         .form(&form)
         .send()
-        .map_err(|e| format!("Portal SAML session request failed: {e}"))?;
+        .map_err(|e| format_reqwest_error("Portal SAML session request failed", portal_host, &e))?;
     let status = resp.status();
     let body = resp.text().unwrap_or_default();
     if status.as_u16() == 512 || status.as_u16() == 401 {
@@ -1115,7 +1322,7 @@ pub fn portal_getconfig(
         .post(&url)
         .form(&form)
         .send()
-        .map_err(|e| format!("Portal getconfig request failed: {e}"))?;
+        .map_err(|e| format_reqwest_error("Portal getconfig request failed", portal_host, &e))?;
 
     let status = resp.status();
     let body = resp.text().unwrap_or_default();
@@ -1252,7 +1459,7 @@ pub fn gateway_login(
         .post(&url)
         .form(&form)
         .send()
-        .map_err(|e| format!("Gateway login request failed ({}): {e}", gateway.host))?;
+        .map_err(|e| format_reqwest_error("Gateway login request failed", &gateway.host, &e))?;
 
     let status = resp.status();
     let body = resp.text().unwrap_or_default();
@@ -1563,7 +1770,7 @@ pub fn gateway_getconfig(
         .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .body(body)
         .send()
-        .map_err(|e| format!("Gateway getconfig request failed: {e}"))?;
+        .map_err(|e| format_reqwest_error("Gateway getconfig request failed", gateway_host, &e))?;
 
     let status = resp.status();
     let text = resp.text().unwrap_or_default();
@@ -2189,7 +2396,7 @@ pub fn submit_hip_report_if_needed(
         .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .body(submit_body)
         .send()
-        .map_err(|e| format!("Failed to submit HIP report: {e}"))?;
+        .map_err(|e| format_reqwest_error("Failed to submit HIP report", gateway_host, &e))?;
 
     let status = resp.status();
     let body_text = resp.text().unwrap_or_default();
@@ -2235,7 +2442,7 @@ pub fn check_github_latest_release(
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
-        .map_err(|e| format!("Could not reach update server: {e}"))?;
+        .map_err(|e| format_reqwest_error("Could not reach update server", "api.github.com", &e))?;
 
     if !resp.status().is_success() {
         return Err(format!("GitHub update check failed (HTTP {}).", resp.status().as_u16()));
@@ -2713,5 +2920,66 @@ thisForm.inputStr.value = "5ef64e83000119ed";"#;
         assert_eq!(nb, "2026-01-01");
         assert_eq!(na, "2028-12-31");
         assert!(compute_spki_pin_sha256(&cert).unwrap().starts_with("pin-sha256:"));
+    }
+
+    #[test]
+    fn classifies_dns_vs_tls_causes_without_url_false_positives() {
+        // Real reqwest DNS failure against a URL containing `/ssl-vpn/prelogin.esp` MUST NOT
+        // be misclassified as a TLS/cert error (regression test for URL `"ssl"` substring bug)
+        // and MUST produce a clean DNS error without leaking query parameters.
+        let settings = AppSettings::default();
+        let identity = GpClientIdentity::from_settings(&settings);
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("no_proxy client build");
+        let err = client
+            .post("https://nonexistent.gpclient-test.invalid/ssl-vpn/prelogin.esp?tmp=tmp&host-id=secret-host-id")
+            .send()
+            .expect_err("RFC 2606 .invalid host must fail DNS");
+
+        assert!(
+            !is_tls_or_cert_error(&err),
+            "DNS failure on /ssl-vpn/prelogin.esp must not trigger TLS fallback"
+        );
+        let formatted = format_reqwest_error(
+            "Prelogin request failed",
+            "nonexistent.gpclient-test.invalid",
+            &err,
+        );
+        assert!(
+            formatted.starts_with("DNS lookup failed for nonexistent.gpclient-test.invalid"),
+            "unexpected formatted DNS error: {formatted}"
+        );
+        assert!(
+            !formatted.contains("host-id="),
+            "formatted error must not leak raw query params: {formatted}"
+        );
+        assert!(
+            !formatted.contains("error sending request for url"),
+            "formatted error must replace opaque reqwest wrapper: {formatted}"
+        );
+
+        // End-to-end prelogin() in Gateway mode (`is_gateway = true`) must return Err (DNS),
+        // NOT Ok(FallbackToOpenConnect) despite `/ssl-vpn/prelogin.esp` in the request URL.
+        let prelogin_err = prelogin(&client, "nonexistent.gpclient-test.invalid", true, &identity)
+            .expect_err("gateway prelogin on .invalid host must return Err, not TLS fallback");
+        assert!(
+            prelogin_err.starts_with("DNS lookup failed for nonexistent.gpclient-test.invalid"),
+            "unexpected prelogin DNS error: {prelogin_err}"
+        );
+        assert!(!prelogin_err.contains("host-id="));
+
+        // Localized Turkish Windows Schannel HRESULTs (CERT_E_UNTRUSTEDROOT / SEC_E_WRONG_PRINCIPAL)
+        assert!(is_tls_cause(
+            "sertifika zinciri güvenilmeyen bir yetkili tarafından verildi",
+            "schannel",
+            &[0x800B_0109u32 as i32]
+        ));
+        assert!(is_tls_cause("hedef asıl adı yanlış", "", &[0x8009_0322u32 as i32]));
+        // WinSock WSAHOST_NOT_FOUND (11001) is always DNS, never TLS
+        assert!(is_dns_cause("", "", &[11001]));
+        assert!(!is_tls_cause("ssl", "tls", &[11001]));
     }
 }

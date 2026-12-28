@@ -1574,7 +1574,11 @@ impl AndroidVpnBackend {
         {
             Ok(r) => r.text().unwrap_or_default(),
             Err(e) => {
-                self.fail_with(format!("Could not reach AnyConnect server: {e}"));
+                self.fail_with(gp_auth::format_reqwest_error(
+                    "Could not reach AnyConnect server",
+                    bare,
+                    &e,
+                ));
                 return;
             }
         };
@@ -1642,7 +1646,11 @@ impl AndroidVpnBackend {
                     {
                         Ok(r) => r.text().unwrap_or_default(),
                         Err(e) => {
-                            self.fail_with(format!("AnyConnect authentication request failed: {e}"));
+                            self.fail_with(gp_auth::format_reqwest_error(
+                                "AnyConnect authentication request failed",
+                                bare,
+                                &e,
+                            ));
                             return;
                         }
                     };
@@ -1980,7 +1988,11 @@ X-CSTP-Address-Type: IPv4\r\n\r\n"
         {
             Ok(r) => r,
             Err(e) => {
-                self.fail_with(format!("FortiGate login request failed: {e}"));
+                self.fail_with(gp_auth::format_reqwest_error(
+                    "FortiGate login request failed",
+                    bare,
+                    &e,
+                ));
                 return;
             }
         };
@@ -2025,7 +2037,11 @@ X-CSTP-Address-Type: IPv4\r\n\r\n"
                 {
                     Ok(r) => r,
                     Err(e) => {
-                        self.fail_with(format!("FortiGate 2FA verification failed: {e}"));
+                        self.fail_with(gp_auth::format_reqwest_error(
+                            "FortiGate 2FA verification failed",
+                            bare,
+                            &e,
+                        ));
                         return;
                     }
                 };
@@ -2064,7 +2080,11 @@ X-CSTP-Address-Type: IPv4\r\n\r\n"
         {
             Ok(r) => r.text().unwrap_or_default(),
             Err(e) => {
-                self.fail_with(format!("FortiGate XML config fetch failed: {e}"));
+                self.fail_with(gp_auth::format_reqwest_error(
+                    "FortiGate XML config fetch failed",
+                    bare,
+                    &e,
+                ));
                 return;
             }
         };
@@ -2510,7 +2530,11 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n"
         let resp = match client.post(&login_url).form(&form).send() {
             Ok(r) => r,
             Err(e) => {
-                self.fail_with(format!("Pulse gateway unreachable: {e}"));
+                self.fail_with(gp_auth::format_reqwest_error(
+                    "Pulse gateway unreachable",
+                    host_port,
+                    &e,
+                ));
                 return;
             }
         };
@@ -2560,7 +2584,11 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n"
                 let resp2 = match req_b.send() {
                     Ok(r) => r,
                     Err(e) => {
-                        self.fail_with(format!("Pulse 2FA submission failed: {e}"));
+                        self.fail_with(gp_auth::format_reqwest_error(
+                            "Pulse 2FA submission failed",
+                            host_port,
+                            &e,
+                        ));
                         return;
                     }
                 };
@@ -3002,7 +3030,11 @@ Cookie: {cookie_header}\r\n\r\n"
         let resp = match client.post(&login_url).form(&form).send() {
             Ok(r) => r,
             Err(e) => {
-                self.fail_with(format!("Juniper NC gateway unreachable: {e}"));
+                self.fail_with(gp_auth::format_reqwest_error(
+                    "Juniper NC gateway unreachable",
+                    host_port,
+                    &e,
+                ));
                 return;
             }
         };
@@ -3048,7 +3080,11 @@ Cookie: {cookie_header}\r\n\r\n"
                 let resp2 = match req_b.send() {
                     Ok(r) => r,
                     Err(e) => {
-                        self.fail_with(format!("Juniper NC 2FA submission failed: {e}"));
+                        self.fail_with(gp_auth::format_reqwest_error(
+                            "Juniper NC 2FA submission failed",
+                            host_port,
+                            &e,
+                        ));
                         return;
                     }
                 };
@@ -3476,7 +3512,11 @@ Cookie: {cookie_header}\r\n\r\n"
         let resp = match login_req.send() {
             Ok(r) => r,
             Err(e) => {
-                self.fail_with(format!("F5 BIG-IP gateway unreachable: {e}"));
+                self.fail_with(gp_auth::format_reqwest_error(
+                    "F5 BIG-IP gateway unreachable",
+                    host_port,
+                    &e,
+                ));
                 return;
             }
         };
@@ -3529,7 +3569,11 @@ Cookie: {cookie_header}\r\n\r\n"
                 let resp2 = match req2.send() {
                     Ok(r) => r,
                     Err(e) => {
-                        self.fail_with(format!("F5 2FA submission failed: {e}"));
+                        self.fail_with(gp_auth::format_reqwest_error(
+                            "F5 2FA submission failed",
+                            host_port,
+                            &e,
+                        ));
                         return;
                     }
                 };
@@ -3578,7 +3622,11 @@ Cookie: {cookie_header}\r\n\r\n"
         {
             Ok(r) => r.text().unwrap_or_default(),
             Err(e) => {
-                self.fail_with(format!("F5 VPN profile XML fetch failed: {e}"));
+                self.fail_with(gp_auth::format_reqwest_error(
+                    "F5 VPN profile XML fetch failed",
+                    host_port,
+                    &e,
+                ));
                 return;
             }
         };
@@ -4044,7 +4092,11 @@ Cookie: {cookie_header}\r\n\r\n"
         let resp = match client.post(&login_url).form(&form).send() {
             Ok(r) => r,
             Err(e) => {
-                self.fail_with(format!("Array VPN gateway unreachable: {e}"));
+                self.fail_with(gp_auth::format_reqwest_error(
+                    "Array VPN gateway unreachable",
+                    host_port,
+                    &e,
+                ));
                 return;
             }
         };
@@ -4090,7 +4142,11 @@ Cookie: {cookie_header}\r\n\r\n"
                 let resp2 = match req2.send() {
                     Ok(r) => r,
                     Err(e) => {
-                        self.fail_with(format!("Array VPN 2FA submission failed: {e}"));
+                        self.fail_with(gp_auth::format_reqwest_error(
+                            "Array VPN 2FA submission failed",
+                            host_port,
+                            &e,
+                        ));
                         return;
                     }
                 };
@@ -4128,7 +4184,11 @@ Cookie: {cookie_header}\r\n\r\n"
         {
             Ok(r) => r.text().unwrap_or_default(),
             Err(e) => {
-                self.fail_with(format!("Array VPN addrcfg request failed: {e}"));
+                self.fail_with(gp_auth::format_reqwest_error(
+                    "Array VPN addrcfg request failed",
+                    host_port,
+                    &e,
+                ));
                 return;
             }
         };

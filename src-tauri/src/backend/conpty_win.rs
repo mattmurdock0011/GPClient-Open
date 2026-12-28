@@ -14,7 +14,10 @@ use std::time::{Duration, Instant};
 
 use regex::Regex;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
-use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_ACP};
+use windows_sys::Win32::Globalization::{
+    GetACP, GetLocaleInfoW, MultiByteToWideChar, CP_ACP, CP_UTF8, LOCALE_IDEFAULTANSICODEPAGE,
+    LOCALE_USER_DEFAULT,
+};
 use windows_sys::Win32::System::Console::{
     ClosePseudoConsole, CreatePseudoConsole, COORD, HPCON,
 };
@@ -370,13 +373,42 @@ fn decode_pty_bytes(input: &[u8], flush_tail: bool) -> String {
     out
 }
 
+fn resolve_fallback_ansi_codepage() -> u32 {
+    unsafe {
+        let acp = GetACP();
+        if acp != 0 && acp != CP_UTF8 {
+            return CP_ACP;
+        }
+        // When Windows 11 UTF-8 Beta is enabled (GetACP() == 65001), CP_ACP itself is UTF-8,
+        // so non-UTF-8 MinGW/MSVCRT ANSI bytes must be decoded with the user's locale ANSI code page
+        // (e.g. 1254 for tr-TR, 1252 for Western European/English) rather than UTF-8.
+        let mut buf = [0u16; 16];
+        let len = GetLocaleInfoW(
+            LOCALE_USER_DEFAULT,
+            LOCALE_IDEFAULTANSICODEPAGE,
+            buf.as_mut_ptr(),
+            buf.len() as i32,
+        );
+        if len > 1 {
+            let s = String::from_utf16_lossy(&buf[..(len as usize - 1)]);
+            if let Ok(cp) = s.trim().parse::<u32>() {
+                if cp != 0 && cp != CP_UTF8 {
+                    return cp;
+                }
+            }
+        }
+        1252
+    }
+}
+
 fn decode_ansi_cp_acp(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return String::new();
     }
+    let codepage = resolve_fallback_ansi_codepage();
     unsafe {
         let needed = MultiByteToWideChar(
-            CP_ACP,
+            codepage,
             0,
             bytes.as_ptr(),
             bytes.len() as i32,
@@ -388,7 +420,7 @@ fn decode_ansi_cp_acp(bytes: &[u8]) -> String {
         }
         let mut wide = vec![0u16; needed as usize];
         let written = MultiByteToWideChar(
-            CP_ACP,
+            codepage,
             0,
             bytes.as_ptr(),
             bytes.len() as i32,

@@ -692,7 +692,7 @@ pub async fn download_and_launch_update(
         let mut resp = client
             .get(&url)
             .send()
-            .map_err(|e| format!("Update download failed: {e}"))?;
+            .map_err(|e| gp_auth::format_reqwest_error("Update download failed", "github.com", &e))?;
         if !resp.status().is_success() {
             return Err(format!("Update download error (HTTP {}).", resp.status().as_u16()));
         }

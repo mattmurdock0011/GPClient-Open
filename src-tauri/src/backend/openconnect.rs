@@ -70,6 +70,9 @@ struct SessionRuntime {
     using_cached_gateway: bool,
     saw_ssl_vpn_prelogin: bool,
     saw_gateway_missing: bool,
+    saw_https_connected: bool,
+    saw_dns_or_connect_error: bool,
+    last_connect_error: Option<String>,
 
     // Kept in memory only during active handshake (cleared on Connected/Error/Disconnect)
     pending_password: String,
@@ -124,6 +127,9 @@ impl Default for SessionRuntime {
             using_cached_gateway: false,
             saw_ssl_vpn_prelogin: false,
             saw_gateway_missing: false,
+            saw_https_connected: false,
+            saw_dns_or_connect_error: false,
+            last_connect_error: None,
             pending_password: String::new(),
             session_password: String::new(),
             pending_cert_password: String::new(),
@@ -676,6 +682,9 @@ impl OpenConnectDesktopBackend {
             rt.using_cached_gateway = using_cached_gateway;
             rt.saw_ssl_vpn_prelogin = false;
             rt.saw_gateway_missing = false;
+            rt.saw_https_connected = false;
+            rt.saw_dns_or_connect_error = false;
+            rt.last_connect_error = None;
 
             rt.pending_password = password.clone();
             rt.session_password = password;
@@ -832,8 +841,23 @@ impl OpenConnectDesktopBackend {
         if lower.contains("/ssl-vpn/prelogin.esp") {
             self.runtime.lock().unwrap().saw_ssl_vpn_prelogin = true;
         }
-        if lower.contains("globalprotect gateway does not exist") {
+        if is_openconnect_https_established(&lower) {
+            self.runtime.lock().unwrap().saw_https_connected = true;
+        }
+        if lower.contains("globalprotect gateway does not exist")
+            || lower.contains("unexpected 404 result from server")
+            || lower.contains("got http response: http/1.1 404")
+        {
             self.runtime.lock().unwrap().saw_gateway_missing = true;
+        }
+        if !is_partial {
+            if let Some((is_dns, msg)) = classify_openconnect_connect_error(line) {
+                let mut rt = self.runtime.lock().unwrap();
+                rt.saw_dns_or_connect_error = true;
+                if is_dns || rt.last_connect_error.is_none() {
+                    rt.last_connect_error = Some(msg);
+                }
+            }
         }
 
         if let Some(cap) = CERT_PIN_REGEX.captures(line) {
@@ -1325,23 +1349,40 @@ impl OpenConnectDesktopBackend {
 
             if can_fallback && rt.using_cached_gateway {
                 if let Some(mut portal_profile) = rt.original_portal_profile.clone() {
-                    portal_profile.use_direct_gateway = false;
-                    portal_profile.cached_gateways.clear();
-                    portal_profile.preferred_gateway = None;
-                    let settings = rt.active_settings.clone().unwrap_or_default();
-                    let pw = rt.session_password.clone();
-                    rt.process = None;
-                    Some(FallbackKind::CachedGatewayToPortal(portal_profile, pw, settings))
+                    let same_host = rt
+                        .active_profile
+                        .as_ref()
+                        .map(|p| {
+                            p.server
+                                .trim()
+                                .eq_ignore_ascii_case(portal_profile.server.trim())
+                        })
+                        .unwrap_or(false);
+                    if !(rt.saw_dns_or_connect_error && same_host) {
+                        portal_profile.use_direct_gateway = false;
+                        portal_profile.cached_gateways.clear();
+                        portal_profile.preferred_gateway = None;
+                        let settings = rt.active_settings.clone().unwrap_or_default();
+                        let pw = rt.session_password.clone();
+                        rt.process = None;
+                        Some(FallbackKind::CachedGatewayToPortal(portal_profile, pw, settings))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
             } else if can_fallback
-                && (rt.saw_gateway_missing || rt.saw_ssl_vpn_prelogin)
-                && rt
-                    .active_profile
-                    .as_ref()
-                    .map(|p| p.protocol == VpnProtocol::Gp && p.use_direct_gateway)
-                    .unwrap_or(false)
+                && should_fallback_direct_gateway_to_portal(
+                    rt.active_profile
+                        .as_ref()
+                        .map(|p| p.protocol == VpnProtocol::Gp && p.use_direct_gateway)
+                        .unwrap_or(false),
+                    rt.saw_gateway_missing,
+                    rt.saw_ssl_vpn_prelogin,
+                    rt.saw_https_connected,
+                    rt.saw_dns_or_connect_error,
+                )
             {
                 let mut portal_profile = rt.active_profile.clone().unwrap();
                 portal_profile.use_direct_gateway = false;
@@ -1510,6 +1551,11 @@ impl OpenConnectDesktopBackend {
                 }
             });
 
+            let connect_error_msg = rt.last_connect_error.take();
+            rt.saw_ssl_vpn_prelogin = false;
+            rt.saw_gateway_missing = false;
+            rt.saw_https_connected = false;
+            rt.saw_dns_or_connect_error = false;
             rt.pending_password.clear();
             rt.session_password.clear();
             rt.pending_cert_password.clear();
@@ -1552,7 +1598,9 @@ impl OpenConnectDesktopBackend {
                 rt.status.message = format!("VPN connection dropped unexpectedly (code: {exit_code}).");
             } else {
                 rt.status.state = VpnState::Error;
-                rt.status.message = format!("Connection failed (code: {exit_code}). Check logs for details.");
+                rt.status.message = connect_error_msg.unwrap_or_else(|| {
+                    format!("Connection failed (code: {exit_code}). Check logs for details.")
+                });
             }
 
             (rt.status.clone(), recorded, hook_ctx)
@@ -2045,6 +2093,11 @@ impl OpenConnectDesktopBackend {
             rt.active_settings = Some(settings.clone());
             rt.auto_portal_fallback_attempted = true;
             rt.using_cached_gateway = true;
+            rt.saw_ssl_vpn_prelogin = false;
+            rt.saw_gateway_missing = false;
+            rt.saw_https_connected = false;
+            rt.saw_dns_or_connect_error = false;
+            rt.last_connect_error = None;
             rt.pending_password.clear();
             rt.session_password.clear();
             rt.password_sent = true;
@@ -2976,6 +3029,88 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
         }
         Ok(())
     }
+}
+
+fn is_openconnect_https_established(lower: &str) -> bool {
+    lower.contains("connected to https on ")
+        || lower.contains("got http response:")
+        || lower.contains("globalprotect gateway does not exist")
+        || lower.contains("unexpected 404 result from server")
+        || lower.contains("unexpected 502 result from server")
+        || lower.contains("unexpected 403 result from server")
+}
+
+/// Decides whether a failed Direct Gateway attempt should auto-retry in GlobalProtect Portal mode.
+/// Never falls back when DNS resolution or TCP/TLS connection failed before reaching the HTTPS server.
+pub fn should_fallback_direct_gateway_to_portal(
+    is_gp_direct_gateway: bool,
+    saw_gateway_missing: bool,
+    saw_ssl_vpn_prelogin: bool,
+    saw_https_connected: bool,
+    saw_dns_or_connect_error: bool,
+) -> bool {
+    if !is_gp_direct_gateway || saw_dns_or_connect_error {
+        return false;
+    }
+    saw_gateway_missing || (saw_ssl_vpn_prelogin && saw_https_connected)
+}
+
+/// Extracts a human-readable DNS / network / TLS / proxy error from OpenConnect output lines.
+/// Returns `Some((is_dns, message))` so DNS errors take precedence over generic follow-up lines.
+pub fn classify_openconnect_connect_error(line: &str) -> Option<(bool, String)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    if lower.contains("getaddrinfo failed") {
+        if let Some(rest) = trimmed
+            .strip_prefix("getaddrinfo failed for host ")
+            .or_else(|| trimmed.strip_prefix("Getaddrinfo failed for host "))
+        {
+            if let Some((raw_host, raw_detail)) = rest.split_once(':') {
+                let host = raw_host.trim().trim_matches(['\'', '"']);
+                let detail = raw_detail.trim();
+                if !host.is_empty() && !detail.is_empty() {
+                    let sep = if detail.ends_with('.') { "" } else { "." };
+                    return Some((
+                        true,
+                        format!(
+                            "DNS lookup failed for {host}: {detail}{sep} Check the server address and network/DNS connection."
+                        ),
+                    ));
+                }
+            }
+        }
+        return Some((
+            true,
+            format!(
+                "DNS lookup failed: {trimmed}. Check the server address and network/DNS connection."
+            ),
+        ));
+    }
+
+    if lower.contains("failed to connect via proxy") || lower.contains("proxy connection failed") {
+        return Some((false, format!("Proxy connection failed: {trimmed}")));
+    }
+
+    if lower.contains("ssl connection failure")
+        || lower.contains("server certificate verify failed")
+        || lower.contains("certificate validation failed")
+    {
+        return Some((false, format!("TLS/SSL connection failed: {trimmed}")));
+    }
+
+    if lower.contains("failed to connect to ") {
+        return Some((false, format!("Could not connect to server: {trimmed}")));
+    }
+
+    if lower.contains("failed to open https connection") {
+        return Some((false, format!("Could not open HTTPS connection: {trimmed}")));
+    }
+
+    None
 }
 
 fn usable_cached_gateways(profile: &VpnProfile) -> Vec<GatewayOption> {
@@ -3972,5 +4107,57 @@ mod tests {
         let formatted = st.session_expires_at.unwrap();
         assert!(!formatted.contains('\u{FFFD}'));
         assert!(formatted.contains("2026-12-28"));
+    }
+
+    #[test]
+    fn suppresses_portal_fallback_on_dns_or_connect_error_and_allows_real_portal_fallback() {
+        // Exact user log sequence: POST /ssl-vpn/prelogin.esp printed BEFORE getaddrinfo failed
+        assert!(!should_fallback_direct_gateway_to_portal(
+            true,  // is_gp_direct_gateway
+            false, // saw_gateway_missing
+            true,  // saw_ssl_vpn_prelogin
+            false, // saw_https_connected
+            true,  // saw_dns_or_connect_error
+        ));
+
+        // Even without explicit error flag, never fall back if HTTPS was never established
+        assert!(!should_fallback_direct_gateway_to_portal(
+            true, false, true, false, false
+        ));
+
+        // Real Portal-only server configured as Direct Gateway: HTTPS connected + gateway missing / prelogin failed
+        assert!(should_fallback_direct_gateway_to_portal(
+            true, true, true, true, false
+        ));
+        assert!(should_fallback_direct_gateway_to_portal(
+            true, false, true, true, false
+        ));
+
+        // Non-GP or already Portal mode never triggers DirectGatewayToPortal fallback
+        assert!(!should_fallback_direct_gateway_to_portal(
+            false, true, true, true, false
+        ));
+
+        let (is_dns, dns_msg) = classify_openconnect_connect_error(
+            "getaddrinfo failed for host 'istvpn.rnsmed.com': Bilinen böyle bir ana bilgisayar yok.",
+        )
+        .expect("should classify getaddrinfo DNS failure");
+        assert!(is_dns);
+        assert!(dns_msg.contains("DNS lookup failed for istvpn.rnsmed.com"));
+        assert!(dns_msg.contains("Bilinen böyle bir ana bilgisayar yok."));
+
+        let (is_dns2, https_msg) = classify_openconnect_connect_error(
+            "Failed to open HTTPS connection to istvpn.rnsmed.com",
+        )
+        .expect("should classify HTTPS connect failure");
+        assert!(!is_dns2);
+        assert!(https_msg.contains("Could not open HTTPS connection"));
+
+        assert!(is_openconnect_https_established(
+            "connected to https on vpn.example.com with ciphersuite (tls1.3)"
+        ));
+        assert!(!is_openconnect_https_established(
+            "post https://istvpn.rnsmed.com/ssl-vpn/prelogin.esp?tmp=tmp"
+        ));
     }
 }
