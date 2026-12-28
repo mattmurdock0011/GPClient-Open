@@ -73,6 +73,7 @@ struct SessionRuntime {
     saw_https_connected: bool,
     saw_dns_or_connect_error: bool,
     last_connect_error: Option<String>,
+    used_windows_split_hostnames: bool,
 
     // Kept in memory only during active handshake (cleared on Connected/Error/Disconnect)
     pending_password: String,
@@ -130,6 +131,7 @@ impl Default for SessionRuntime {
             saw_https_connected: false,
             saw_dns_or_connect_error: false,
             last_connect_error: None,
+            used_windows_split_hostnames: false,
             pending_password: String::new(),
             session_password: String::new(),
             pending_cert_password: String::new(),
@@ -311,7 +313,8 @@ impl OpenConnectDesktopBackend {
             args.push(format!("--proxy={proxy}"));
         }
         if let Some(script_path) = script_override.filter(|s| !s.trim().is_empty()) {
-            args.push(format!("--script={script_path}"));
+            args.push("--script".to_string());
+            args.push(script_path.to_string());
         }
 
         match settings.log_level.as_str() {
@@ -405,7 +408,8 @@ impl OpenConnectDesktopBackend {
             args.push(format!("--proxy={proxy}"));
         }
         if let Some(script_path) = script_override.filter(|s| !s.trim().is_empty()) {
-            args.push(format!("--script={script_path}"));
+            args.push("--script".to_string());
+            args.push(script_path.to_string());
         }
 
         match settings.log_level.as_str() {
@@ -442,13 +446,23 @@ impl OpenConnectDesktopBackend {
             return None;
         }
         let filename = if cfg!(windows) {
-            "gpclient_vpnc_wrapper.cmd"
+            "gpclient_vpnc_wrapper.js"
         } else {
             "gpclient_vpnc_wrapper.sh"
         };
         let dest = scripts_dir.join(filename);
         if std::fs::write(&dest, content).is_err() {
             return None;
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::fs::remove_file(scripts_dir.join("gpclient_vpnc_wrapper.cmd"));
+            let has_inc_hosts = profile
+                .custom_include_routes
+                .iter()
+                .any(|raw| parse_valid_ipv4_cidr(raw).is_none() && normalize_route_hostname(raw).is_some());
+            self.runtime.lock().unwrap().used_windows_split_hostnames =
+                has_inc_hosts && profile.custom_dns.is_empty();
         }
         #[cfg(unix)]
         {
@@ -1313,6 +1327,15 @@ impl OpenConnectDesktopBackend {
             return;
         }
 
+        if lower.contains("failed to spawn script")
+            || (lower.contains("script '") && lower.contains("returned error"))
+        {
+            self.emit_log(
+                "WARN",
+                format!("[GPClient Open] Network route configuration script failed: {line}"),
+            );
+        }
+
         if lower.contains("failed to open tun device") || lower.contains("access is denied") {
             let snap_opt = {
                 let mut rt = self.runtime.lock().unwrap();
@@ -1483,7 +1506,7 @@ impl OpenConnectDesktopBackend {
         }
 
         self.emit_log("INFO", format!("[GPClient Open] Session ended (code: {exit_code})."));
-        let (snap, session_entry, disconnect_hook_ctx) = {
+        let (snap, session_entry, disconnect_hook_ctx, cleanup_nrpt) = {
             let mut rt = self.runtime.lock().unwrap();
             let was_connected = rt.status.connected_at_epoch_ms.is_some() || rt.post_connect_hook_ran;
             let hook_ctx = if was_connected {
@@ -1552,6 +1575,8 @@ impl OpenConnectDesktopBackend {
             });
 
             let connect_error_msg = rt.last_connect_error.take();
+            let cleanup_nrpt = rt.used_windows_split_hostnames;
+            rt.used_windows_split_hostnames = false;
             rt.saw_ssl_vpn_prelogin = false;
             rt.saw_gateway_missing = false;
             rt.saw_https_connected = false;
@@ -1603,8 +1628,15 @@ impl OpenConnectDesktopBackend {
                 });
             }
 
-            (rt.status.clone(), recorded, hook_ctx)
+            (rt.status.clone(), recorded, hook_ctx, cleanup_nrpt)
         };
+
+        #[cfg(windows)]
+        if cleanup_nrpt {
+            spawn_windows_nrpt_cleanup();
+        }
+        #[cfg(not(windows))]
+        let _ = cleanup_nrpt;
 
         if let Some((cmd, prof, assigned_ip)) = disconnect_hook_ctx {
             self.spawn_desktop_hook("disconnected", cmd, prof, assigned_ip);
@@ -3257,17 +3289,46 @@ pub fn is_valid_route_hostname(raw: &str) -> bool {
     })
 }
 
-/// Resolves a route entry (IPv4 CIDR, plain IPv4, or RFC-1123 hostname) into validated `(ip, prefix, mask)` tuples.
+/// Normalizes a hostname or URL route entry (e.g. `https://jira.example.com/path` -> `jira.example.com`)
+/// and validates it strictly as an RFC-1123 hostname.
+pub fn normalize_route_hostname(raw: &str) -> Option<String> {
+    let mut candidate = raw.trim();
+    if candidate.is_empty() {
+        return None;
+    }
+    let lower_prefix = candidate.to_ascii_lowercase();
+    if lower_prefix.starts_with("https://") {
+        candidate = &candidate[8..];
+    } else if lower_prefix.starts_with("http://") {
+        candidate = &candidate[7..];
+    }
+    if let Some(idx) = candidate.find(['/', '?', '#']) {
+        candidate = &candidate[..idx];
+    }
+    if let Some((h, p)) = candidate.rsplit_once(':') {
+        if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok() {
+            candidate = h;
+        }
+    }
+    let cleaned = candidate.trim().trim_end_matches('.');
+    if is_valid_route_hostname(cleaned) {
+        Some(cleaned.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Resolves a route entry (IPv4 CIDR, plain IPv4, RFC-1123 hostname, or https:// URL)
+/// into validated `(ip, prefix, mask)` tuples.
 pub fn resolve_route_entry_to_cidrs(raw: &str) -> Vec<(Ipv4Addr, u8, Ipv4Addr)> {
     if let Some(parsed) = parse_valid_ipv4_cidr(raw) {
         return vec![parsed];
     }
-    let trimmed = raw.trim();
-    if !is_valid_route_hostname(trimmed) {
+    let Some(host) = normalize_route_hostname(raw) else {
         return Vec::new();
-    }
+    };
     let mut resolved = Vec::new();
-    if let Ok(addrs) = (trimmed, 443u16).to_socket_addrs() {
+    if let Ok(addrs) = (host.as_str(), 443u16).to_socket_addrs() {
         for sock in addrs {
             if let std::net::SocketAddr::V4(v4) = sock {
                 let entry = (*v4.ip(), 32u8, Ipv4Addr::new(255, 255, 255, 255));
@@ -3336,6 +3397,42 @@ fn resolve_default_vpnc_script(openconnect_path: &str) -> Option<String> {
     }
 }
 
+#[cfg(windows)]
+fn spawn_windows_nrpt_cleanup() {
+    std::thread::spawn(|| {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                "Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq 'GPClientOpen' } | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    });
+}
+
+fn escape_js_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' | '\n' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 pub fn build_custom_vpnc_wrapper_content(
     profile: &VpnProfile,
     allow_lan: bool,
@@ -3343,10 +3440,20 @@ pub fn build_custom_vpnc_wrapper_content(
     is_windows: bool,
 ) -> Option<String> {
     let mut inc: Vec<(Ipv4Addr, u8, Ipv4Addr)> = Vec::new();
+    let mut inc_hostnames: Vec<String> = Vec::new();
     for raw in &profile.custom_include_routes {
-        for entry in resolve_route_entry_to_cidrs(raw) {
-            if !inc.contains(&entry) {
-                inc.push(entry);
+        if let Some(parsed) = parse_valid_ipv4_cidr(raw) {
+            if !inc.contains(&parsed) {
+                inc.push(parsed);
+            }
+        } else if let Some(host) = normalize_route_hostname(raw) {
+            if !inc_hostnames.contains(&host) {
+                inc_hostnames.push(host.clone());
+            }
+            for entry in resolve_route_entry_to_cidrs(&host) {
+                if !inc.contains(&entry) {
+                    inc.push(entry);
+                }
             }
         }
     }
@@ -3371,53 +3478,238 @@ pub fn build_custom_vpnc_wrapper_content(
         .filter_map(|s| parse_valid_ipv4(s))
         .collect();
 
-    if inc.is_empty() && exc.is_empty() && dns.is_empty() {
+    let has_custom_inc = !inc.is_empty() || !inc_hostnames.is_empty();
+    if !has_custom_inc && exc.is_empty() && dns.is_empty() {
         return None;
     }
 
     let safe_base = base_script.replace(['"', '\r', '\n'], "");
     if is_windows {
-        let mut s = String::from("@echo off\r\nsetlocal EnableDelayedExpansion\r\n");
-        if !inc.is_empty() {
-            s.push_str(&format!("set \"CISCO_SPLIT_INC={}\"\r\n", inc.len()));
-            for (i, (ip, prefix, mask)) in inc.iter().enumerate() {
-                s.push_str(&format!("set \"CISCO_SPLIT_INC_{i}_ADDR={ip}\"\r\n"));
-                s.push_str(&format!("set \"CISCO_SPLIT_INC_{i}_MASK={mask}\"\r\n"));
-                s.push_str(&format!("set \"CISCO_SPLIT_INC_{i}_MASKLEN={prefix}\"\r\n"));
-            }
-        }
-        if !exc.is_empty() {
-            s.push_str("if not defined CISCO_SPLIT_EXC set \"CISCO_SPLIT_EXC=0\"\r\n");
-            for (ip, prefix, mask) in &exc {
-                s.push_str("set \"GP_IDX=!CISCO_SPLIT_EXC!\"\r\n");
-                s.push_str(&format!("set \"CISCO_SPLIT_EXC_!GP_IDX!_ADDR={ip}\"\r\n"));
-                s.push_str(&format!("set \"CISCO_SPLIT_EXC_!GP_IDX!_MASK={mask}\"\r\n"));
-                s.push_str(&format!("set \"CISCO_SPLIT_EXC_!GP_IDX!_MASKLEN={prefix}\"\r\n"));
-                s.push_str("set /a CISCO_SPLIT_EXC+=1\r\n");
-            }
-        }
-        if !dns.is_empty() {
-            let joined = dns
-                .iter()
-                .map(|ip| ip.to_string())
-                .collect::<Vec<_>>()
-                .join(" ");
-            s.push_str(&format!("set \"INTERNAL_IP4_DNS={joined}\"\r\n"));
-        }
-        s.push_str(&format!("cscript //nologo \"{safe_base}\"\r\nexit /b %ERRORLEVEL%\r\n"));
-        Some(s)
+        // Windows OpenConnect runs `--script` via Windows Script Host (`cscript.exe`),
+        // so the wrapper MUST be valid ES3 JScript (`.js`), not a `.cmd` batch file.
+        let base_js = escape_js_string(&safe_base);
+        let inc_js = inc
+            .iter()
+            .map(|(ip, prefix, mask)| format!("[\"{ip}\",\"{mask}\",\"{prefix}\"]"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let inc_hosts_js = inc_hostnames
+            .iter()
+            .map(|h| format!("\"{}\"", escape_js_string(h)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let exc_js = exc
+            .iter()
+            .map(|(ip, prefix, mask)| format!("[\"{ip}\",\"{mask}\",\"{prefix}\"]"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let dns_js = dns
+            .iter()
+            .map(|ip| format!("\"{ip}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+
+        let script = format!(
+            "// Auto-generated by GPClient Open — Windows Script Host (ES3 JScript) vpnc-script wrapper\r\n\
+var __gpWs = WScript.CreateObject(\"WScript.Shell\");\r\n\
+var __gpEnv = __gpWs.Environment(\"Process\");\r\n\
+var __gpReason = (__gpEnv(\"reason\") || \"\") + \"\";\r\n\
+var __gpOrigDns = (__gpEnv(\"INTERNAL_IP4_DNS\") || \"\") + \"\";\r\n\
+var __gpBaseScript = \"{base_js}\";\r\n\
+var __gpHasCustomInc = {has_custom_inc};\r\n\
+var __gpInc = [{inc_js}];\r\n\
+var __gpIncHosts = [{inc_hosts_js}];\r\n\
+var __gpExc = [{exc_js}];\r\n\
+var __gpCustomDns = [{dns_js}];\r\n\
+function __gpTrim(s) {{ return (s || \"\").replace(/^\\s+|\\s+$/g, \"\"); }}\r\n\
+function __gpIsIpv4(s) {{ return /^(?:\\d{{1,3}}\\.){{3}}\\d{{1,3}}$/.test(s); }}\r\n\
+function __gpParseIpv4List(raw) {{\r\n\
+    var parts = __gpTrim(raw).split(/\\s+/);\r\n\
+    var out = [];\r\n\
+    var seen = {{}};\r\n\
+    for (var i = 0; i < parts.length; i++) {{\r\n\
+        var tok = __gpTrim(parts[i]);\r\n\
+        if (__gpIsIpv4(tok) && !seen[tok]) {{ seen[tok] = true; out.push(tok); }}\r\n\
+    }}\r\n\
+    return out;\r\n\
+}}\r\n\
+function __gpRunCmd(cmd) {{\r\n\
+    var comspec = __gpWs.ExpandEnvironmentStrings(\"%comspec%\");\r\n\
+    var ex = __gpWs.Exec(comspec + ' /C \"' + cmd + '\" 2>&1');\r\n\
+    ex.StdIn.Close();\r\n\
+    var out = ex.StdOut.ReadAll();\r\n\
+    while (ex.Status === 0) {{ WScript.Sleep(20); }}\r\n\
+    return {{ code: ex.ExitCode, out: out }};\r\n\
+}}\r\n\
+function __gpResolveViaDns(host, dnsIp) {{\r\n\
+    var res = __gpRunCmd(\"nslookup -timeout=2 -retry=1 -type=A \" + host + \" \" + dnsIp);\r\n\
+    var lines = (res.out || \"\").split(/\\r?\\n/);\r\n\
+    var inAnswer = false;\r\n\
+    var ips = [];\r\n\
+    var seen = {{}};\r\n\
+    for (var i = 0; i < lines.length; i++) {{\r\n\
+        var line = lines[i];\r\n\
+        if (!inAnswer) {{\r\n\
+            if (/^\\s*(?:Name|Nom|Nombre|Ad)\\s*:/i.test(line)) {{ inAnswer = true; }}\r\n\
+            continue;\r\n\
+        }}\r\n\
+        var matches = line.match(/\\b\\d{{1,3}}\\.\\d{{1,3}}\\.\\d{{1,3}}\\.\\d{{1,3}}\\b/g);\r\n\
+        if (matches) {{\r\n\
+            for (var j = 0; j < matches.length; j++) {{\r\n\
+                var ip = matches[j];\r\n\
+                if (ip !== dnsIp && !seen[ip]) {{ seen[ip] = true; ips.push(ip); }}\r\n\
+            }}\r\n\
+        }}\r\n\
+    }}\r\n\
+    return ips;\r\n\
+}}\r\n\
+function __gpCleanupNrpt() {{\r\n\
+    __gpRunCmd(\"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \\\"Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object {{ $_.Comment -eq 'GPClientOpen' }} | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue\\\"\");\r\n\
+}}\r\n\
+function __gpApplyNrpt(hosts, dnsIps) {{\r\n\
+    if (hosts.length === 0 || dnsIps.length === 0) return;\r\n\
+    var dnsArr = [];\r\n\
+    for (var i = 0; i < dnsIps.length; i++) {{ dnsArr.push(\"'\" + dnsIps[i] + \"'\"); }}\r\n\
+    var cmds = [\"Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object {{ $_.Comment -eq 'GPClientOpen' }} | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue\"];\r\n\
+    for (var k = 0; k < hosts.length; k++) {{\r\n\
+        cmds.push(\"Add-DnsClientNrptRule -Namespace '\" + hosts[k] + \"' -NameServers @(\" + dnsArr.join(\",\") + \") -Comment 'GPClientOpen' -ErrorAction SilentlyContinue | Out-Null\");\r\n\
+    }}\r\n\
+    __gpRunCmd('powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"' + cmds.join('; ') + '\"');\r\n\
+    __gpRunCmd(\"ipconfig /flushdns\");\r\n\
+}}\r\n\
+var __gpOrigDnsList = __gpParseIpv4List(__gpOrigDns);\r\n\
+var __gpPreResolvedIps = {{}};\r\n\
+if (__gpHasCustomInc) {{\r\n\
+    var __gpFinalInc = [];\r\n\
+    var __gpIncSeen = {{}};\r\n\
+    for (var ii = 0; ii < __gpInc.length; ii++) {{\r\n\
+        var row = __gpInc[ii];\r\n\
+        var key = row[0] + \"/\" + row[2];\r\n\
+        if (!__gpIncSeen[key]) {{\r\n\
+            __gpIncSeen[key] = true;\r\n\
+            __gpFinalInc.push(row);\r\n\
+            if (row[2] === \"32\") {{ __gpPreResolvedIps[row[0]] = true; }}\r\n\
+        }}\r\n\
+    }}\r\n\
+    if (__gpCustomDns.length === 0 && __gpIncHosts.length > 0 && __gpOrigDnsList.length > 0) {{\r\n\
+        for (var di = 0; di < __gpOrigDnsList.length; di++) {{\r\n\
+            var dKey = __gpOrigDnsList[di] + \"/32\";\r\n\
+            if (!__gpIncSeen[dKey]) {{\r\n\
+                __gpIncSeen[dKey] = true;\r\n\
+                __gpFinalInc.push([__gpOrigDnsList[di], \"255.255.255.255\", \"32\"]);\r\n\
+            }}\r\n\
+        }}\r\n\
+    }}\r\n\
+    __gpEnv(\"CISCO_SPLIT_INC\") = String(__gpFinalInc.length);\r\n\
+    for (var fi = 0; fi < __gpFinalInc.length; fi++) {{\r\n\
+        __gpEnv(\"CISCO_SPLIT_INC_\" + fi + \"_ADDR\") = __gpFinalInc[fi][0];\r\n\
+        __gpEnv(\"CISCO_SPLIT_INC_\" + fi + \"_MASK\") = __gpFinalInc[fi][1];\r\n\
+        __gpEnv(\"CISCO_SPLIT_INC_\" + fi + \"_MASKLEN\") = __gpFinalInc[fi][2];\r\n\
+    }}\r\n\
+    __gpEnv(\"INTERNAL_IP6_ADDRESS\") = \"\";\r\n\
+    __gpEnv(\"INTERNAL_IP6_DNS\") = \"\";\r\n\
+    if (__gpCustomDns.length === 0) {{\r\n\
+        __gpEnv(\"INTERNAL_IP4_DNS\") = \"\";\r\n\
+        __gpEnv(\"CISCO_DEF_DOMAIN\") = \"\";\r\n\
+    }}\r\n\
+}}\r\n\
+if (__gpCustomDns.length > 0) {{\r\n\
+    __gpEnv(\"INTERNAL_IP4_DNS\") = __gpCustomDns.join(\" \");\r\n\
+}}\r\n\
+if (__gpHasCustomInc) {{\r\n\
+    if (__gpExc.length > 0) {{\r\n\
+        __gpEnv(\"CISCO_SPLIT_EXC\") = String(__gpExc.length);\r\n\
+        for (var ei = 0; ei < __gpExc.length; ei++) {{\r\n\
+            __gpEnv(\"CISCO_SPLIT_EXC_\" + ei + \"_ADDR\") = __gpExc[ei][0];\r\n\
+            __gpEnv(\"CISCO_SPLIT_EXC_\" + ei + \"_MASK\") = __gpExc[ei][1];\r\n\
+            __gpEnv(\"CISCO_SPLIT_EXC_\" + ei + \"_MASKLEN\") = __gpExc[ei][2];\r\n\
+        }}\r\n\
+    }} else {{\r\n\
+        __gpEnv(\"CISCO_SPLIT_EXC\") = \"\";\r\n\
+    }}\r\n\
+}} else if (__gpExc.length > 0) {{\r\n\
+    var __gpExcIdx = parseInt(__gpEnv(\"CISCO_SPLIT_EXC\"), 10);\r\n\
+    if (isNaN(__gpExcIdx) || __gpExcIdx < 0) {{ __gpExcIdx = 0; }}\r\n\
+    for (var ej = 0; ej < __gpExc.length; ej++) {{\r\n\
+        __gpEnv(\"CISCO_SPLIT_EXC_\" + __gpExcIdx + \"_ADDR\") = __gpExc[ej][0];\r\n\
+        __gpEnv(\"CISCO_SPLIT_EXC_\" + __gpExcIdx + \"_MASK\") = __gpExc[ej][1];\r\n\
+        __gpEnv(\"CISCO_SPLIT_EXC_\" + __gpExcIdx + \"_MASKLEN\") = __gpExc[ej][2];\r\n\
+        __gpExcIdx++;\r\n\
+    }}\r\n\
+    __gpEnv(\"CISCO_SPLIT_EXC\") = String(__gpExcIdx);\r\n\
+}}\r\n\
+var __gpChild = __gpWs.Exec('cscript.exe //nologo \"' + __gpBaseScript + '\"');\r\n\
+__gpChild.StdIn.Close();\r\n\
+while (__gpChild.Status === 0 || !__gpChild.StdOut.AtEndOfStream || !__gpChild.StdErr.AtEndOfStream) {{\r\n\
+    if (!__gpChild.StdOut.AtEndOfStream) {{\r\n\
+        WScript.StdOut.WriteLine(__gpChild.StdOut.ReadLine());\r\n\
+    }} else if (!__gpChild.StdErr.AtEndOfStream) {{\r\n\
+        WScript.StdErr.WriteLine(__gpChild.StdErr.ReadLine());\r\n\
+    }} else {{\r\n\
+        WScript.Sleep(20);\r\n\
+    }}\r\n\
+}}\r\n\
+var __gpExitCode = __gpChild.ExitCode;\r\n\
+if (__gpReason === \"connect\" && __gpExitCode === 0 && __gpHasCustomInc && __gpCustomDns.length === 0 && __gpIncHosts.length > 0 && __gpOrigDnsList.length > 0) {{\r\n\
+    WScript.Sleep(250);\r\n\
+    var __gpGw = __gpTrim(__gpEnv(\"INTERNAL_IP4_ADDRESS\"));\r\n\
+    var __gpTun = __gpTrim(__gpEnv(\"TUNIDX\"));\r\n\
+    var __gpNrptHosts = [];\r\n\
+    var __gpAddedIps = {{}};\r\n\
+    for (var hi = 0; hi < __gpIncHosts.length; hi++) {{\r\n\
+        var h = __gpIncHosts[hi];\r\n\
+        var resolved = [];\r\n\
+        for (var dj = 0; dj < __gpOrigDnsList.length && resolved.length === 0; dj++) {{\r\n\
+            resolved = __gpResolveViaDns(h, __gpOrigDnsList[dj]);\r\n\
+        }}\r\n\
+        var hostNeedsNrpt = false;\r\n\
+        for (var ri = 0; ri < resolved.length; ri++) {{\r\n\
+            var rip = resolved[ri];\r\n\
+            if (!__gpPreResolvedIps[rip]) {{\r\n\
+                hostNeedsNrpt = true;\r\n\
+                if (!__gpAddedIps[rip] && __gpGw && __gpTun) {{\r\n\
+                    __gpAddedIps[rip] = true;\r\n\
+                    __gpRunCmd(\"route add \" + rip + \" mask 255.255.255.255 \" + __gpGw + \" if \" + __gpTun);\r\n\
+                    WScript.Echo(\"Configured Legacy IP split-include route: \" + rip + \"/32\");\r\n\
+                }}\r\n\
+            }}\r\n\
+        }}\r\n\
+        if (hostNeedsNrpt) {{ __gpNrptHosts.push(h); }}\r\n\
+    }}\r\n\
+    if (__gpNrptHosts.length > 0) {{\r\n\
+        __gpApplyNrpt(__gpNrptHosts, __gpOrigDnsList);\r\n\
+        WScript.Echo(\"[GPClient Open] Scoped VPN split-DNS active for: \" + __gpNrptHosts.join(\", \"));\r\n\
+    }}\r\n\
+}} else if (__gpReason === \"disconnect\" && __gpHasCustomInc && __gpCustomDns.length === 0 && __gpIncHosts.length > 0) {{\r\n\
+    __gpCleanupNrpt();\r\n\
+    __gpRunCmd(\"ipconfig /flushdns\");\r\n\
+}}\r\n\
+WScript.Quit(__gpExitCode);\r\n"
+        );
+        Some(script)
     } else {
         let mut s = String::from("#!/bin/sh\n");
-        if !inc.is_empty() {
+        if has_custom_inc {
             s.push_str(&format!("export CISCO_SPLIT_INC={}\n", inc.len()));
             for (i, (ip, prefix, mask)) in inc.iter().enumerate() {
                 s.push_str(&format!("export CISCO_SPLIT_INC_{i}_ADDR={ip}\n"));
                 s.push_str(&format!("export CISCO_SPLIT_INC_{i}_MASK={mask}\n"));
                 s.push_str(&format!("export CISCO_SPLIT_INC_{i}_MASKLEN={prefix}\n"));
             }
+            s.push_str("unset INTERNAL_IP6_ADDRESS INTERNAL_IP6_DNS\n");
+            if dns.is_empty() {
+                s.push_str("unset INTERNAL_IP4_DNS CISCO_DEF_DOMAIN\n");
+            }
+            if exc.is_empty() {
+                s.push_str("unset CISCO_SPLIT_EXC\n");
+            }
         }
         if !exc.is_empty() {
-            s.push_str("GP_IDX=${CISCO_SPLIT_EXC:-0}\n");
+            if has_custom_inc {
+                s.push_str("GP_IDX=0\n");
+            } else {
+                s.push_str("GP_IDX=${CISCO_SPLIT_EXC:-0}\n");
+            }
             for (ip, prefix, mask) in &exc {
                 s.push_str(&format!("export CISCO_SPLIT_EXC_${{GP_IDX}}_ADDR={ip}\n"));
                 s.push_str(&format!("export CISCO_SPLIT_EXC_${{GP_IDX}}_MASK={mask}\n"));
@@ -3974,21 +4266,125 @@ mod tests {
             managed: false,
         };
 
-        let win_cmd = build_custom_vpnc_wrapper_content(
+        let win_js = build_custom_vpnc_wrapper_content(
             &profile,
             true,
             r"C:\Program Files\OpenConnect\vpnc-script-win.js",
             true,
         )
         .unwrap();
-        assert!(win_cmd.contains("CISCO_SPLIT_INC=1"));
-        assert!(win_cmd.contains("CISCO_SPLIT_INC_0_ADDR=10.0.0.0"));
-        assert!(win_cmd.contains("CISCO_SPLIT_INC_0_MASK=255.0.0.0"));
-        assert!(win_cmd.contains("CISCO_SPLIT_EXC_!GP_IDX!_ADDR=192.168.1.0"));
-        assert!(win_cmd.contains("CISCO_SPLIT_EXC_!GP_IDX!_ADDR=192.168.0.0"));
-        assert!(win_cmd.contains("CISCO_SPLIT_EXC_!GP_IDX!_ADDR=172.16.0.0"));
-        assert!(win_cmd.contains("INTERNAL_IP4_DNS=10.0.0.53 1.1.1.1"));
-        assert!(!win_cmd.contains("bad;route"));
+        assert!(!win_js.contains("@echo off"));
+        assert!(win_js.contains("WScript.CreateObject(\"WScript.Shell\")"));
+        assert!(win_js.contains("[\"10.0.0.0\",\"255.0.0.0\",\"8\"]"));
+        assert!(win_js.contains("[\"192.168.1.0\",\"255.255.255.0\",\"24\"]"));
+        assert!(win_js.contains("[\"192.168.0.0\",\"255.255.0.0\",\"16\"]"));
+        assert!(win_js.contains("[\"172.16.0.0\",\"255.240.0.0\",\"12\"]"));
+        assert!(win_js.contains("\"10.0.0.53\",\"1.1.1.1\""));
+        assert!(win_js.contains(r#"C:\\Program Files\\OpenConnect\\vpnc-script-win.js"#));
+        assert!(!win_js.contains("bad;route"));
+
+        // Hostname & URL normalization for split-include (including internal-only hostnames that don't resolve pre-VPN)
+        assert_eq!(
+            normalize_route_hostname("https://jira.turkcell.com.tr/secure/Dashboard.jspa").as_deref(),
+            Some("jira.turkcell.com.tr")
+        );
+        assert_eq!(
+            normalize_route_hostname("http://git.corp.local:8443/").as_deref(),
+            Some("git.corp.local")
+        );
+        assert_eq!(normalize_route_hostname("bad;calc.exe"), None);
+
+        let mut split_host_profile = profile.clone();
+        split_host_profile.custom_include_routes = vec!["https://internal-only.gpclient-test.invalid/".into()];
+        split_host_profile.custom_exclude_routes.clear();
+        split_host_profile.custom_dns.clear();
+        let host_js = build_custom_vpnc_wrapper_content(
+            &split_host_profile,
+            false,
+            r"C:\Program Files\OpenConnect\vpnc-script-win.js",
+            true,
+        )
+        .expect("internal-only hostname must still generate Windows split-include wrapper");
+        assert!(host_js.contains("var __gpHasCustomInc = true;"));
+        assert!(host_js.contains("var __gpIncHosts = [\"internal-only.gpclient-test.invalid\"];"));
+        assert!(host_js.contains("Add-DnsClientNrptRule"));
+
+        #[cfg(windows)]
+        {
+            // Verify generated ES3 JScript executes cleanly in real Windows Script Host (cscript.exe)
+            let tmp_base = std::env::temp_dir().join("gpclient_test_vpnc_base.js");
+            let tmp_wrap = std::env::temp_dir().join("gpclient_test_vpnc_wrap.js");
+            std::fs::write(
+                &tmp_base,
+                "var env = WScript.CreateObject('WScript.Shell').Environment('Process');\r\n\
+                 WScript.Echo('INC=' + env('CISCO_SPLIT_INC') + ' DNS=' + env('INTERNAL_IP4_DNS') + ' ADDR0=' + env('CISCO_SPLIT_INC_0_ADDR'));\r\n\
+                 WScript.Quit(0);\r\n",
+            )
+            .expect("write mock base script");
+            let live_js = build_custom_vpnc_wrapper_content(
+                &split_host_profile,
+                false,
+                &tmp_base.to_string_lossy(),
+                true,
+            )
+            .unwrap();
+            std::fs::write(&tmp_wrap, live_js).expect("write wrapper script");
+            let out = std::process::Command::new("cscript.exe")
+                .args(["//nologo", &tmp_wrap.to_string_lossy()])
+                .env("reason", "pre-init")
+                .env("INTERNAL_IP4_DNS", "10.218.128.140 10.207.128.119")
+                .output()
+                .expect("run cscript.exe");
+            let _ = std::fs::remove_file(&tmp_base);
+            let _ = std::fs::remove_file(&tmp_wrap);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success(),
+                "cscript wrapper failed: stdout={stdout} stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                stdout.contains("INC=2 DNS= ADDR0=10.218.128.140"),
+                "unexpected wrapper env passed to base script: {stdout}"
+            );
+
+            // Also verify allow_lan-only mode appends to server-pushed CISCO_SPLIT_EXC and preserves VPN DNS
+            let mut lan_profile = profile.clone();
+            lan_profile.custom_include_routes.clear();
+            lan_profile.custom_exclude_routes.clear();
+            lan_profile.custom_dns.clear();
+            let lan_js = build_custom_vpnc_wrapper_content(
+                &lan_profile,
+                true,
+                &tmp_base.to_string_lossy(),
+                true,
+            )
+            .unwrap();
+            std::fs::write(
+                &tmp_base,
+                "var env = WScript.CreateObject('WScript.Shell').Environment('Process');\r\n\
+                 WScript.Echo('EXC=' + env('CISCO_SPLIT_EXC') + ' DNS=' + env('INTERNAL_IP4_DNS') + ' EXC1=' + env('CISCO_SPLIT_EXC_1_ADDR'));\r\n\
+                 WScript.Quit(0);\r\n",
+            )
+            .expect("write mock lan base script");
+            std::fs::write(&tmp_wrap, lan_js).expect("write lan wrapper script");
+            let lan_out = std::process::Command::new("cscript.exe")
+                .args(["//nologo", &tmp_wrap.to_string_lossy()])
+                .env("reason", "pre-init")
+                .env("CISCO_SPLIT_EXC", "1")
+                .env("CISCO_SPLIT_EXC_0_ADDR", "52.112.0.0")
+                .env("INTERNAL_IP4_DNS", "10.218.128.140")
+                .output()
+                .expect("run cscript.exe for allow_lan");
+            let _ = std::fs::remove_file(&tmp_base);
+            let _ = std::fs::remove_file(&tmp_wrap);
+            let lan_stdout = String::from_utf8_lossy(&lan_out.stdout);
+            assert!(lan_out.status.success(), "cscript allow_lan failed: {lan_stdout}");
+            assert!(
+                lan_stdout.contains("EXC=4 DNS=10.218.128.140 EXC1=192.168.0.0"),
+                "unexpected allow_lan wrapper env: {lan_stdout}"
+            );
+        }
 
         let unix_sh = build_custom_vpnc_wrapper_content(
             &profile,

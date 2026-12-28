@@ -4719,7 +4719,22 @@ fn resolve_route_entry_android(raw: &str) -> Vec<String> {
     if let Some(cidr) = normalize_valid_cidr(raw) {
         return vec![cidr];
     }
-    let trimmed = raw.trim();
+    let mut trimmed = raw.trim();
+    let lower_prefix = trimmed.to_ascii_lowercase();
+    if lower_prefix.starts_with("https://") {
+        trimmed = &trimmed[8..];
+    } else if lower_prefix.starts_with("http://") {
+        trimmed = &trimmed[7..];
+    }
+    if let Some(idx) = trimmed.find(['/', '?', '#']) {
+        trimmed = &trimmed[..idx];
+    }
+    if let Some((h, p)) = trimmed.rsplit_once(':') {
+        if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok() {
+            trimmed = h;
+        }
+    }
+    trimmed = trimmed.trim().trim_end_matches('.');
     if trimmed.is_empty()
         || trimmed.len() > 253
         || !trimmed.contains('.')
