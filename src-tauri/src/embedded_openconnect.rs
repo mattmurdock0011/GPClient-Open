@@ -207,18 +207,52 @@ pub fn is_runtime_dir_valid(dir: &Path, expected_sha256: &str) -> bool {
 }
 
 /// Cryptographically verifies every file on disk in `dir` against an authoritative compiled-in
-/// `(name, size, sha256)` table without trusting the on-disk manifest file.
+/// `(name, size, sha256)` table without trusting the on-disk manifest file, and rejects any
+/// unexpected/sideloaded DLL, executable, subdirectory, or symlink inside `dir`.
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn verify_dir_against_authoritative(dir: &Path, expected: &[(String, u64, String)]) -> bool {
     if expected.is_empty() {
         return false;
     }
-    for (name, expected_size, expected_sha) in expected {
-        let path = dir.join(name);
-        let Ok(meta) = std::fs::metadata(&path) else {
+    let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return false;
+    }
+
+    // Reject any unexpected / sideloaded files (e.g. rogue version.dll) or subdirectories
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry_res in read_dir {
+        let Ok(entry) = entry_res else {
             return false;
         };
-        if !meta.is_file() || meta.len() != *expected_size {
+        let Ok(ft) = entry.file_type() else {
+            return false;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            return false;
+        }
+        let Some(fname) = entry.file_name().to_str().map(|s| s.to_string()) else {
+            return false;
+        };
+        let is_allowed = fname.eq_ignore_ascii_case(MANIFEST_FILENAME)
+            || expected
+                .iter()
+                .any(|(exp_name, _, _)| exp_name.eq_ignore_ascii_case(&fname));
+        if !is_allowed {
+            return false;
+        }
+    }
+
+    for (name, expected_size, expected_sha) in expected {
+        let path = dir.join(name);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != *expected_size {
             return false;
         }
         let Ok(bytes) = std::fs::read(&path) else {
@@ -278,6 +312,15 @@ fn extract_bundle_into_dir(dir: &Path, archive_bytes: &[u8], expected_sha256: &s
         ));
     }
 
+    if let Ok(existing_meta) = std::fs::symlink_metadata(dir)
+        && existing_meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "Refusing to extract runtime into symlinked directory {}",
+            dir.display()
+        ));
+    }
+
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("Failed to create runtime directory {}: {e}", dir.display()))?;
 
@@ -288,12 +331,39 @@ fn extract_bundle_into_dir(dir: &Path, archive_bytes: &[u8], expected_sha256: &s
         .map_err(|e| format!("Failed to decompress embedded OpenConnect archive: {e}"))?;
 
     let entries = parse_gpoc_archive(&raw)?;
+
+    // Purge any unexpected/sideloaded files (e.g. rogue DLLs) or subdirectories before verifying.
+    if let Ok(existing_entries) = std::fs::read_dir(dir) {
+        for item in existing_entries.flatten() {
+            let fname = item.file_name().to_string_lossy().to_string();
+            let is_expected = fname.eq_ignore_ascii_case(MANIFEST_FILENAME)
+                || entries.iter().any(|e| e.name.eq_ignore_ascii_case(&fname));
+            if !is_expected {
+                let item_path = item.path();
+                if item.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                    let _ = std::fs::remove_dir_all(&item_path);
+                } else {
+                    let _ = std::fs::remove_file(&item_path);
+                }
+            }
+        }
+    }
+
     let mut manifest = format!("sha256={expected_sha256}\n");
 
     for entry in &entries {
         let dest = dir.join(entry.name);
-        let already_matches = match std::fs::metadata(&dest) {
-            Ok(meta) if meta.is_file() && meta.len() == entry.data.len() as u64 => {
+        if let Ok(sm) = std::fs::symlink_metadata(&dest)
+            && sm.file_type().is_symlink()
+        {
+            let _ = std::fs::remove_file(&dest);
+        }
+        let already_matches = match std::fs::symlink_metadata(&dest) {
+            Ok(meta)
+                if !meta.file_type().is_symlink()
+                    && meta.is_file()
+                    && meta.len() == entry.data.len() as u64 =>
+            {
                 std::fs::read(&dest).map(|b| b == entry.data).unwrap_or(false)
             }
             _ => false,
@@ -472,6 +542,25 @@ mod tests {
         )
         .expect("re-extraction must heal tampered runtime file");
         assert!(is_runtime_dir_valid(&test_dir, EMBEDDED_ARCHIVE_SHA256));
+
+        // Dropping an unexpected/sideloaded DLL (e.g. version.dll) must fail authoritative verification
+        // and be purged cleanly upon re-extraction.
+        let authoritative = AUTHORITATIVE_MANIFEST.as_ref().expect("authoritative manifest");
+        assert!(verify_dir_against_authoritative(&test_dir, authoritative));
+        let rogue_dll = test_dir.join("version.dll");
+        std::fs::write(&rogue_dll, b"MZrogue").expect("write rogue dll");
+        assert!(
+            !verify_dir_against_authoritative(&test_dir, authoritative),
+            "rogue sideloaded DLL must fail authoritative runtime verification"
+        );
+        let _ = extract_bundle_into_dir(
+            &test_dir,
+            EMBEDDED_OPENCONNECT_GPOC,
+            EMBEDDED_ARCHIVE_SHA256,
+        )
+        .expect("re-extraction must purge rogue sideloaded DLL");
+        assert!(!rogue_dll.exists());
+        assert!(verify_dir_against_authoritative(&test_dir, authoritative));
 
         // Run extracted openconnect.exe with stripped PATH (no C:\Program Files\OpenConnect!)
         // to prove every DLL dependency is self-contained inside the extracted directory.

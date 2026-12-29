@@ -14,6 +14,7 @@ use regex::Regex;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 use tauri::{Emitter, Manager};
+use zeroize::Zeroize;
 
 use crate::backend::array_proto::{
     self, ArrayLoginOutcome, ARRAY_FLAG_DATA, ARRAY_FLAG_DATA_ALT, ARRAY_FLAG_DISCONNECT,
@@ -97,6 +98,13 @@ impl Default for AndroidRuntime {
             saml_tx: None,
             last_auto_totp_at: None,
         }
+    }
+}
+
+impl Drop for AndroidRuntime {
+    fn drop(&mut self) {
+        self.active_jnlp_cookie.zeroize();
+        self.active_proxy_url.zeroize();
     }
 }
 
@@ -954,7 +962,8 @@ impl AndroidVpnBackend {
             let mut rt = self.runtime.lock().unwrap();
             rt.tun_fd = -1;
             rt.active = false;
-            rt.active_jnlp_cookie.clear();
+            rt.active_jnlp_cookie.zeroize();
+            rt.active_proxy_url.zeroize();
         }
 
         match tunnel_result {
@@ -1011,7 +1020,8 @@ impl AndroidVpnBackend {
         let mut esp_blocked = force_tcp || has_proxy;
         let mut total_rx: u64 = 0;
         let mut total_tx: u64 = 0;
-        let latency_atomic = spawn_android_latency_probe(gateway.host.clone(), stop_flag.clone());
+        let latency_atomic =
+            spawn_android_latency_probe(gateway.host.clone(), has_proxy, stop_flag.clone());
 
         loop {
             ROAM_REQUESTED.store(false, Ordering::SeqCst);
@@ -1485,7 +1495,7 @@ impl AndroidVpnBackend {
                     read_exact_interruptible(&mut tls, &mut hdr[1..], &stop_flag)
                         .map_err(|e| format!("GPST header read error: {e}"))?;
                     if hdr[0..4] != GPST_MAGIC {
-                        return Err("GPST paket senkronizasyonu bozuldu.".to_string());
+                        return Err("GPST packet synchronization lost.".to_string());
                     }
                     let ethertype = u16::from_be_bytes([hdr[4], hdr[5]]);
                     let payload_len = u16::from_be_bytes([hdr[6], hdr[7]]) as usize;
@@ -1814,7 +1824,11 @@ X-CSTP-Address-Type: IPv4\r\n\r\n"
         let mut prev_rx: u64 = 0;
         let mut prev_tx: u64 = 0;
         let mut err_msg: Option<String> = None;
-        let latency_atomic = spawn_android_latency_probe(host_only.to_string(), stop_flag.clone());
+        let latency_atomic = spawn_android_latency_probe(
+            host_only.to_string(),
+            !settings.proxy_url.trim().is_empty(),
+            stop_flag.clone(),
+        );
 
         while !stop_flag.load(Ordering::SeqCst) {
             loop {
@@ -2321,7 +2335,11 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n"
         let mut prev_rx: u64 = 0;
         let mut prev_tx: u64 = 0;
         let mut err_msg: Option<String> = None;
-        let latency_atomic = spawn_android_latency_probe(host_only.to_string(), stop_flag.clone());
+        let latency_atomic = spawn_android_latency_probe(
+            host_only.to_string(),
+            !settings.proxy_url.trim().is_empty(),
+            stop_flag.clone(),
+        );
 
         while !stop_flag.load(Ordering::SeqCst) {
             loop {
@@ -2843,7 +2861,11 @@ Cookie: {clean_cookie}\r\n\r\n"
         let mut prev_rx: u64 = 0;
         let mut prev_tx: u64 = 0;
         let mut err_msg: Option<String> = None;
-        let latency_atomic = spawn_android_latency_probe(host_only.to_string(), stop_flag.clone());
+        let latency_atomic = spawn_android_latency_probe(
+            host_only.to_string(),
+            !settings.proxy_url.trim().is_empty(),
+            stop_flag.clone(),
+        );
 
         while !stop_flag.load(Ordering::SeqCst) {
             loop {
@@ -3317,7 +3339,11 @@ Cookie: {clean_cookie}\r\n\r\n"
         let mut prev_rx: u64 = 0;
         let mut prev_tx: u64 = 0;
         let mut err_msg: Option<String> = None;
-        let latency_atomic = spawn_android_latency_probe(host_only.to_string(), stop_flag.clone());
+        let latency_atomic = spawn_android_latency_probe(
+            host_only.to_string(),
+            !settings.proxy_url.trim().is_empty(),
+            stop_flag.clone(),
+        );
 
         while !stop_flag.load(Ordering::SeqCst) {
             loop {
@@ -3882,7 +3908,11 @@ Cookie: {clean_cookie}\r\n\r\n"
         let mut prev_rx: u64 = 0;
         let mut prev_tx: u64 = 0;
         let mut err_msg: Option<String> = None;
-        let latency_atomic = spawn_android_latency_probe(host_only.to_string(), stop_flag.clone());
+        let latency_atomic = spawn_android_latency_probe(
+            host_only.to_string(),
+            !settings.proxy_url.trim().is_empty(),
+            stop_flag.clone(),
+        );
 
         while !stop_flag.load(Ordering::SeqCst) {
             loop {
@@ -4356,7 +4386,11 @@ Cookie: {clean_cookie}\r\n\r\n"
         let mut prev_rx: u64 = 0;
         let mut prev_tx: u64 = 0;
         let mut err_msg: Option<String> = None;
-        let latency_atomic = spawn_android_latency_probe(host_only.to_string(), stop_flag.clone());
+        let latency_atomic = spawn_android_latency_probe(
+            host_only.to_string(),
+            !settings.proxy_url.trim().is_empty(),
+            stop_flag.clone(),
+        );
 
         while !stop_flag.load(Ordering::SeqCst) {
             loop {
@@ -4678,7 +4712,9 @@ fn read_exact_interruptible<R: Read>(
     buf: &mut [u8],
     stop_flag: &AtomicBool,
 ) -> Result<(), std::io::Error> {
+    const MAX_STALL_DURATION: Duration = Duration::from_secs(15);
     let mut offset = 0;
+    let mut last_progress = Instant::now();
     while offset < buf.len() {
         if stop_flag.load(Ordering::SeqCst) {
             return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "stopped"));
@@ -4687,11 +4723,20 @@ fn read_exact_interruptible<R: Read>(
             Ok(0) => {
                 return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"));
             }
-            Ok(n) => offset += n,
+            Ok(n) => {
+                offset += n;
+                last_progress = Instant::now();
+            }
             Err(e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut =>
             {
+                if last_progress.elapsed() >= MAX_STALL_DURATION {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "tunnel read stalled for 15s",
+                    ));
+                }
                 continue;
             }
             Err(e) => return Err(e),
@@ -4840,8 +4885,16 @@ fn apply_profile_custom_network(
     }
 }
 
-fn spawn_android_latency_probe(host: String, stop_flag: Arc<AtomicBool>) -> Arc<AtomicI32> {
+fn spawn_android_latency_probe(
+    host: String,
+    proxy_active: bool,
+    stop_flag: Arc<AtomicBool>,
+) -> Arc<AtomicI32> {
     let latency = Arc::new(AtomicI32::new(-1));
+    if proxy_active {
+        // Never send direct TCP probes bypassing a configured corporate HTTP/SOCKS5 proxy.
+        return latency;
+    }
     let lat_clone = Arc::clone(&latency);
     std::thread::spawn(move || {
         let bare = host

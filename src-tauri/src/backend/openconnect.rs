@@ -109,6 +109,7 @@ struct SessionRuntime {
 
     // Native HIP submission context (cleared on tunnel exit)
     active_gp_hip_ctx: Option<(String, String, GpClientIdentity, bool)>,
+    active_vpnc_wrapper_path: Option<std::path::PathBuf>,
     requested_hip_md5: Option<String>,
     hip_submitted: bool,
     telemetry_running: bool,
@@ -122,6 +123,12 @@ impl Drop for SessionRuntime {
         self.pending_password.zeroize();
         self.session_password.zeroize();
         self.pending_cert_password.zeroize();
+        if let Some((_, ref mut cookie, _, _)) = self.active_gp_hip_ctx {
+            cookie.zeroize();
+        }
+        if let Some(wrapper_path) = self.active_vpnc_wrapper_path.take() {
+            let _ = std::fs::remove_file(wrapper_path);
+        }
     }
 }
 
@@ -439,21 +446,41 @@ impl OpenConnectDesktopBackend {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&scripts_dir, std::fs::Permissions::from_mode(0o700));
         }
-        let filename = if cfg!(windows) {
-            "gpclient_vpnc_wrapper.js"
-        } else {
-            "gpclient_vpnc_wrapper.sh"
-        };
+        // Remove any prior session's temporary wrapper script before creating a fresh unique file.
+        if let Some(old_wrapper) = self.runtime.lock().unwrap().active_vpnc_wrapper_path.take() {
+            let _ = std::fs::remove_file(old_wrapper);
+        }
+        let ext = if cfg!(windows) { "js" } else { "sh" };
+        let filename = format!("gpclient_vpnc_wrapper_{}.{ext}", uuid::Uuid::new_v4());
         let dest = scripts_dir.join(filename);
-        if std::fs::write(&dest, content).is_err() {
+        let write_ok = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = f.set_permissions(std::fs::Permissions::from_mode(0o700));
+            }
+            f.write_all(content.as_bytes())?;
+            f.sync_all()?;
+            Ok(())
+        })()
+        .is_ok();
+        if !write_ok {
+            let _ = std::fs::remove_file(&dest);
             #[cfg(windows)]
             return Some(base_script);
             #[cfg(not(windows))]
             return None;
         }
+        self.runtime.lock().unwrap().active_vpnc_wrapper_path = Some(dest.clone());
         #[cfg(windows)]
         {
             let _ = std::fs::remove_file(scripts_dir.join("gpclient_vpnc_wrapper.cmd"));
+            let _ = std::fs::remove_file(scripts_dir.join("gpclient_vpnc_wrapper.js"));
             let has_inc_hosts = profile
                 .custom_include_routes
                 .iter()
@@ -463,8 +490,7 @@ impl OpenConnectDesktopBackend {
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::remove_file(scripts_dir.join("gpclient_vpnc_wrapper.sh"));
         }
         self.emit_log(
             "INFO",
@@ -1590,15 +1616,21 @@ impl OpenConnectDesktopBackend {
             rt.saw_gateway_missing = false;
             rt.saw_https_connected = false;
             rt.saw_dns_or_connect_error = false;
-            rt.pending_password.clear();
-            rt.session_password.clear();
-            rt.pending_cert_password.clear();
+            rt.pending_password.zeroize();
+            rt.session_password.zeroize();
+            rt.pending_cert_password.zeroize();
             rt.sms_prompt_active = false;
             rt.cert_prompt_active = false;
             rt.gateway_prompt_active = false;
             rt.pre_launch_cached_gateways.clear();
             rt.using_cached_gateway = false;
+            if let Some((_, ref mut cookie, _, _)) = rt.active_gp_hip_ctx {
+                cookie.zeroize();
+            }
             rt.active_gp_hip_ctx = None;
+            if let Some(wrapper_path) = rt.active_vpnc_wrapper_path.take() {
+                let _ = std::fs::remove_file(wrapper_path);
+            }
             rt.requested_hip_md5 = None;
             rt.hip_submitted = false;
             rt.telemetry_running = false;

@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.9.3 (2026-12-29) — Runtime Anti-Sideloading, Android D2D Protection & Tunnel Resilience
+
+### Security
+- **Windows Embedded Runtime Anti-Sideloading & Symlink Guard (`embedded_openconnect.rs`):** Hardened `verify_dir_against_authoritative()` and `extract_bundle_into_dir()` under `requireAdministrator` to reject symlinked runtime directories/files and fail/purge any unexpected or sideloaded files (e.g. rogue `version.dll`) outside the compiled-in SHA-256 manifest, verified by unit tests.
+- **Android 12–15 `dataExtractionRules` (`AndroidManifest.xml`, `res/xml/data_extraction_rules.xml`, `sync-android-project.mjs`):** Added explicit `<cloud-backup>` and `<device-transfer>` exclusion rules so Android 12–15 Device-to-Device (D2D) migrations cannot copy VPN profiles, logs, or encrypted vault files.
+- **Complete Memory Zeroization (`conpty_win.rs`, `openconnect.rs`, `gpst_android.rs`):** Zeroized UTF-16 ConPTY environment blocks (`https_proxy` credentials) immediately after `CreateProcessW`, zeroized `send_line` credential/cookie buffers, and zeroized active GlobalProtect session cookies and proxy URLs in both Desktop `SessionRuntime` and Android `AndroidRuntime` on disconnect and drop.
+- **Per-Session Unique `vpnc-script` Wrapper (`openconnect.rs`):** Replaced the static `gpclient_vpnc_wrapper.{js,sh}` filename with per-session `UUID` files opened with `create_new(true)` (blocking symlink attacks) and cleaned up automatically when the OpenConnect process exits.
+
+### Reliability
+- **Android Half-Open Tunnel Stall Recovery & Proxy-Safe Latency Probes (`gpst_android.rs`):** Added a 15-second no-progress deadline to `read_exact_interruptible` so silently dropped (half-open) TCP sessions abort cleanly and trigger roaming reconnect, skipped direct TCP latency probes whenever a corporate proxy is configured, and standardized the remaining GPST framing error message to English.
+
 ## v1.9.2 (2026-12-29) — Deep Security Hardening, Android IPv6 Leak Shield & Zero-Warning Builds
 
 ### Security

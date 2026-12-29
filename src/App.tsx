@@ -571,7 +571,7 @@ export function App() {
       {
         id: "settings/about",
         label: dict.nav.about,
-        subtitle: `v${envInfo?.appVersion || "1.9.2"}`,
+        subtitle: `v${envInfo?.appVersion || "1.9.3"}`,
         icon: <IconInfo className="nav-icon" />,
       },
     ];

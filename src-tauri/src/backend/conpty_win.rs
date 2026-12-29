@@ -13,6 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
+use zeroize::Zeroize;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows_sys::Win32::Globalization::{
     GetACP, GetLocaleInfoW, MultiByteToWideChar, CP_ACP, CP_UTF8, LOCALE_IDEFAULTANSICODEPAGE,
@@ -247,7 +248,7 @@ impl ConPtyProcess {
                 .chain(std::iter::once(0))
                 .collect();
 
-            let env_block: Option<Vec<u16>> = if extra_env.is_empty() {
+            let mut env_block: Option<Vec<u16>> = if extra_env.is_empty() {
                 None
             } else {
                 Some(build_unicode_env_block(extra_env))
@@ -275,6 +276,9 @@ impl ConPtyProcess {
                 &mut si_ex.StartupInfo as *mut STARTUPINFOW,
                 &mut pi,
             );
+            if let Some(ref mut block) = env_block {
+                block.zeroize();
+            }
 
             DeleteProcThreadAttributeList(attr_list);
             CloseHandle(in_read);
@@ -365,10 +369,12 @@ impl ConPtyProcess {
     pub fn send_line(&self, text: &str) -> Result<(), String> {
         let mut guard = self.input_writer.lock().unwrap();
         if let Some(writer) = guard.as_mut() {
-            let payload = format!("{text}\r");
-            writer.write_all(payload.as_bytes()).map_err(|e| e.to_string())?;
-            writer.flush().map_err(|e| e.to_string())?;
-            Ok(())
+            let mut payload = format!("{text}\r");
+            let res = writer
+                .write_all(payload.as_bytes())
+                .and_then(|_| writer.flush());
+            payload.zeroize();
+            res.map_err(|e| e.to_string())
         } else {
             Err("ConPTY input stream is closed.".to_string())
         }

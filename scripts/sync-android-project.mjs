@@ -30,6 +30,7 @@ for (const [from, to] of [
   ["AndroidManifest.xml", path.join(appDir, "src", "main", "AndroidManifest.xml")],
   ["proguard-rules.pro", path.join(appDir, "proguard-rules.pro")],
   [path.join("res", "drawable", "ic_qs_vpn.xml"), path.join(resDest, "drawable", "ic_qs_vpn.xml")],
+  [path.join("res", "xml", "data_extraction_rules.xml"), path.join(resDest, "xml", "data_extraction_rules.xml")],
   [path.join("res", "values", "themes.xml"), path.join(resDest, "values", "themes.xml")],
   [path.join("res", "values-night", "themes.xml"), path.join(resDest, "values-night", "themes.xml")],
 ]) {
@@ -91,8 +92,8 @@ extensions.configure<ApplicationExtension> {
         applicationId = "org.gpclientopen.desktop"
         minSdk = 26
         targetSdk = 35
-        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "10902").toInt()
-        versionName = tauriProperties.getProperty("tauri.android.versionName", "1.9.2")
+        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "10903").toInt()
+        versionName = tauriProperties.getProperty("tauri.android.versionName", "1.9.3")
     }
     signingConfigs {
         if (keystoreProperties.getProperty("storeFile") != null) {
