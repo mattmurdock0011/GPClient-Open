@@ -640,13 +640,29 @@ fn expand_windows_env_vars(raw: &str) -> String {
     out
 }
 
+/// Resolves a Windows binary inside `%SystemRoot%\System32` (never relying on CWD / PATH lookup).
+#[cfg(windows)]
+pub fn windows_system32_exe(relative_name: &str) -> std::path::PathBuf {
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    std::path::PathBuf::from(sys_root)
+        .join("System32")
+        .join(relative_name)
+}
+
+/// Resolves a Windows binary directly inside `%SystemRoot%` (e.g. `explorer.exe`).
+#[cfg(windows)]
+pub fn windows_root_exe(name: &str) -> std::path::PathBuf {
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    std::path::PathBuf::from(sys_root).join(name)
+}
+
 #[cfg(windows)]
 fn query_windows_reg_value(key: &str, value_name: Option<&str>) -> Option<String> {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    let mut cmd = Command::new("reg.exe");
+    let mut cmd = Command::new(windows_system32_exe("reg.exe"));
     cmd.arg("query").arg(key);
     match value_name {
         Some(v) => {
@@ -987,7 +1003,7 @@ pub fn probe_openconnect_binary(path: &str) -> Option<String> {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     let combined_lower = format!("{stdout}\n{stderr}").to_ascii_lowercase();
-    if !out.status.success() && !combined_lower.contains("openconnect") {
+    if !combined_lower.contains("openconnect") {
         return None;
     }
     let first = stdout
@@ -1025,7 +1041,10 @@ pub fn discover_and_probe_openconnect(configured: Option<&str>) -> Option<(Strin
     {
         #[cfg(all(windows, target_arch = "x86_64"))]
         {
-            // 1. Honor an explicit user-configured file/directory path first if valid.
+            // 1. Honor an explicit user-configured EXTERNAL file/directory path first if valid.
+            //    If the configured path points to our managed embedded runtime, ALWAYS run
+            //    `ensure_embedded_openconnect()` in step 2 so every extracted DLL/script is
+            //    cryptographically verified via SHA-256 before execution.
             if let Some(raw) = configured {
                 let clean = raw.trim().trim_matches('"');
                 let has_sep = clean.contains('\\') || clean.contains('/') || clean.contains(':');
@@ -1036,25 +1055,18 @@ pub fn discover_and_probe_openconnect(configured: Option<&str>) -> Option<(Strin
                     } else {
                         clean.to_string()
                     };
-                    if std::path::Path::new(&candidate).is_file() {
+                    if !crate::embedded_openconnect::is_embedded_openconnect_path(&candidate)
+                        && std::path::Path::new(&candidate).is_file()
+                    {
                         if let Some(version) = probe_openconnect_binary(&candidate) {
-                            let display_ver =
-                                if crate::embedded_openconnect::is_embedded_openconnect_path(
-                                    &candidate,
-                                ) && !version.contains("(Built-in)")
-                                {
-                                    format!("{version} (Built-in)")
-                                } else {
-                                    version
-                                };
-                            return Some((candidate, display_ver));
+                            return Some((candidate, version));
                         }
                     }
                 }
             }
 
-            // 2. Automatically extract and use GPClient Open's embedded Windows x64 OpenConnect
-            //    runtime so fresh, offline, or restricted-network PCs work with zero external setup.
+            // 2. Automatically extract / SHA-256-verify GPClient Open's embedded Windows x64
+            //    OpenConnect runtime so fresh, offline, or restricted-network PCs work securely.
             if let Ok(embedded_exe) = crate::embedded_openconnect::ensure_embedded_openconnect() {
                 let exe_str = embedded_exe.to_string_lossy().to_string();
                 if let Some(version) = probe_openconnect_binary(&exe_str) {

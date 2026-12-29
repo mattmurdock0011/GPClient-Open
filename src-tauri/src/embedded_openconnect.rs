@@ -28,6 +28,27 @@ static EMBEDDED_OPENCONNECT_GPOC: &[u8] = include_bytes!("../embedded/openconnec
 #[cfg(all(windows, target_arch = "x86_64"))]
 static EXTRACT_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+static AUTHORITATIVE_MANIFEST: LazyLock<Result<Vec<(String, u64, String)>, String>> =
+    LazyLock::new(|| {
+        let actual_sha = sha256_hex(EMBEDDED_OPENCONNECT_GPOC);
+        if actual_sha != EMBEDDED_ARCHIVE_SHA256 {
+            return Err(format!(
+                "Embedded OpenConnect archive integrity check failed (expected {EMBEDDED_ARCHIVE_SHA256}, got {actual_sha})."
+            ));
+        }
+        let mut decoder = flate2::read::GzDecoder::new(EMBEDDED_OPENCONNECT_GPOC);
+        let mut raw = Vec::with_capacity(11 * 1024 * 1024);
+        decoder
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("Failed to decompress embedded OpenConnect archive: {e}"))?;
+        let entries = parse_gpoc_archive(&raw)?;
+        Ok(entries
+            .into_iter()
+            .map(|e| (e.name.to_string(), e.data.len() as u64, sha256_hex(e.data)))
+            .collect())
+    });
+
 /// A single flat file entry unpacked from a `GPOC0001` archive.
 #[derive(Debug, PartialEq, Eq)]
 pub struct BundleEntry<'a> {
@@ -105,8 +126,20 @@ pub fn parse_gpoc_archive(raw: &[u8]) -> Result<Vec<BundleEntry<'_>>, String> {
     Ok(entries)
 }
 
-/// Checks whether a previously extracted runtime directory matches `expected_sha256` and still
-/// contains every listed file with its exact expected byte length.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Checks whether a previously extracted runtime directory matches `expected_sha256` and every
+/// listed file on disk matches its exact expected byte length AND cryptographic SHA-256 digest.
+#[allow(dead_code)]
 pub fn is_runtime_dir_valid(dir: &Path, expected_sha256: &str) -> bool {
     let manifest_path = dir.join(MANIFEST_FILENAME);
     let Ok(text) = std::fs::read_to_string(&manifest_path) else {
@@ -126,10 +159,19 @@ pub fn is_runtime_dir_valid(dir: &Path, expected_sha256: &str) -> bool {
     let mut file_count = 0usize;
 
     for line in lines {
-        let Some((name, size_str)) = line.split_once('=') else {
+        let Some((name, meta_str)) = line.split_once('=') else {
             return false;
         };
         if !is_safe_bundle_filename(name) {
+            return false;
+        }
+        // Require `size:sha256` format so every file on disk is cryptographically verified.
+        let Some((size_str, expected_file_sha)) = meta_str.split_once(':') else {
+            return false;
+        };
+        if expected_file_sha.len() != 64
+            || !expected_file_sha.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             return false;
         }
         let Ok(expected_size) = size_str.parse::<u64>() else {
@@ -140,6 +182,12 @@ pub fn is_runtime_dir_valid(dir: &Path, expected_sha256: &str) -> bool {
             return false;
         };
         if !meta.is_file() || meta.len() != expected_size {
+            return false;
+        }
+        let Ok(disk_bytes) = std::fs::read(&path) else {
+            return false;
+        };
+        if sha256_hex(&disk_bytes) != expected_file_sha.to_ascii_lowercase() {
             return false;
         }
         if name.eq_ignore_ascii_case("openconnect.exe") {
@@ -155,22 +203,35 @@ pub fn is_runtime_dir_valid(dir: &Path, expected_sha256: &str) -> bool {
     file_count > 0 && saw_exe && saw_script && saw_wintun
 }
 
+/// Cryptographically verifies every file on disk in `dir` against an authoritative compiled-in
+/// `(name, size, sha256)` table without trusting the on-disk manifest file.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn verify_dir_against_authoritative(dir: &Path, expected: &[(String, u64, String)]) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
+    for (name, expected_size, expected_sha) in expected {
+        let path = dir.join(name);
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return false;
+        };
+        if !meta.is_file() || meta.len() != *expected_size {
+            return false;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            return false;
+        };
+        if sha256_hex(&bytes) != *expected_sha {
+            return false;
+        }
+    }
+    true
+}
+
 /// Returns true if `path` points inside GPClient Open's managed embedded runtime directory.
 pub fn is_embedded_openconnect_path(path: &str) -> bool {
     path.to_ascii_lowercase()
         .contains(&BUNDLE_DIR_NAME.to_ascii_lowercase())
-}
-
-#[cfg(all(windows, target_arch = "x86_64"))]
-fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -193,7 +254,8 @@ fn candidate_runtime_dirs() -> Vec<PathBuf> {
             }
         }
     }
-    // 2. Per-user LocalAppData fallback (for read-only network shares / dev runs).
+    // 2. Per-user LocalAppData fallback (for read-only Program Files / dev runs).
+    // Note: %TEMP% is intentionally excluded to prevent shared-temp binary tampering.
     if let Some(local) = dirs::data_local_dir() {
         let p = local
             .join("GPClientOpen")
@@ -202,14 +264,6 @@ fn candidate_runtime_dirs() -> Vec<PathBuf> {
         if !dirs_out.contains(&p) {
             dirs_out.push(p);
         }
-    }
-    // 3. Temp dir last-resort fallback.
-    let tmp = std::env::temp_dir()
-        .join("GPClientOpen")
-        .join("runtime")
-        .join(BUNDLE_DIR_NAME);
-    if !dirs_out.contains(&tmp) {
-        dirs_out.push(tmp);
     }
     dirs_out
 }
@@ -262,7 +316,8 @@ fn extract_bundle_into_dir(dir: &Path, archive_bytes: &[u8], expected_sha256: &s
             }
         }
         use std::fmt::Write;
-        let _ = writeln!(&mut manifest, "{}={}", entry.name, entry.data.len());
+        let entry_sha = sha256_hex(entry.data);
+        let _ = writeln!(&mut manifest, "{}={}:{}", entry.name, entry.data.len(), entry_sha);
     }
 
     let manifest_path = dir.join(MANIFEST_FILENAME);
@@ -281,11 +336,15 @@ fn extract_bundle_into_dir(dir: &Path, archive_bytes: &[u8], expected_sha256: &s
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub fn ensure_embedded_openconnect() -> Result<PathBuf, String> {
     let _guard = EXTRACT_LOCK.lock().unwrap();
+    let authoritative = AUTHORITATIVE_MANIFEST
+        .as_ref()
+        .map_err(|e| e.clone())?;
     let candidates = candidate_runtime_dirs();
 
-    // Fast path: reuse already-verified directory without touching disk or locked DLLs.
+    // Fast path: reuse an existing directory ONLY if every file's actual SHA-256 on disk
+    // matches the authoritative compiled-in archive digest table.
     for dir in &candidates {
-        if is_runtime_dir_valid(dir, EMBEDDED_ARCHIVE_SHA256) {
+        if verify_dir_against_authoritative(dir, authoritative) {
             return Ok(dir.join("openconnect.exe"));
         }
     }
@@ -393,6 +452,24 @@ mod tests {
         assert!(exe.is_file());
         assert!(test_dir.join("vpnc-script-win.js").is_file());
         assert!(test_dir.join("wintun.dll").is_file());
+        assert!(is_runtime_dir_valid(&test_dir, EMBEDDED_ARCHIVE_SHA256));
+
+        // Same-size 1-byte tamper must be detected by cryptographic per-file SHA-256 verification
+        let script_path = test_dir.join("vpnc-script-win.js");
+        let mut tampered = std::fs::read(&script_path).expect("read extracted script");
+        tampered[0] ^= 0x01;
+        std::fs::write(&script_path, &tampered).expect("write tampered script");
+        assert!(
+            !is_runtime_dir_valid(&test_dir, EMBEDDED_ARCHIVE_SHA256),
+            "same-size byte tamper must fail SHA-256 runtime validation"
+        );
+        // Re-extracting heals the tampered file cleanly
+        let _ = extract_bundle_into_dir(
+            &test_dir,
+            EMBEDDED_OPENCONNECT_GPOC,
+            EMBEDDED_ARCHIVE_SHA256,
+        )
+        .expect("re-extraction must heal tampered runtime file");
         assert!(is_runtime_dir_valid(&test_dir, EMBEDDED_ARCHIVE_SHA256));
 
         // Run extracted openconnect.exe with stripped PATH (no C:\Program Files\OpenConnect!)

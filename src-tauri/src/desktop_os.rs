@@ -21,7 +21,7 @@ pub fn sync_autostart(at_login: &str) -> Result<(), String> {
         const VALUE_NAME: &str = "GPClientOpen";
 
         if at_login == "dont_start" {
-            let _ = Command::new("reg.exe")
+            let _ = Command::new(crate::models::windows_system32_exe("reg.exe"))
                 .args(["delete", RUN_KEY, "/v", VALUE_NAME, "/f"])
                 .creation_flags(CREATE_NO_WINDOW)
                 .output();
@@ -34,7 +34,7 @@ pub fn sync_autostart(at_login: &str) -> Result<(), String> {
             format!("\"{exe_str}\"")
         };
 
-        let out = Command::new("reg.exe")
+        let out = Command::new(crate::models::windows_system32_exe("reg.exe"))
             .args(["add", RUN_KEY, "/v", VALUE_NAME, "/t", "REG_SZ", "/d", &cmd_val, "/f"])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -165,7 +165,7 @@ pub fn copy_to_desktop_clipboard(text: &str) -> Result<(), String> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut child = Command::new("clip.exe")
+        let mut child = Command::new(crate::models::windows_system32_exe("clip.exe"))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

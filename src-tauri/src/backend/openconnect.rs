@@ -6,6 +6,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{Local, Utc};
 use regex::Regex;
+use zeroize::Zeroize;
 
 use crate::backend::gp_auth::{self, GatewayLoginAuth, GpClientIdentity, GpHttpOutcome};
 use crate::backend::VpnBackend;
@@ -112,6 +113,14 @@ struct SessionRuntime {
     post_connect_hook_ran: bool,
     last_wake_detected_at: Option<Instant>,
     last_wake_reconnect_at: Option<Instant>,
+}
+
+impl Drop for SessionRuntime {
+    fn drop(&mut self) {
+        self.pending_password.zeroize();
+        self.session_password.zeroize();
+        self.pending_cert_password.zeroize();
+    }
 }
 
 impl Default for SessionRuntime {
@@ -312,7 +321,11 @@ impl OpenConnectDesktopBackend {
             args.push(settings.hip_script_path.trim().to_string());
         }
         if let Some(proxy) = gp_auth::validate_proxy_url(&settings.proxy_url)? {
-            args.push(format!("--proxy={proxy}"));
+            // Avoid exposing proxy credentials in OS process argv (`ps` / WMI);
+            // credentialed proxy URLs are passed privately via `https_proxy` child env.
+            if !proxy_has_credentials(&proxy) {
+                args.push(format!("--proxy={proxy}"));
+            }
         }
         if let Some(script_path) = script_override.filter(|s| !s.trim().is_empty()) {
             args.push("--script".to_string());
@@ -407,7 +420,11 @@ impl OpenConnectDesktopBackend {
             args.push(settings.hip_script_path.trim().to_string());
         }
         if let Some(proxy) = gp_auth::validate_proxy_url(&settings.proxy_url)? {
-            args.push(format!("--proxy={proxy}"));
+            // Avoid exposing proxy credentials in OS process argv (`ps` / WMI);
+            // credentialed proxy URLs are passed privately via `https_proxy` child env.
+            if !proxy_has_credentials(&proxy) {
+                args.push(format!("--proxy={proxy}"));
+            }
         }
         if let Some(script_path) = script_override.filter(|s| !s.trim().is_empty()) {
             args.push("--script".to_string());
@@ -510,10 +527,11 @@ impl OpenConnectDesktopBackend {
     }
 
     fn emit_log(&self, level: &str, message: String) {
+        let scrubbed = crate::diagnostics::scrub_sensitive_line(&message);
         let entry = LogEntry {
             timestamp: Local::now().format("%H:%M:%S").to_string(),
             level: level.to_string(),
-            message: message.clone(),
+            message: scrubbed.clone(),
         };
         {
             let mut rt = self.runtime.lock().unwrap();
@@ -523,7 +541,7 @@ impl OpenConnectDesktopBackend {
                 rt.logs.drain(0..drain_count);
             }
         }
-        self.storage.append_log_line(level, &message);
+        self.storage.append_log_line(level, &scrubbed);
         if let Some(cb) = self.on_log.lock().unwrap().as_ref() {
             cb(entry);
         }
@@ -586,15 +604,29 @@ impl OpenConnectDesktopBackend {
         if let Some((gw_host, cookie, identity, ignore_cert, hip_enabled, known_md5)) = task_data {
             let backend = Arc::clone(self);
             let ip = client_ip.to_string();
-            let proxy_url = {
+            let (proxy_url, cert_pin) = {
                 let rt = self.runtime.lock().unwrap();
-                rt.active_settings
+                let p = rt
+                    .active_settings
                     .as_ref()
                     .map(|s| s.proxy_url.clone())
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                let pin = rt
+                    .original_portal_profile
+                    .as_ref()
+                    .or(rt.active_profile.as_ref())
+                    .filter(|prof| prof.server.eq_ignore_ascii_case(&gw_host))
+                    .map(|prof| prof.server_cert_pin.clone())
+                    .unwrap_or_default();
+                (p, pin)
             };
             std::thread::spawn(move || {
-                match gp_auth::build_http_client_with_proxy(&identity, ignore_cert, Some(proxy_url.as_str())) {
+                match gp_auth::build_http_client_pinned_with_proxy(
+                    &identity,
+                    ignore_cert,
+                    if cert_pin.is_empty() { None } else { Some(cert_pin.as_str()) },
+                    Some(proxy_url.as_str()),
+                ) {
                     Ok(client) => {
                         match gp_auth::submit_hip_report_if_needed(
                             &client,
@@ -693,18 +725,11 @@ impl OpenConnectDesktopBackend {
         original_portal_profile: Option<VpnProfile>,
         selected_gateway_name: Option<String>,
     ) -> Result<(), String> {
-        let oc_path = {
-            let configured = settings.openconnect_path.trim();
-            if !configured.is_empty() && Path::new(configured).is_file() {
-                configured.to_string()
-            } else if let Some(found) = crate::models::discover_openconnect_binary(Some(configured))
-            {
-                found
-            } else if cfg!(windows) {
-                return Err(format!("openconnect.exe not found: {configured}"));
-            } else {
-                configured.to_string()
-            }
+        let oc_path = resolve_verified_openconnect_path(&settings.openconnect_path)?;
+        let proxy_env_val = proxy_env_for_openconnect(&settings.proxy_url)?;
+        let extra_env: Vec<(&str, &str)> = match proxy_env_val.as_deref() {
+            Some(p) => vec![("https_proxy", p)],
+            None => Vec::new(),
         };
 
         let script_override = self.maybe_prepare_custom_vpnc_script(&oc_path, profile, settings);
@@ -791,25 +816,19 @@ impl OpenConnectDesktopBackend {
         let backend_exit = Arc::clone(self);
 
         #[cfg(windows)]
-        let proc = {
-            let quoted_args: String = args
-                .iter()
-                .map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() })
-                .collect::<Vec<_>>()
-                .join(" ");
-
-            ConPtyProcess::spawn(
-                &oc_path,
-                &quoted_args,
-                move |chunk| backend_chunk.handle_chunk(chunk),
-                move |code| backend_exit.handle_exit(code),
-            )?
-        };
-
-        #[cfg(not(windows))]
-        let proc = UnixPtyProcess::spawn(
+        let proc = ConPtyProcess::spawn_with_env(
             &oc_path,
             &args,
+            &extra_env,
+            move |chunk| backend_chunk.handle_chunk(chunk),
+            move |code| backend_exit.handle_exit(code),
+        )?;
+
+        #[cfg(not(windows))]
+        let proc = UnixPtyProcess::spawn_with_env(
+            &oc_path,
+            &args,
+            &extra_env,
             move |chunk| backend_chunk.handle_chunk(chunk),
             move |code| backend_exit.handle_exit(code),
         )?;
@@ -1885,7 +1904,7 @@ impl OpenConnectDesktopBackend {
                             if !is_still_active(&backend) {
                                 return;
                             }
-                            let output = Command::new("route.exe")
+                            let output = Command::new(crate::models::windows_system32_exe("route.exe"))
                                 .args([
                                     "add",
                                     &ip.to_string(),
@@ -1986,7 +2005,7 @@ impl OpenConnectDesktopBackend {
             }
 
             let ps_script = build_windows_nrpt_apply_script(&nrpt_hosts, &ctx.dns_servers);
-            let ps_out = Command::new("powershell.exe")
+            let ps_out = Command::new(crate::models::windows_system32_exe(r"WindowsPowerShell\v1.0\powershell.exe"))
                 .args([
                     "-NoProfile",
                     "-NonInteractive",
@@ -2089,7 +2108,7 @@ impl OpenConnectDesktopBackend {
             let mut cmd = {
                 use std::os::windows::process::CommandExt;
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                let mut c = Command::new("cmd.exe");
+                let mut c = Command::new(crate::models::windows_system32_exe("cmd.exe"));
                 c.args(["/C", &command]).creation_flags(CREATE_NO_WINDOW);
                 c
             };
@@ -2485,18 +2504,11 @@ impl OpenConnectDesktopBackend {
         settings: &AppSettings,
         identity: &GpClientIdentity,
     ) -> Result<(), String> {
-        let oc_path = {
-            let configured = settings.openconnect_path.trim();
-            if !configured.is_empty() && Path::new(configured).is_file() {
-                configured.to_string()
-            } else if let Some(found) = crate::models::discover_openconnect_binary(Some(configured))
-            {
-                found
-            } else if cfg!(windows) {
-                return Err(format!("openconnect.exe not found: {configured}"));
-            } else {
-                configured.to_string()
-            }
+        let oc_path = resolve_verified_openconnect_path(&settings.openconnect_path)?;
+        let proxy_env_val = proxy_env_for_openconnect(&settings.proxy_url)?;
+        let extra_env: Vec<(&str, &str)> = match proxy_env_val.as_deref() {
+            Some(p) => vec![("https_proxy", p)],
+            None => Vec::new(),
         };
 
         let script_override = self.maybe_prepare_custom_vpnc_script(&oc_path, portal_profile, settings);
@@ -2566,25 +2578,19 @@ impl OpenConnectDesktopBackend {
         let backend_exit = Arc::clone(self);
 
         #[cfg(windows)]
-        let proc = {
-            let quoted_args: String = args
-                .iter()
-                .map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() })
-                .collect::<Vec<_>>()
-                .join(" ");
-
-            ConPtyProcess::spawn(
-                &oc_path,
-                &quoted_args,
-                move |chunk| backend_chunk.handle_chunk(chunk),
-                move |code| backend_exit.handle_exit(code),
-            )?
-        };
-
-        #[cfg(not(windows))]
-        let proc = UnixPtyProcess::spawn(
+        let proc = ConPtyProcess::spawn_with_env(
             &oc_path,
             &args,
+            &extra_env,
+            move |chunk| backend_chunk.handle_chunk(chunk),
+            move |code| backend_exit.handle_exit(code),
+        )?;
+
+        #[cfg(not(windows))]
+        let proc = UnixPtyProcess::spawn_with_env(
+            &oc_path,
+            &args,
+            &extra_env,
             move |chunk| backend_chunk.handle_chunk(chunk),
             move |code| backend_exit.handle_exit(code),
         )?;
@@ -2614,9 +2620,14 @@ impl OpenConnectDesktopBackend {
         }
 
         let mut identity = GpClientIdentity::from_settings(&settings);
-        let client = match gp_auth::build_http_client_with_proxy(
+        let portal_pin_opt = {
+            let p = portal_profile.server_cert_pin.trim();
+            if p.is_empty() { None } else { Some(p) }
+        };
+        let client = match gp_auth::build_http_client_pinned_with_proxy(
             &identity,
             settings.ignore_cert_errors,
+            portal_pin_opt,
             Some(settings.proxy_url.as_str()),
         ) {
             Ok(c) => c,
@@ -2986,9 +2997,10 @@ impl OpenConnectDesktopBackend {
         if let Some(ver) = policy.portal_version.as_deref() {
             identity = identity.with_version(ver);
         }
-        let gw_client = gp_auth::build_http_client_with_proxy(
+        let gw_client = gp_auth::build_http_client_pinned_with_proxy(
             &identity,
             settings.ignore_cert_errors,
+            None,
             Some(settings.proxy_url.as_str()),
         )
         .unwrap_or(client);
@@ -3676,9 +3688,48 @@ pub fn is_safe_file_arg(raw: &str) -> bool {
     let t = raw.trim();
     !t.is_empty()
         && !t.starts_with('-')
+        && !t.contains('"')
         && !t.contains('\0')
         && !t.contains('\r')
         && !t.contains('\n')
+}
+
+fn proxy_has_credentials(valid_proxy_url: &str) -> bool {
+    valid_proxy_url
+        .split_once("://")
+        .map(|(_, rest)| rest.split('/').next().unwrap_or("").contains('@'))
+        .unwrap_or(false)
+}
+
+fn proxy_env_for_openconnect(raw_proxy: &str) -> Result<Option<String>, String> {
+    match gp_auth::validate_proxy_url(raw_proxy)? {
+        Some(valid) if proxy_has_credentials(&valid) => Ok(Some(valid)),
+        _ => Ok(None),
+    }
+}
+
+fn resolve_verified_openconnect_path(configured_raw: &str) -> Result<String, String> {
+    let configured = configured_raw.trim();
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        if !configured.is_empty()
+            && crate::embedded_openconnect::is_embedded_openconnect_path(configured)
+        {
+            let verified = crate::embedded_openconnect::ensure_embedded_openconnect()?;
+            return Ok(verified.to_string_lossy().to_string());
+        }
+    }
+    if !configured.is_empty() && Path::new(configured).is_file() {
+        return Ok(configured.to_string());
+    }
+    if let Some(found) = crate::models::discover_openconnect_binary(Some(configured)) {
+        return Ok(found);
+    }
+    if cfg!(windows) {
+        Err(format!("openconnect.exe not found: {configured}"))
+    } else {
+        Ok(configured.to_string())
+    }
 }
 
 /// Validates a strict RFC-1123 hostname (no whitespace, scheme, port, or shell metacharacters).
@@ -3832,7 +3883,7 @@ fn spawn_windows_nrpt_cleanup() {
         use std::os::windows::process::CommandExt;
         use std::process::{Command, Stdio};
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = Command::new("powershell.exe")
+        let _ = Command::new(crate::models::windows_system32_exe(r"WindowsPowerShell\v1.0\powershell.exe"))
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -4255,16 +4306,20 @@ function __gpParseIpv4List(raw) {{\r\n\
     }}\r\n\
     return out;\r\n\
 }}\r\n\
+var __gpSysRoot = __gpWs.ExpandEnvironmentStrings(\"%SystemRoot%\") || \"C:\\\\Windows\";\r\n\
+var __gpCscript = __gpSysRoot + \"\\\\System32\\\\cscript.exe\";\r\n\
+var __gpPowershell = __gpSysRoot + \"\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe\";\r\n\
+var __gpIpconfig = __gpSysRoot + \"\\\\System32\\\\ipconfig.exe\";\r\n\
 function __gpRunCmd(cmd) {{\r\n\
-    var comspec = __gpWs.ExpandEnvironmentStrings(\"%comspec%\");\r\n\
-    var ex = __gpWs.Exec(comspec + ' /C \"' + cmd + '\" 2>&1');\r\n\
+    var comspec = __gpSysRoot + \"\\\\System32\\\\cmd.exe\";\r\n\
+    var ex = __gpWs.Exec('\"' + comspec + '\" /C \"' + cmd + '\" 2>&1');\r\n\
     ex.StdIn.Close();\r\n\
     var out = ex.StdOut.ReadAll();\r\n\
     while (ex.Status === 0) {{ WScript.Sleep(20); }}\r\n\
     return {{ code: ex.ExitCode, out: out }};\r\n\
 }}\r\n\
 function __gpCleanupNrpt() {{\r\n\
-    __gpRunCmd(\"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \\\"Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object {{ $_.Comment -eq 'GPClientOpen' }} | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue; Clear-DnsClientCache -ErrorAction SilentlyContinue\\\"\");\r\n\
+    __gpRunCmd('\"' + __gpPowershell + '\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object {{ $_.Comment -eq \\'GPClientOpen\\' }} | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue; Clear-DnsClientCache -ErrorAction SilentlyContinue\"');\r\n\
 }}\r\n\
 var __gpOrigDnsList = __gpParseIpv4List(__gpOrigDns);\r\n\
 if (__gpHasCustomInc) {{\r\n\
@@ -4325,7 +4380,7 @@ if (__gpHasCustomInc) {{\r\n\
     }}\r\n\
     __gpEnv(\"CISCO_SPLIT_EXC\") = String(__gpExcIdx);\r\n\
 }}\r\n\
-var __gpChild = __gpWs.Exec('cscript.exe //nologo \"' + __gpBaseScript + '\"');\r\n\
+var __gpChild = __gpWs.Exec('\"' + __gpCscript + '\" //nologo \"' + __gpBaseScript + '\"');\r\n\
 __gpChild.StdIn.Close();\r\n\
 while (__gpChild.Status === 0 || !__gpChild.StdOut.AtEndOfStream || !__gpChild.StdErr.AtEndOfStream) {{\r\n\
     if (!__gpChild.StdOut.AtEndOfStream) {{\r\n\
@@ -4341,7 +4396,7 @@ if (__gpReason === \"connect\" && __gpExitCode === 0 && __gpHasCustomInc && __gp
     WScript.Echo(\"[GPClient Open] Split-DNS context: tun=\" + __gpTrim(__gpEnv(\"TUNIDX\")) + \" ip=\" + __gpTrim(__gpEnv(\"INTERNAL_IP4_ADDRESS\")) + \" dns=\" + __gpOrigDnsList.join(\",\"));\r\n\
 }} else if (__gpReason === \"disconnect\" && __gpHasCustomInc && __gpCustomDns.length === 0 && __gpIncHosts.length > 0) {{\r\n\
     __gpCleanupNrpt();\r\n\
-    __gpRunCmd(\"ipconfig /flushdns\");\r\n\
+    __gpRunCmd('\"' + __gpIpconfig + '\" /flushdns');\r\n\
 }}\r\n\
 WScript.Quit(__gpExitCode);\r\n"
         );
@@ -5124,6 +5179,7 @@ mod tests {
         assert!(is_safe_file_arg(r"C:\Certs\client.p12"));
         assert!(!is_safe_file_arg("--script=evil.sh"));
         assert!(!is_safe_file_arg("cert.pem\n--script=evil.sh"));
+        assert!(!is_safe_file_arg(r#"C:\Certs\foo" --script=evil.js"#));
     }
 
     #[test]
@@ -5160,6 +5216,15 @@ mod tests {
         assert!(args.iter().any(|a| a == "--proxy=socks5://127.0.0.1:1080"));
         assert!(args.iter().any(|a| a == "--certificate"));
         assert!(args.iter().any(|a| a == r"C:\Certs\corp-user.p12"));
+
+        // Credentialed proxy URLs must NOT appear in CLI argv (passed via https_proxy child env)
+        settings.proxy_url = "http://alice:SuperSecret@proxy.corp.local:8080".to_string();
+        let cred_args = OpenConnectDesktopBackend::build_cli_args(&profile, &settings).unwrap();
+        assert!(!cred_args.iter().any(|a| a.contains("SuperSecret") || a.starts_with("--proxy")));
+        assert_eq!(
+            proxy_env_for_openconnect(&settings.proxy_url).unwrap().as_deref(),
+            Some("http://alice:SuperSecret@proxy.corp.local:8080")
+        );
 
         settings.proxy_url = "http://proxy:8080; calc.exe".to_string();
         assert!(OpenConnectDesktopBackend::build_cli_args(&profile, &settings).is_err());

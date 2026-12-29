@@ -84,7 +84,7 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 - **Command Palette (`Ctrl/Cmd+K`) & Dynamic System Tray:** Search/switch servers, copy your assigned VPN IP (UI + tray), jump to settings, or trigger diagnostics from the keyboard; Desktop tray features a live 32×32 state-colored shield icon, one-click server switcher, OS login autostart (`--minimized`), native notifications, and global toggle hotkey (`Ctrl/Cmd+Alt+V`).
 - **Environment Tags, Pinning, Auto-Connect & Cloning:** Pin favorite servers to the top of both the server list and tray menu, label profiles as `Production`, `Staging`, `Client`, or `Personal` with instant filter chips, enable *Auto-Connect on Launch*, and clone profiles (with vault credentials) in one click.
 - **OpenConnect CLI & Cisco AnyConnect XML Importer:** Paste an existing `openconnect --protocol=...` command or upload an official Cisco `.xml` profile file to create or batch-import profiles immediately.
-- **QR Transfer & Encrypted Multi-Profile Backup (`.gpclient`):** Share any profile via QR code or `gpclient://import?...` link with optional **AES-256-GCM 4-digit PIN** password protection, or back up/restore all profiles in a single **PBKDF2-SHA256 (200k iterations) + AES-256-GCM** `.gpclient` file.
+- **QR Transfer & Encrypted Multi-Profile Backup (`.gpclient`):** Share any profile via QR code or `gpclient://import?...` link with optional **AES-256-GCM 8-digit PIN (PBKDF2-SHA256 600k)** password protection, or back up/restore all profiles in a single **PBKDF2-SHA256 (600k iterations) + AES-256-GCM** `.gpclient` file.
 - **5-Language Global Auto-Locale (`EN`, `DE`, `ES`, `FR`, `TR`):** Automatically follows the OS/device language (English default globally) with instant switching in *Settings → General*.
 
 ### Native Android Client (No Root Required)
@@ -188,7 +188,7 @@ npm run tauri build
 # Typecheck & bundle frontend
 npm run build
 
-# Run Rust checks & all 51 unit tests
+# Run Rust checks & all 53 unit tests
 cd src-tauri
 cargo check --all-targets
 cargo test --lib

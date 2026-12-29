@@ -98,6 +98,42 @@ mod ios_runtime {
         fn gpclient_swift_start_tunnel(config_json: *const c_char) -> i32;
         fn gpclient_swift_stop_tunnel() -> i32;
         fn gpclient_swift_submit_otp(code: *const c_char) -> i32;
+        fn gpclient_swift_keychain_set(account: *const c_char, secret: *const c_char) -> i32;
+        fn gpclient_swift_keychain_get(account: *const c_char) -> *mut c_char;
+        fn gpclient_swift_keychain_delete(account: *const c_char) -> i32;
+        fn gpclient_swift_free_string(ptr: *mut c_char);
+    }
+
+    pub fn ios_keychain_set(account: &str, secret: &str) -> Result<(), String> {
+        let c_acc = CString::new(account).map_err(|_| "Invalid NUL byte in keychain account".to_string())?;
+        let c_sec = CString::new(secret).map_err(|_| "Invalid NUL byte in keychain secret".to_string())?;
+        let rc = unsafe { gpclient_swift_keychain_set(c_acc.as_ptr(), c_sec.as_ptr()) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(format!("iOS Keychain save failed (code {rc}); refusing plaintext fallback."))
+        }
+    }
+
+    pub fn ios_keychain_get(account: &str) -> Option<String> {
+        let c_acc = CString::new(account).ok()?;
+        let ptr = unsafe { gpclient_swift_keychain_get(c_acc.as_ptr()) };
+        if ptr.is_null() {
+            return None;
+        }
+        let val = unsafe { CStr::from_ptr(ptr) }.to_str().ok().map(|s| s.to_string());
+        unsafe { gpclient_swift_free_string(ptr) };
+        val
+    }
+
+    pub fn ios_keychain_delete(account: &str) -> Result<(), String> {
+        let c_acc = CString::new(account).map_err(|_| "Invalid NUL byte in keychain account".to_string())?;
+        let rc = unsafe { gpclient_swift_keychain_delete(c_acc.as_ptr()) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(format!("iOS Keychain delete failed (code {rc})."))
+        }
     }
 
     pub struct IosVpnBackend {
@@ -137,13 +173,14 @@ mod ios_runtime {
         }
 
         fn emit_log(&self, level: &str, message: String) {
+            let scrubbed = crate::diagnostics::scrub_sensitive_line(&message);
             let entry = LogEntry {
                 timestamp: Local::now().format("%H:%M:%S").to_string(),
                 level: level.to_string(),
-                message: message.clone(),
+                message: scrubbed.clone(),
             };
             self.logs.lock().unwrap().push(entry.clone());
-            self.storage.append_log_line(level, &message);
+            self.storage.append_log_line(level, &scrubbed);
             if let Some(cb) = self.on_log.lock().unwrap().as_ref() {
                 cb(entry);
             }
@@ -278,7 +315,7 @@ mod ios_runtime {
 }
 
 #[cfg(target_os = "ios")]
-pub use ios_runtime::IosVpnBackend;
+pub use ios_runtime::{ios_keychain_delete, ios_keychain_get, ios_keychain_set, IosVpnBackend};
 
 #[cfg(test)]
 mod tests {

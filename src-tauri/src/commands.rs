@@ -285,7 +285,12 @@ pub fn update_settings(
 pub fn reset_settings(app: AppHandle, state: State<'_, AppState>) -> Result<AppSettings, String> {
     let fresh = {
         let mut store = state.store.lock().unwrap();
-        state.storage.reset_settings_preserving_data(&mut store)?
+        state.storage.reset_settings_preserving_data(&mut store)?;
+        if let Some(policy) = crate::managed_policy::load_managed_policy(state.storage.config_dir()) {
+            crate::managed_policy::apply_managed_policy(&mut store, &policy);
+            state.storage.save_store(&store)?;
+        }
+        store.settings.clone()
     };
     #[cfg(desktop)]
     {
@@ -401,8 +406,10 @@ pub fn respond_cert_approval(
             let mut store = state.store.lock().unwrap();
             if let Some(active_id) = store.active_profile_id.clone() {
                 if let Some(p) = store.profiles.iter_mut().find(|p| p.id == active_id) {
-                    p.server_cert_pin = pin_val;
-                    let _ = state.storage.save_store(&store);
+                    if !p.managed {
+                        p.server_cert_pin = pin_val;
+                        let _ = state.storage.save_store(&store);
+                    }
                 }
             }
         }
@@ -529,7 +536,7 @@ pub fn open_system_vpn_settings() -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        Command::new("cmd.exe")
+        Command::new(crate::models::windows_system32_exe("cmd.exe"))
             .args(["/C", "start", "", "ms-settings:network-vpn"])
             .spawn()
             .map_err(|e| format!("Failed to open system VPN settings: {e}"))?;
@@ -604,7 +611,7 @@ pub fn detect_current_wifi_ssid() -> Option<String> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let out = Command::new("netsh")
+        let out = Command::new(crate::models::windows_system32_exe("netsh.exe"))
             .args(["wlan", "show", "interfaces"])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -667,13 +674,31 @@ pub fn detect_current_wifi_ssid() -> Option<String> {
 #[tauri::command]
 pub async fn download_and_launch_update(
     app: AppHandle,
+    state: State<'_, AppState>,
     url: String,
     filename: String,
     expected_sha256: Option<String>,
 ) -> Result<String, String> {
-    if !url.starts_with("https://github.com/mattmurdock0011/GPClient-Open/releases/download/") {
+    let parsed_url = tauri::Url::parse(url.trim())
+        .map_err(|_| "Invalid update download URL.".to_string())?;
+    let path_segments: Vec<&str> = parsed_url
+        .path_segments()
+        .map(|s| s.collect())
+        .unwrap_or_default();
+    if parsed_url.scheme() != "https"
+        || parsed_url.host_str() != Some("github.com")
+        || parsed_url.query().is_some()
+        || parsed_url.fragment().is_some()
+        || !parsed_url
+            .path()
+            .starts_with("/mattmurdock0011/GPClient-Open/releases/download/")
+        || path_segments.len() != 6
+        || path_segments.iter().any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
+    {
         return Err("Only official GPClient Open GitHub Release assets can be downloaded.".to_string());
     }
+    let release_tag = path_segments[4].to_string();
+    let url_asset_name = path_segments[5];
     let safe_name: String = filename
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
@@ -686,25 +711,80 @@ pub async fn download_and_launch_update(
         || lower_name.ends_with(".deb")
         || lower_name.ends_with(".rpm")
         || lower_name.ends_with(".apk");
-    if safe_name.is_empty() || safe_name.contains("..") || !allowed_ext {
+    if safe_name.is_empty()
+        || safe_name.contains("..")
+        || !allowed_ext
+        || safe_name != url_asset_name
+    {
         return Err("Invalid or unsupported update installer filename.".to_string());
     }
+
+    let updates_base_dir = state.storage.config_dir().join("updates");
 
     tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
         use sha2::{Digest, Sha256};
         use std::io::{Read, Write};
 
-        let identity = gp_auth::GpClientIdentity {
-            client_os: "Generic",
-            os_version: std::env::consts::OS.to_string(),
-            client_version: env!("CARGO_PKG_VERSION").to_string(),
-            user_agent: format!("GPClient-Open/{}", env!("CARGO_PKG_VERSION")),
-            computer: String::new(),
-            host_id: String::new(),
-        };
-        let client = gp_auth::build_http_client(&identity, false)?;
+        let ua = format!("GPClient-Open/{}", env!("CARGO_PKG_VERSION"));
+        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("Too many redirects during update download.");
+            }
+            let url = attempt.url();
+            let host = url.host_str().unwrap_or("");
+            let allowed_host = url.scheme() == "https"
+                && (host == "github.com"
+                    || host == "objects.githubusercontent.com"
+                    || host == "release-assets.githubusercontent.com"
+                    || host == "github-releases.githubusercontent.com");
+            if allowed_host {
+                attempt.follow()
+            } else {
+                attempt.error("Blocked redirect to untrusted update host.")
+            }
+        });
+        let client = reqwest::blocking::Client::builder()
+            .user_agent(&ua)
+            .timeout(std::time::Duration::from_secs(60))
+            .redirect(redirect_policy)
+            .build()
+            .map_err(|e| format!("Failed to initialize update HTTP client: {e}"))?;
+
+        // Authoritative SHA-256 lookup directly from official GitHub Release SHA256SUMS.txt
+        let sums_url = format!(
+            "https://github.com/mattmurdock0011/GPClient-Open/releases/download/{release_tag}/SHA256SUMS.txt"
+        );
+        let sums_resp = client
+            .get(&sums_url)
+            .send()
+            .map_err(|e| gp_auth::format_reqwest_error("Failed to fetch SHA256SUMS.txt", "github.com", &e))?;
+        if !sums_resp.status().is_success() {
+            return Err(format!(
+                "Refusing to launch unverified update: official SHA256SUMS.txt unavailable (HTTP {}).",
+                sums_resp.status().as_u16()
+            ));
+        }
+        let sums_text = sums_resp
+            .text()
+            .map_err(|e| format!("Failed to read SHA256SUMS.txt: {e}"))?;
+        let official_sha256 = gp_auth::parse_sha256sums_for_asset(&sums_text, &safe_name)
+            .ok_or_else(|| {
+                "Refusing to launch unverified update: asset digest missing from official SHA256SUMS.txt."
+                    .to_string()
+            })?;
+
+        if let Some(caller_sha) = expected_sha256
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        {
+            if caller_sha != official_sha256 {
+                return Err("Update SHA-256 digest mismatch against official SHA256SUMS.txt.".to_string());
+            }
+        }
+
         let mut resp = client
-            .get(&url)
+            .get(parsed_url.as_str())
             .send()
             .map_err(|e| gp_auth::format_reqwest_error("Update download failed", "github.com", &e))?;
         if !resp.status().is_success() {
@@ -712,12 +792,22 @@ pub async fn download_and_launch_update(
         }
 
         let total = resp.content_length().unwrap_or(0);
-        let dir = std::env::temp_dir().join("GPClientOpen-Updates");
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let dest = dir.join(&safe_name);
-        let mut file = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
+        // Use a private per-user updates folder with a unique UUID subdirectory (never shared %TEMP%)
+        let run_dir = updates_base_dir.join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&updates_base_dir, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let dest = run_dir.join(&safe_name);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+            .map_err(|e| e.to_string())?;
 
-        let mut hasher = Sha256::new();
         let mut buf = [0u8; 32768];
         let mut downloaded: u64 = 0;
         let mut last_pct: u8 = 255;
@@ -728,7 +818,6 @@ pub async fn download_and_launch_update(
                 break;
             }
             file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-            hasher.update(&buf[..n]);
             downloaded += n as u64;
 
             let pct = if total > 0 {
@@ -749,38 +838,8 @@ pub async fn download_and_launch_update(
                 );
             }
         }
+        file.sync_all().map_err(|e| e.to_string())?;
         drop(file);
-
-        let mut resolved_sha256 = expected_sha256
-            .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
-
-        // Fail-closed: if caller did not supply a SHA-256 digest, fetch official SHA256SUMS.txt from the same tag
-        if resolved_sha256.is_none() {
-            if let Some((tag_base, _)) = url.rsplit_once('/') {
-                let sums_url = format!("{tag_base}/SHA256SUMS.txt");
-                if let Ok(sums_resp) = client.get(&sums_url).send() {
-                    if sums_resp.status().is_success() {
-                        if let Ok(sums_text) = sums_resp.text() {
-                            resolved_sha256 =
-                                gp_auth::parse_sha256sums_for_asset(&sums_text, &safe_name);
-                        }
-                    }
-                }
-            }
-        }
-
-        let expected = match resolved_sha256 {
-            Some(h) => h,
-            None => {
-                let _ = std::fs::remove_file(&dest);
-                return Err(
-                    "Refusing to launch unverified update: no official SHA-256 checksum available."
-                        .to_string(),
-                );
-            }
-        };
 
         let _ = app.emit(
             "vpn://update-progress",
@@ -791,10 +850,22 @@ pub async fn download_and_launch_update(
                 stage: "verifying".to_string(),
             },
         );
+        // Hash the closed file on disk immediately before launch
+        let mut verify_file = std::fs::File::open(&dest).map_err(|e| e.to_string())?;
+        let mut hasher = Sha256::new();
+        loop {
+            let n = verify_file.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        drop(verify_file);
         let digest = hasher.finalize();
         let actual: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        if actual != expected {
+        if actual != official_sha256 {
             let _ = std::fs::remove_file(&dest);
+            let _ = std::fs::remove_dir(&run_dir);
             return Err("SHA-256 integrity verification failed for downloaded update.".to_string());
         }
 
@@ -811,7 +882,7 @@ pub async fn download_and_launch_update(
         #[cfg(windows)]
         {
             if safe_name.to_ascii_lowercase().ends_with(".msi") {
-                Command::new("msiexec.exe")
+                Command::new(crate::models::windows_system32_exe("msiexec.exe"))
                     .args(["/i", &dest.to_string_lossy()])
                     .spawn()
                     .map_err(|e| format!("Failed to launch MSI installer: {e}"))?;
@@ -891,7 +962,7 @@ pub fn launch_openconnect_setup(
             .into_iter()
             .find(|p| Path::new(p).is_file())
             .or_else(|| {
-                Command::new("where.exe")
+                Command::new(crate::models::windows_system32_exe("where.exe"))
                     .arg("choco")
                     .creation_flags(CREATE_NO_WINDOW)
                     .output()
@@ -907,16 +978,10 @@ pub fn launch_openconnect_setup(
             });
 
         if let Some(choco_bin) = choco_exe {
-            let escaped = choco_bin.replace('\'', "''");
-            let ps_cmd = format!(
-                "Write-Host 'GPClient Open — Installing OpenConnect...' -ForegroundColor Cyan; \
-                 & '{escaped}' install openconnect -y; \
-                 Write-Host 'Installation complete. Return to GPClient Open or click Rescan.' -ForegroundColor Green"
-            );
-            Command::new("powershell.exe")
-                .args(["-NoExit", "-Command", &ps_cmd])
+            Command::new(&choco_bin)
+                .args(["install", "openconnect", "-y"])
                 .spawn()
-                .map_err(|e| format!("Failed to open setup terminal: {e}"))?;
+                .map_err(|e| format!("Failed to launch Chocolatey installer: {e}"))?;
             return Ok("choco".to_string());
         }
 
@@ -954,7 +1019,7 @@ pub fn reveal_log_file(state: State<'_, AppState>) -> Result<(), String> {
     #[cfg(windows)]
     {
         let arg = format!("/select,{}", target.display());
-        Command::new("explorer.exe")
+        Command::new(crate::models::windows_root_exe("explorer.exe"))
             .arg(arg)
             .spawn()
             .map_err(|e| e.to_string())?;

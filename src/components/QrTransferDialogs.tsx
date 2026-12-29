@@ -500,7 +500,7 @@ export function QrImportDialog({ open, dict, onClose, onImport }: QrImportDialog
                 id="inp-qr-pin"
                 type="text"
                 inputMode="numeric"
-                maxLength={6}
+                maxLength={12}
                 className="text-input mono"
                 value={pin}
                 onChange={(e) => setPin(e.target.value)}

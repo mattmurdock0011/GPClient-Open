@@ -10,9 +10,19 @@ use crate::models::{
     EnvironmentInfo, LogEntry, NetworkDiagnosticsResult, PersistedStore, VpnStatusSnapshot,
 };
 
+static SCRUB_AUTH_HEADER_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(Authorization|Proxy-Authorization)\s*:\s*(?:(?:Bearer|Basic|Digest|Negotiate|NTLM)\s+)?[^\s;\r\n]+")
+        .unwrap()
+});
+static SCRUB_BEARER_TOKEN_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}").unwrap()
+});
+static SCRUB_COOKIE_HEADER_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(Set-Cookie|Cookie)\s*:\s*[^\r\n]+").unwrap()
+});
 static SCRUB_SECRET_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(authcookie|portal-userauthcookie|portal-prelogonuserauthcookie|prelogin-cookie|SVPNCOOKIE|DSID|MRHSession|AN_global_var_cookie|an_session|webvpn|inputStr|password|passcode|credential|secret|Set-Cookie|Cookie|Authorization|Bearer)\s*([=:])\s*([^\s&;\r\n]+)",
+        r"(?i)(authcookie|portal-userauthcookie|portal-prelogonuserauthcookie|prelogin-cookie|SVPNCOOKIE|DSID|MRHSession|AN_global_var_cookie|an_session|webvpn|inputStr|password|passcode|credential|secret)\s*([=:])\s*([^\s&;\r\n]+)",
     )
     .unwrap()
 });
@@ -128,7 +138,7 @@ fn detect_system_dns_servers() -> Vec<String> {
         use std::process::Command;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-        if let Ok(res) = Command::new("netsh")
+        if let Ok(res) = Command::new(crate::models::windows_system32_exe("netsh.exe"))
             .args(["interface", "ip", "show", "dnsservers"])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -186,9 +196,12 @@ fn detect_system_dns_servers() -> Vec<String> {
 }
 
 pub fn scrub_sensitive_line(line: &str) -> String {
-    let pass1 = SCRUB_SECRET_REGEX.replace_all(line, "$1$2[REDACTED]");
+    let pass0 = SCRUB_AUTH_HEADER_REGEX.replace_all(line, "$1: [REDACTED]");
+    let pass1 = SCRUB_BEARER_TOKEN_REGEX.replace_all(&pass0, "$1 [REDACTED]");
+    let pass2 = SCRUB_COOKIE_HEADER_REGEX.replace_all(&pass1, "$1: [REDACTED]");
+    let pass3 = SCRUB_SECRET_REGEX.replace_all(&pass2, "$1$2[REDACTED]");
     SCRUB_URL_CREDS_REGEX
-        .replace_all(&pass1, "$1[REDACTED]@")
+        .replace_all(&pass3, "$1[REDACTED]@")
         .into_owned()
 }
 
@@ -295,7 +308,7 @@ mod tests {
 
     #[test]
     fn scrubs_cookies_passwords_and_bearer_tokens_from_logs() {
-        let raw = "POST /ssl-vpn/login.esp authcookie=SECRET123&portal-userauthcookie=XYZ999 SVPNCOOKIE=forti_tok DSID=pulse_sid_88 MRHSession=f5_mrh_77 AN_global_var_cookie=arr_tok_55 --proxy=http://alice:SuperSecret@proxy.corp:8080 otpauth://totp/Corp?secret=JBSWY3DPEHPK3PXP Authorization: Bearer eyJhbGciOi";
+        let raw = "POST /ssl-vpn/login.esp authcookie=SECRET123&portal-userauthcookie=XYZ999 SVPNCOOKIE=forti_tok DSID=pulse_sid_88 MRHSession=f5_mrh_77 AN_global_var_cookie=arr_tok_55 --proxy=http://alice:SuperSecret@proxy.corp:8080 otpauth://totp/Corp?secret=JBSWY3DPEHPK3PXP Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig Proxy-Authorization: Basic dXNlcjpwYXNz";
         let scrubbed = scrub_sensitive_line(raw);
         assert!(!scrubbed.contains("SECRET123"));
         assert!(!scrubbed.contains("XYZ999"));
@@ -305,11 +318,20 @@ mod tests {
         assert!(!scrubbed.contains("arr_tok_55"));
         assert!(!scrubbed.contains("SuperSecret"));
         assert!(!scrubbed.contains("JBSWY3DPEHPK3PXP"));
+        assert!(!scrubbed.contains("eyJhbGciOi"));
+        assert!(!scrubbed.contains("dXNlcjpwYXNz"));
         assert!(scrubbed.contains("authcookie=[REDACTED]"));
         assert!(scrubbed.contains("SVPNCOOKIE=[REDACTED]"));
         assert!(scrubbed.contains("DSID=[REDACTED]"));
         assert!(scrubbed.contains("MRHSession=[REDACTED]"));
         assert!(scrubbed.contains("AN_global_var_cookie=[REDACTED]"));
         assert!(scrubbed.contains("--proxy=http://[REDACTED]@proxy.corp:8080"));
+        assert!(scrubbed.contains("Authorization: [REDACTED]"));
+        assert!(scrubbed.contains("Proxy-Authorization: [REDACTED]"));
+
+        let multi_cookie = "Cookie: a=1; session=TopSecretCookie999; other=val";
+        let scrubbed_cookie = scrub_sensitive_line(multi_cookie);
+        assert!(!scrubbed_cookie.contains("TopSecretCookie999"));
+        assert_eq!(scrubbed_cookie, "Cookie: [REDACTED]");
     }
 }

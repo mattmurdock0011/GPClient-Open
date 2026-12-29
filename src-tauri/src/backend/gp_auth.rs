@@ -145,13 +145,11 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAllCertsVerifier {
     }
 }
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
 #[derive(Debug)]
 struct PinnedCertVerifier {
     expected_pin: String,
 }
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
 impl rustls::client::danger::ServerCertVerifier for PinnedCertVerifier {
     fn verify_server_cert(
         &self,
@@ -565,27 +563,44 @@ pub fn verify_cert_pin_sha256(cert_der: &[u8], expected_pin: &str) -> bool {
     ct_eq_bytes(cert_hex.as_bytes(), expected_val.to_ascii_lowercase().as_bytes())
 }
 
+/// Builds a strict `rustls` `ClientConfig` enforcing a constant-time X.509 SPKI `pin-sha256:`
+/// certificate pin with real TLS 1.2/1.3 signature verification across all platforms.
+#[allow(deprecated)]
+pub fn build_pinned_rustls_config(expected_pin: &str) -> Result<rustls::ClientConfig, String> {
+    let pin = expected_pin.trim();
+    if pin.is_empty() {
+        return Err("Certificate pin cannot be empty.".to_string());
+    }
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("Failed to set minimum TLS version: {e}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(std::sync::Arc::new(PinnedCertVerifier {
+            expected_pin: pin.to_string(),
+        }))
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(cfg)
+}
+
 #[cfg(any(target_os = "android", target_os = "ios"))]
 #[allow(deprecated)] // ring avoids CMake/NASM cross-compile deps on mobile targets
 pub fn build_android_rustls_config_pinned(
     ignore_cert_errors: bool,
     cert_pin: Option<&str>,
 ) -> Result<rustls::ClientConfig, String> {
+    let pin_clean = cert_pin.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(pin) = pin_clean {
+        return build_pinned_rustls_config(pin);
+    }
+
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("Failed to set minimum TLS version: {e}"))?;
 
-    let pin_clean = cert_pin.map(str::trim).filter(|s| !s.is_empty());
-
-    let mut cfg = if let Some(pin) = pin_clean {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(std::sync::Arc::new(PinnedCertVerifier {
-                expected_pin: pin.to_string(),
-            }))
-            .with_no_client_auth()
-    } else if ignore_cert_errors {
+    let mut cfg = if ignore_cert_errors {
         builder
             .dangerous()
             .with_custom_certificate_verifier(std::sync::Arc::new(AcceptAllCertsVerifier))
@@ -650,6 +665,7 @@ pub fn validate_proxy_url(raw: &str) -> Result<Option<String>, String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedProxy {
     pub is_socks5: bool,
+    pub is_https: bool,
     pub host: String,
     pub port: u16,
     pub auth: Option<(String, String)>,
@@ -664,6 +680,7 @@ pub fn parse_proxy_parts(proxy_url: &str) -> Result<ParsedProxy, String> {
         .ok_or_else(|| "Missing proxy scheme.".to_string())?;
     let scheme_l = scheme.to_ascii_lowercase();
     let is_socks5 = scheme_l == "socks5" || scheme_l == "socks5h";
+    let is_https = scheme_l == "https";
     let authority = rest.split('/').next().unwrap_or("");
     let (auth, host_port) = match authority.rsplit_once('@') {
         Some((creds, hp)) => {
@@ -674,7 +691,13 @@ pub fn parse_proxy_parts(proxy_url: &str) -> Result<ParsedProxy, String> {
         }
         None => (None, authority),
     };
-    let default_port = if is_socks5 { 1080 } else { 8080 };
+    let default_port = if is_socks5 {
+        1080
+    } else if is_https {
+        443
+    } else {
+        8080
+    };
     let (host, port) = match host_port.rsplit_once(':') {
         Some((h, p)) => (
             h.trim().to_string(),
@@ -689,6 +712,7 @@ pub fn parse_proxy_parts(proxy_url: &str) -> Result<ParsedProxy, String> {
     }
     Ok(ParsedProxy {
         is_socks5,
+        is_https,
         host,
         port,
         auth,
@@ -703,6 +727,13 @@ pub fn connect_tcp_stream(
     proxy_url: Option<&str>,
     timeout: Duration,
 ) -> Result<TcpStream, String> {
+    if target_host.is_empty()
+        || target_host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@'))
+    {
+        return Err("Invalid target hostname for TCP connection.".to_string());
+    }
     let proxy_clean = match proxy_url {
         Some(raw) if !raw.trim().is_empty() => Some(parse_proxy_parts(raw)?),
         _ => None,
@@ -717,6 +748,12 @@ pub fn connect_tcp_stream(
         return TcpStream::connect_timeout(&addr, timeout)
             .map_err(|e| format!("TCP connection failed ({target_host}:{target_port}): {e}"));
     };
+
+    if proxy.is_https {
+        return Err(
+            "HTTPS proxy tunneling over raw sockets is not supported; refusing cleartext proxy downgrade. Use an http:// or socks5:// proxy.".to_string(),
+        );
+    }
 
     let proxy_addr = (proxy.host.as_str(), proxy.port)
         .to_socket_addrs()
@@ -855,19 +892,39 @@ Proxy-Connection: Keep-Alive\r\n\r\n"
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn build_http_client(identity: &GpClientIdentity, ignore_cert_errors: bool) -> Result<Client, String> {
-    build_http_client_with_proxy(identity, ignore_cert_errors, None)
+    build_http_client_pinned_with_proxy(identity, ignore_cert_errors, None, None)
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[allow(dead_code)]
 pub fn build_http_client_with_proxy(
     identity: &GpClientIdentity,
     ignore_cert_errors: bool,
     proxy_url: Option<&str>,
 ) -> Result<Client, String> {
+    build_http_client_pinned_with_proxy(identity, ignore_cert_errors, None, proxy_url)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn build_http_client_pinned_with_proxy(
+    identity: &GpClientIdentity,
+    ignore_cert_errors: bool,
+    cert_pin: Option<&str>,
+    proxy_url: Option<&str>,
+) -> Result<Client, String> {
     let mut builder = Client::builder()
         .user_agent(&identity.user_agent)
-        .timeout(Duration::from_secs(20))
-        .danger_accept_invalid_certs(ignore_cert_errors);
+        .timeout(Duration::from_secs(20));
+
+    let pin_clean = cert_pin.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(pin) = pin_clean {
+        // Enforce strict constant-time X.509 SPKI pin-sha256 verification via rustls on Desktop
+        let tls_cfg = build_pinned_rustls_config(pin)?;
+        builder = builder.tls_backend_preconfigured(tls_cfg);
+    } else {
+        builder = builder.danger_accept_invalid_certs(ignore_cert_errors);
+    }
+
     if let Some(raw) = proxy_url {
         if let Some(valid) = validate_proxy_url(raw)? {
             let proxy = reqwest::Proxy::all(&valid)
@@ -899,9 +956,9 @@ pub fn build_http_client_pinned_with_proxy(
         .tls_backend_preconfigured(tls_cfg);
     if let Some(raw) = proxy_url {
         if let Some(valid) = validate_proxy_url(raw)? {
-            if let Ok(proxy) = reqwest::Proxy::all(&valid) {
-                builder = builder.proxy(proxy);
-            }
+            let proxy = reqwest::Proxy::all(&valid)
+                .map_err(|e| format!("Invalid proxy configuration: {e}"))?;
+            builder = builder.proxy(proxy);
         }
     }
     builder
@@ -2982,5 +3039,29 @@ thisForm.inputStr.value = "5ef64e83000119ed";"#;
         // WinSock WSAHOST_NOT_FOUND (11001) is always DNS, never TLS
         assert!(is_dns_cause("", "", &[11001]));
         assert!(!is_tls_cause("ssl", "tls", &[11001]));
+    }
+
+    #[test]
+    fn rejects_https_proxy_cleartext_downgrade_and_crlf_host_in_tcp_connect() {
+        let https_err = connect_tcp_stream(
+            "vpn.example.com",
+            443,
+            Some("https://alice:secret@proxy.corp.example:443"),
+            Duration::from_secs(1),
+        )
+        .expect_err("https:// proxy over raw TCP must fail closed");
+        assert!(https_err.contains("cleartext proxy downgrade"));
+
+        let crlf_err = connect_tcp_stream(
+            "vpn.example.com\r\nX-Injected: yes",
+            443,
+            Some("http://proxy.corp.example:8080"),
+            Duration::from_secs(1),
+        )
+        .expect_err("CRLF in target host must be rejected");
+        assert!(crlf_err.contains("Invalid target hostname"));
+
+        assert!(build_pinned_rustls_config("pin-sha256:AAAA").is_ok());
+        assert!(build_pinned_rustls_config("").is_err());
     }
 }

@@ -193,10 +193,11 @@ impl AndroidVpnBackend {
     }
 
     fn emit_log(&self, level: &str, message: String) {
+        let scrubbed = crate::diagnostics::scrub_sensitive_line(&message);
         let entry = LogEntry {
             timestamp: Local::now().format("%H:%M:%S").to_string(),
             level: level.to_string(),
-            message: message.clone(),
+            message: scrubbed.clone(),
         };
         {
             let mut rt = self.runtime.lock().unwrap();
@@ -206,7 +207,7 @@ impl AndroidVpnBackend {
                 rt.logs.drain(0..drain);
             }
         }
-        self.storage.append_log_line(level, &message);
+        self.storage.append_log_line(level, &scrubbed);
         if let Some(cb) = self.on_log.lock().unwrap().as_ref() {
             cb(entry);
         }

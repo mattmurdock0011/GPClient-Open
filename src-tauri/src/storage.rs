@@ -1,4 +1,4 @@
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(target_os = "android")]
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
@@ -269,6 +269,10 @@ impl StorageManager {
             .cloned()
             .ok_or_else(|| "Selected VPN profile was not found.".to_string())?;
 
+        if src.managed {
+            return Err("Managed corporate VPN profiles cannot be duplicated.".to_string());
+        }
+
         let new_id = Uuid::new_v4().to_string();
         let clean_suffix = suffix.trim();
         let new_name = if clean_suffix.is_empty() {
@@ -475,52 +479,46 @@ impl StorageManager {
         }
     }
 
-    // Mobile hardware-backed AndroidKeyStore AES-256-GCM vault (transparent migration from FBE JSON)
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    // Mobile hardware-backed AndroidKeyStore AES-256-GCM vault (Android)
+    #[cfg(target_os = "android")]
     fn mobile_vault_path(&self) -> PathBuf {
         self.config_dir.join("vault.json")
     }
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "android")]
     fn load_mobile_vault(&self) -> HashMap<String, String> {
         let Ok(raw) = fs::read_to_string(self.mobile_vault_path()) else {
             return HashMap::new();
         };
-        #[cfg(target_os = "android")]
         let decoded = crate::backend::gpst_android::jni_decrypt_vault(&raw).unwrap_or(raw);
-        #[cfg(not(target_os = "android"))]
-        let decoded = raw;
         serde_json::from_str(&decoded).unwrap_or_default()
     }
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "android")]
     fn save_mobile_vault(&self, map: &HashMap<String, String>) -> Result<(), String> {
         fs::create_dir_all(&self.config_dir).map_err(|e| e.to_string())?;
         harden_dir_permissions(&self.config_dir);
         let json = serde_json::to_string(map).map_err(|e| e.to_string())?;
-        #[cfg(target_os = "android")]
         let payload = crate::backend::gpst_android::jni_encrypt_vault(&json)
             .filter(|s| s.starts_with("AKS1:") && s.len() > 16)
             .ok_or_else(|| {
                 "Hardware AndroidKeyStore encryption failed; refusing to write plaintext credentials."
                     .to_string()
             })?;
-        #[cfg(not(target_os = "android"))]
-        let payload = json;
         let path = self.mobile_vault_path();
         fs::write(&path, payload).map_err(|e| e.to_string())?;
         harden_file_permissions(&path);
         Ok(())
     }
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "android")]
     pub fn set_password(&self, profile_id: &str, password: &str) -> Result<(), String> {
         let mut map = self.load_mobile_vault();
         map.insert(profile_id.to_string(), password.to_string());
         self.save_mobile_vault(&map)
     }
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "android")]
     pub fn get_password(&self, profile_id: &str) -> Option<String> {
         self.load_mobile_vault()
             .get(profile_id)
@@ -528,26 +526,26 @@ impl StorageManager {
             .filter(|s| !s.is_empty())
     }
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "android")]
     pub fn has_password(&self, profile_id: &str) -> bool {
         self.get_password(profile_id).is_some()
     }
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "android")]
     pub fn delete_password(&self, profile_id: &str) -> Result<(), String> {
         let mut map = self.load_mobile_vault();
         map.remove(profile_id);
         self.save_mobile_vault(&map)
     }
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "android")]
     pub fn set_portal_cookie(&self, profile_id: &str, cookie: &str) -> Result<(), String> {
         let mut map = self.load_mobile_vault();
         map.insert(format!("{profile_id}:gp_portal_cookie"), cookie.to_string());
         self.save_mobile_vault(&map)
     }
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "android")]
     pub fn get_portal_cookie(&self, profile_id: &str) -> Option<String> {
         self.load_mobile_vault()
             .get(&format!("{profile_id}:gp_portal_cookie"))
@@ -555,21 +553,21 @@ impl StorageManager {
             .filter(|s| !s.is_empty())
     }
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "android")]
     pub fn delete_portal_cookie(&self, profile_id: &str) -> Result<(), String> {
         let mut map = self.load_mobile_vault();
         map.remove(&format!("{profile_id}:gp_portal_cookie"));
         self.save_mobile_vault(&map)
     }
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "android")]
     pub fn set_totp_secret(&self, profile_id: &str, secret: &str) -> Result<(), String> {
         let mut map = self.load_mobile_vault();
         map.insert(format!("{profile_id}:totp_secret"), secret.to_string());
         self.save_mobile_vault(&map)
     }
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "android")]
     pub fn get_totp_secret(&self, profile_id: &str) -> Option<String> {
         self.load_mobile_vault()
             .get(&format!("{profile_id}:totp_secret"))
@@ -577,26 +575,26 @@ impl StorageManager {
             .filter(|s| !s.is_empty())
     }
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "android")]
     pub fn has_totp_secret(&self, profile_id: &str) -> bool {
         self.get_totp_secret(profile_id).is_some()
     }
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "android")]
     pub fn delete_totp_secret(&self, profile_id: &str) -> Result<(), String> {
         let mut map = self.load_mobile_vault();
         map.remove(&format!("{profile_id}:totp_secret"));
         self.save_mobile_vault(&map)
     }
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "android")]
     pub fn set_client_cert_password(&self, profile_id: &str, password: &str) -> Result<(), String> {
         let mut map = self.load_mobile_vault();
         map.insert(format!("{profile_id}:cert_pass"), password.to_string());
         self.save_mobile_vault(&map)
     }
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "android")]
     pub fn get_client_cert_password(&self, profile_id: &str) -> Option<String> {
         self.load_mobile_vault()
             .get(&format!("{profile_id}:cert_pass"))
@@ -604,16 +602,95 @@ impl StorageManager {
             .filter(|s| !s.is_empty())
     }
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "android")]
     pub fn has_client_cert_password(&self, profile_id: &str) -> bool {
         self.get_client_cert_password(profile_id).is_some()
     }
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "android")]
     pub fn delete_client_cert_password(&self, profile_id: &str) -> Result<(), String> {
         let mut map = self.load_mobile_vault();
         map.remove(&format!("{profile_id}:cert_pass"));
         self.save_mobile_vault(&map)
+    }
+
+    // iOS fail-closed App Group hardware Keychain vault via IosSecurityBridge.swift C-ABI
+    #[cfg(target_os = "ios")]
+    pub fn set_password(&self, profile_id: &str, password: &str) -> Result<(), String> {
+        crate::backend::ios_ffi::ios_keychain_set(profile_id, password)
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn get_password(&self, profile_id: &str) -> Option<String> {
+        crate::backend::ios_ffi::ios_keychain_get(profile_id).filter(|s| !s.is_empty())
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn has_password(&self, profile_id: &str) -> bool {
+        self.get_password(profile_id).is_some()
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn delete_password(&self, profile_id: &str) -> Result<(), String> {
+        crate::backend::ios_ffi::ios_keychain_delete(profile_id)
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn set_portal_cookie(&self, profile_id: &str, cookie: &str) -> Result<(), String> {
+        crate::backend::ios_ffi::ios_keychain_set(&format!("{profile_id}:gp_portal_cookie"), cookie)
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn get_portal_cookie(&self, profile_id: &str) -> Option<String> {
+        crate::backend::ios_ffi::ios_keychain_get(&format!("{profile_id}:gp_portal_cookie"))
+            .filter(|s| !s.is_empty())
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn delete_portal_cookie(&self, profile_id: &str) -> Result<(), String> {
+        crate::backend::ios_ffi::ios_keychain_delete(&format!("{profile_id}:gp_portal_cookie"))
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn set_totp_secret(&self, profile_id: &str, secret: &str) -> Result<(), String> {
+        crate::backend::ios_ffi::ios_keychain_set(&format!("{profile_id}:totp_secret"), secret)
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn get_totp_secret(&self, profile_id: &str) -> Option<String> {
+        crate::backend::ios_ffi::ios_keychain_get(&format!("{profile_id}:totp_secret"))
+            .filter(|s| !s.is_empty())
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn has_totp_secret(&self, profile_id: &str) -> bool {
+        self.get_totp_secret(profile_id).is_some()
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn delete_totp_secret(&self, profile_id: &str) -> Result<(), String> {
+        crate::backend::ios_ffi::ios_keychain_delete(&format!("{profile_id}:totp_secret"))
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn set_client_cert_password(&self, profile_id: &str, password: &str) -> Result<(), String> {
+        crate::backend::ios_ffi::ios_keychain_set(&format!("{profile_id}:cert_pass"), password)
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn get_client_cert_password(&self, profile_id: &str) -> Option<String> {
+        crate::backend::ios_ffi::ios_keychain_get(&format!("{profile_id}:cert_pass"))
+            .filter(|s| !s.is_empty())
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn has_client_cert_password(&self, profile_id: &str) -> bool {
+        self.get_client_cert_password(profile_id).is_some()
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn delete_client_cert_password(&self, profile_id: &str) -> Result<(), String> {
+        crate::backend::ios_ffi::ios_keychain_delete(&format!("{profile_id}:cert_pass"))
     }
 
     pub fn append_log_line(&self, level: &str, message: &str) {

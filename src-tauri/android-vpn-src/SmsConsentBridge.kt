@@ -67,6 +67,19 @@ object SmsConsentBridge {
                                 }
                             val act = activityRef?.get()
                             if (consentIntent != null && act != null && !act.isFinishing && !act.isDestroyed) {
+                                // Validate target component belongs strictly to Google Play Services
+                                // and carries no URI permission grant flags before forwarding.
+                                val resolved = consentIntent.resolveActivity(appCtx.packageManager)
+                                val hasDangerousFlags = (consentIntent.flags and (
+                                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                                        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                                        Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+                                )) != 0
+                                if (resolved?.packageName != "com.google.android.gms" || hasDangerousFlags) {
+                                    Log.w(TAG, "Rejected untrusted SMS consent intent target: ${resolved?.packageName}")
+                                    return
+                                }
                                 act.runOnUiThread {
                                     try {
                                         @Suppress("DEPRECATION")

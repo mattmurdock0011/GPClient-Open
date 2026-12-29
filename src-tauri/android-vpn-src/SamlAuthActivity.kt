@@ -9,12 +9,13 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
-import android.webkit.WebStorage
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import org.json.JSONTokener
 
 /**
  * Isolated, FLAG_SECURE-protected embedded SAML / SSO WebView Activity for Android.
@@ -90,6 +91,8 @@ class SamlAuthActivity : Activity() {
             settings.domStorageEnabled = true
             settings.allowFileAccess = false
             settings.allowContentAccess = false
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            settings.setSupportMultipleWindows(false)
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(
                     view: WebView?,
@@ -115,7 +118,15 @@ class SamlAuthActivity : Activity() {
                         })();
                     """.trimIndent()
                     view.evaluateJavascript(js) { raw ->
-                        val cleaned = raw?.trim()?.trim('"').orEmpty()
+                        val cleaned = try {
+                            if (raw.isNullOrBlank() || raw == "null") {
+                                ""
+                            } else {
+                                (JSONTokener(raw).nextValue() as? String)?.trim().orEmpty()
+                            }
+                        } catch (_: Throwable) {
+                            raw?.trim()?.trim('"').orEmpty()
+                        }
                         if (cleaned.isNotEmpty() && cleaned != "null" && !completed) {
                             completed = true
                             VpnBridge.deliverSamlCallback(cleaned, "")
@@ -152,9 +163,9 @@ class SamlAuthActivity : Activity() {
             val cm = CookieManager.getInstance()
             cm.removeAllCookies(null)
             cm.flush()
-            WebStorage.getInstance().deleteAllData()
             webView?.apply {
                 stopLoading()
+                clearFormData()
                 clearHistory()
                 clearCache(true)
                 destroy()

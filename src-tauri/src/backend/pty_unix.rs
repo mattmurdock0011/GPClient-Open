@@ -16,6 +16,7 @@ pub struct UnixPtyProcess {
 }
 
 impl UnixPtyProcess {
+    #[allow(dead_code)]
     pub fn spawn<FOut, FExit>(
         exe_path: &str,
         args: &[String],
@@ -26,11 +27,29 @@ impl UnixPtyProcess {
         FOut: Fn(String) + Send + Clone + 'static,
         FExit: Fn(i32) + Send + 'static,
     {
-        let mut child = Command::new(exe_path)
-            .args(args)
+        Self::spawn_with_env(exe_path, args, &[], on_chunk, on_exit)
+    }
+
+    pub fn spawn_with_env<FOut, FExit>(
+        exe_path: &str,
+        args: &[String],
+        extra_env: &[(&str, &str)],
+        on_chunk: FOut,
+        on_exit: FExit,
+    ) -> Result<Arc<Self>, String>
+    where
+        FOut: Fn(String) + Send + Clone + 'static,
+        FExit: Fn(i32) + Send + 'static,
+    {
+        let mut cmd = Command::new(exe_path);
+        cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        for &(k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to launch openconnect ({exe_path}): {e}"))?;
 

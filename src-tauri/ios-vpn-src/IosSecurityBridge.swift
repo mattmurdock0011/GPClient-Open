@@ -69,3 +69,38 @@ public enum IosSecurityBridge {
         }
     }
 }
+
+// MARK: - C-ABI Keychain hooks exported to Rust (`storage.rs` / `ios_ffi.rs`)
+
+@_cdecl("gpclient_swift_keychain_set")
+public func gpclient_swift_keychain_set(
+    _ accountPtr: UnsafePointer<CChar>?,
+    _ secretPtr: UnsafePointer<CChar>?
+) -> Int32 {
+    guard let accountPtr, let secretPtr else { return -1 }
+    let account = String(cString: accountPtr)
+    let secret = String(cString: secretPtr)
+    return IosSecurityBridge.saveSecret(account: account, secret: secret) ? 0 : -2
+}
+
+@_cdecl("gpclient_swift_keychain_get")
+public func gpclient_swift_keychain_get(_ accountPtr: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    guard let accountPtr else { return nil }
+    let account = String(cString: accountPtr)
+    guard let value = IosSecurityBridge.loadSecret(account: account) else { return nil }
+    return strdup(value)
+}
+
+@_cdecl("gpclient_swift_keychain_delete")
+public func gpclient_swift_keychain_delete(_ accountPtr: UnsafePointer<CChar>?) -> Int32 {
+    guard let accountPtr else { return -1 }
+    let account = String(cString: accountPtr)
+    return IosSecurityBridge.deleteSecret(account: account) ? 0 : -2
+}
+
+@_cdecl("gpclient_swift_free_string")
+public func gpclient_swift_free_string(_ ptr: UnsafeMutablePointer<CChar>?) {
+    if let ptr {
+        free(ptr)
+    }
+}

@@ -31,6 +31,66 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
+const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+
+/// Quotes a single Windows command-line argument according to Microsoft's
+/// `CommandLineToArgvW` / MSVCRT rules so embedded quotes, spaces, tabs, and
+/// trailing backslashes cannot inject additional CLI flags.
+pub fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '"')) {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            c => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(c);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+fn build_unicode_env_block(extra_env: &[(&str, &str)]) -> Vec<u16> {
+    let mut entries: Vec<(String, String)> = std::env::vars().collect();
+    for &(k, v) in extra_env {
+        if let Some(existing) = entries.iter_mut().find(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
+            existing.1 = v.to_string();
+        } else {
+            entries.push((k.to_string(), v.to_string()));
+        }
+    }
+    entries.sort_by(|a, b| a.0.to_ascii_uppercase().cmp(&b.0.to_ascii_uppercase()));
+    let mut block = Vec::<u16>::new();
+    for (k, v) in entries {
+        if k.is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') {
+            continue;
+        }
+        let line = format!("{k}={v}");
+        block.extend(OsStr::new(&line).encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
 
 static ANSI_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\x1B(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\)|[@-Z\\-_])")
@@ -50,9 +110,43 @@ unsafe impl Send for ConPtyProcess {}
 unsafe impl Sync for ConPtyProcess {}
 
 impl ConPtyProcess {
+    #[allow(dead_code)]
     pub fn spawn<FOut, FExit>(
         exe_path: &str,
         args: &str,
+        on_chunk: FOut,
+        on_exit: FExit,
+    ) -> Result<Arc<Self>, String>
+    where
+        FOut: Fn(String) + Send + 'static,
+        FExit: Fn(i32) + Send + 'static,
+    {
+        Self::spawn_raw(exe_path, args, &[], on_chunk, on_exit)
+    }
+
+    pub fn spawn_with_env<FOut, FExit>(
+        exe_path: &str,
+        args: &[String],
+        extra_env: &[(&str, &str)],
+        on_chunk: FOut,
+        on_exit: FExit,
+    ) -> Result<Arc<Self>, String>
+    where
+        FOut: Fn(String) + Send + 'static,
+        FExit: Fn(i32) + Send + 'static,
+    {
+        let escaped_args: String = args
+            .iter()
+            .map(|a| quote_windows_arg(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        Self::spawn_raw(exe_path, &escaped_args, extra_env, on_chunk, on_exit)
+    }
+
+    fn spawn_raw<FOut, FExit>(
+        exe_path: &str,
+        args: &str,
+        extra_env: &[(&str, &str)],
         on_chunk: FOut,
         on_exit: FExit,
     ) -> Result<Arc<Self>, String>
@@ -138,11 +232,31 @@ impl ConPtyProcess {
             };
             si_ex.lpAttributeList = attr_list;
 
-            let full_cmd = format!("\"{exe_path}\" {args}");
+            let exe_wide: Vec<u16> = OsStr::new(exe_path)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+
+            let full_cmd = if args.is_empty() {
+                quote_windows_arg(exe_path)
+            } else {
+                format!("{} {args}", quote_windows_arg(exe_path))
+            };
             let mut cmd_wide: Vec<u16> = OsStr::new(&full_cmd)
                 .encode_wide()
                 .chain(std::iter::once(0))
                 .collect();
+
+            let env_block: Option<Vec<u16>> = if extra_env.is_empty() {
+                None
+            } else {
+                Some(build_unicode_env_block(extra_env))
+            };
+            let creation_flags = if env_block.is_some() {
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT
+            } else {
+                EXTENDED_STARTUPINFO_PRESENT
+            };
 
             let work_dir_wide: Option<Vec<u16>> = Path::new(exe_path)
                 .parent()
@@ -150,13 +264,13 @@ impl ConPtyProcess {
 
             let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
             let created = CreateProcessW(
-                null(),
+                exe_wide.as_ptr(),
                 cmd_wide.as_mut_ptr(),
                 null(),
                 null(),
                 0,
-                EXTENDED_STARTUPINFO_PRESENT,
-                null(),
+                creation_flags,
+                env_block.as_ref().map_or(null(), |v| v.as_ptr() as *const std::ffi::c_void),
                 work_dir_wide.as_ref().map_or(null(), |v| v.as_ptr()),
                 &mut si_ex.StartupInfo as *mut STARTUPINFOW,
                 &mut pi,
@@ -497,5 +611,23 @@ mod tests {
             .expect("ConPTY should flush stdout in real time");
         assert!(out.contains("GPCLIENT_CONPTY_OK"));
         let _ = proc.stop_gracefully(1500);
+    }
+
+    #[test]
+    fn quotes_windows_command_line_args_safely() {
+        assert_eq!(quote_windows_arg("--protocol=gp"), "--protocol=gp");
+        assert_eq!(
+            quote_windows_arg(r"C:\Program Files\OpenConnect\vpnc-script-win.js"),
+            r#""C:\Program Files\OpenConnect\vpnc-script-win.js""#
+        );
+        // Embedded double quote and trailing backslash must be escaped so no extra arg is injected
+        assert_eq!(
+            quote_windows_arg(r#"foo" --script=evil.js"#),
+            r#""foo\" --script=evil.js""#
+        );
+        assert_eq!(
+            quote_windows_arg(r"C:\Path With Space\"),
+            r#""C:\Path With Space\\""#
+        );
     }
 }

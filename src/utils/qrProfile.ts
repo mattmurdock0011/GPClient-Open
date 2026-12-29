@@ -14,6 +14,7 @@ export interface EncryptedPasswordBlob {
   s: string;  // base64url salt
   iv: string; // base64url iv
   ct: string; // base64url ciphertext
+  it?: number; // PBKDF2-SHA256 iterations (defaults to 100_000 for legacy QRs)
 }
 
 interface QrPayloadV1 {
@@ -55,17 +56,37 @@ function base64UrlToBytes(str: string): Uint8Array<ArrayBuffer> {
   return out;
 }
 
+const QR_PBKDF2_ITERATIONS = 600_000;
+const LEGACY_QR_PBKDF2_ITERATIONS = 100_000;
+
+/**
+ * Generates an unbiased 8-digit one-time transfer PIN (`100_000_000` possibilities)
+ * using rejection sampling over CSPRNG bytes.
+ */
 export function generateTransferPin(): string {
+  const limit = 4_200_000_000; // exact multiple of 100_000_000
   const buf = new Uint32Array(1);
-  crypto.getRandomValues(buf);
-  return String(1000 + (buf[0] % 9000));
+  let value = 0;
+  do {
+    crypto.getRandomValues(buf);
+    value = buf[0];
+  } while (value >= limit);
+  return String(value % 100_000_000).padStart(8, "0");
 }
 
-async function deriveAesKey(pin: string, salt: Uint8Array<ArrayBuffer>): Promise<CryptoKey> {
+function normalizePin(pin: string): string {
+  return pin.replace(/[\s-]+/g, "").trim();
+}
+
+async function deriveAesKey(
+  pin: string,
+  salt: Uint8Array<ArrayBuffer>,
+  iterations: number
+): Promise<CryptoKey> {
   const enc = new TextEncoder();
   const baseKey = await crypto.subtle.importKey(
     "raw",
-    enc.encode(pin.trim()),
+    enc.encode(normalizePin(pin)),
     "PBKDF2",
     false,
     ["deriveKey"]
@@ -74,7 +95,7 @@ async function deriveAesKey(pin: string, salt: Uint8Array<ArrayBuffer>): Promise
     {
       name: "PBKDF2",
       salt,
-      iterations: 100_000,
+      iterations,
       hash: "SHA-256",
     },
     baseKey,
@@ -88,11 +109,11 @@ export async function encryptPasswordWithPin(
   password: string,
   pin: string
 ): Promise<EncryptedPasswordBlob> {
-  const salt = new Uint8Array(new ArrayBuffer(12));
+  const salt = new Uint8Array(new ArrayBuffer(16));
   const iv = new Uint8Array(new ArrayBuffer(12));
   crypto.getRandomValues(salt);
   crypto.getRandomValues(iv);
-  const key = await deriveAesKey(pin, salt);
+  const key = await deriveAesKey(pin, salt, QR_PBKDF2_ITERATIONS);
   const cipher = await crypto.subtle.encrypt(
     { name: "AES-GCM", iv },
     key,
@@ -102,6 +123,7 @@ export async function encryptPasswordWithPin(
     s: bytesToBase64Url(salt),
     iv: bytesToBase64Url(iv),
     ct: bytesToBase64Url(new Uint8Array(cipher)),
+    it: QR_PBKDF2_ITERATIONS,
   };
 }
 
@@ -112,7 +134,11 @@ export async function decryptPasswordWithPin(
   const salt = base64UrlToBytes(blob.s);
   const iv = base64UrlToBytes(blob.iv);
   const ct = base64UrlToBytes(blob.ct);
-  const key = await deriveAesKey(pin, salt);
+  const iterations =
+    typeof blob.it === "number" && blob.it >= 50_000 && blob.it <= 1_000_000
+      ? blob.it
+      : LEGACY_QR_PBKDF2_ITERATIONS;
+  const key = await deriveAesKey(pin, salt, iterations);
   const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ct);
   return new TextDecoder().decode(plain);
 }

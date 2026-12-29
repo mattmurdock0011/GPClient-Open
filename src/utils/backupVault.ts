@@ -83,7 +83,7 @@ export async function createEncryptedBackupFile(
   passwordsById: Record<string, string | null>,
   passphrase: string
 ): Promise<string> {
-  const iter = 200_000;
+  const iter = 600_000;
   const salt = new Uint8Array(new ArrayBuffer(16));
   const iv = new Uint8Array(new ArrayBuffer(12));
   crypto.getRandomValues(salt);
@@ -149,9 +149,9 @@ export async function decryptBackupFile(
   }
 
   const iter =
-    typeof envelope.iter === "number" && envelope.iter >= 50_000 && envelope.iter <= 600_000
+    typeof envelope.iter === "number" && envelope.iter >= 50_000 && envelope.iter <= 1_000_000
       ? envelope.iter
-      : 200_000;
+      : 600_000;
 
   let plainBytes: ArrayBuffer;
   try {
