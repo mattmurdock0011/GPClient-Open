@@ -135,19 +135,17 @@ class GpVpnService : VpnService() {
                         }
                     }
 
+                val includes = includeCsv.split(",")
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() && !it.contains(":") }
+                val isFullIpv4Tunnel = killSwitch ||
+                    includes.isEmpty() ||
+                    includes.any { it == "0.0.0.0/0" }
+
                 if (killSwitch) {
                     // Strict leak protection: route all IPv4 and sink all IPv6 inside TUN (no bypass/excludes)
                     builder.addRoute("0.0.0.0", 0)
-                    try {
-                        builder.addAddress("fd00:4750::2", 128)
-                        builder.addRoute("::", 0)
-                    } catch (e: Exception) {
-                        Log.w(TAG, "IPv6 leak-block route warning: ${e.message}")
-                    }
                 } else {
-                    val includes = includeCsv.split(",")
-                        .map { it.trim() }
-                        .filter { it.isNotEmpty() && !it.contains(":") }
                     if (includes.isEmpty()) {
                         builder.addRoute("0.0.0.0", 0)
                     } else {
@@ -175,6 +173,17 @@ class GpVpnService : VpnService() {
                                     }
                                 }
                             }
+                    }
+                }
+
+                // Prevent IPv6 traffic & IPv6 DNS leaks on dual-stack cellular/Wi-Fi networks
+                // whenever all IPv4 traffic is tunneled (or Kill Switch is enabled).
+                if (isFullIpv4Tunnel) {
+                    try {
+                        builder.addAddress("fd00:4750::2", 128)
+                        builder.addRoute("::", 0)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "IPv6 leak-block route warning: ${e.message}")
                     }
                 }
 

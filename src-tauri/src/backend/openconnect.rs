@@ -261,6 +261,7 @@ impl OpenConnectDesktopBackend {
             args.push(cert_path.to_string());
         }
         if settings.hip_enabled
+            && settings.allow_desktop_hooks
             && settings.hip_generation_mode == "custom_script"
             && is_safe_file_arg(&settings.hip_script_path)
         {
@@ -358,6 +359,7 @@ impl OpenConnectDesktopBackend {
             args.push(cert_path.to_string());
         }
         if settings.hip_enabled
+            && settings.allow_desktop_hooks
             && settings.hip_generation_mode == "custom_script"
             && is_safe_file_arg(&settings.hip_script_path)
         {
@@ -431,6 +433,11 @@ impl OpenConnectDesktopBackend {
             return Some(base_script);
             #[cfg(not(windows))]
             return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&scripts_dir, std::fs::Permissions::from_mode(0o700));
         }
         let filename = if cfg!(windows) {
             "gpclient_vpnc_wrapper.js"
@@ -3217,6 +3224,28 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
         Ok(())
     }
 
+    fn cancel_saml(&self) {
+        let (tx_opt, snap_opt) = {
+            let mut rt = self.runtime.lock().unwrap();
+            if let Some(tx) = rt.native_saml_tx.take() {
+                rt.native_auth_active = false;
+                rt.status.state = VpnState::Disconnected;
+                rt.status.pending_saml_url = None;
+                rt.status.message = "SAML / SSO login was cancelled.".to_string();
+                (Some(tx), Some(rt.status.clone()))
+            } else {
+                (None, None)
+            }
+        };
+        if let Some(tx) = tx_opt {
+            let _ = tx.send(None);
+        }
+        if let Some(snap) = snap_opt {
+            self.emit_log("INFO", "[GPClient Open] SAML / SSO login cancelled by user.".to_string());
+            self.emit_state(snap);
+        }
+    }
+
     fn select_gateway(&self, gateway_name: &str) -> Result<(), String> {
         let trimmed = gateway_name.trim();
         if trimmed.is_empty() {
@@ -3646,7 +3675,10 @@ fn resolve_verified_openconnect_path(configured_raw: &str) -> Result<String, Str
             return Ok(verified.to_string_lossy().to_string());
         }
     }
-    if !configured.is_empty() && Path::new(configured).is_file() {
+    if !configured.is_empty()
+        && crate::models::is_valid_openconnect_filename(configured)
+        && Path::new(configured).is_file()
+    {
         return Ok(configured.to_string());
     }
     if let Some(found) = crate::models::discover_openconnect_binary(Some(configured)) {

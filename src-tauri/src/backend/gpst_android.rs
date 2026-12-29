@@ -1006,7 +1006,9 @@ impl AndroidVpnBackend {
 
         let max_wait_secs = reconnect_timeout_secs.clamp(10, 60) as u64;
         let mut attempt: u32 = 0;
-        let mut esp_blocked = force_tcp;
+        let has_proxy = !self.runtime.lock().unwrap().active_proxy_url.trim().is_empty();
+        // Never bypass a configured corporate HTTP/SOCKS5 proxy with direct UDP ESP packets.
+        let mut esp_blocked = force_tcp || has_proxy;
         let mut total_rx: u64 = 0;
         let mut total_tx: u64 = 0;
         let latency_atomic = spawn_android_latency_probe(gateway.host.clone(), stop_flag.clone());
@@ -1374,9 +1376,19 @@ impl AndroidVpnBackend {
         let mut tls = StreamOwned::new(conn, tcp);
 
         let query = gp_auth::extract_tunnel_query_params(jnlp_cookie)?;
+        let safe_tunnel_path = if cfg.ssl_tunnel_url.starts_with('/')
+            && !cfg
+                .ssl_tunnel_url
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            cfg.ssl_tunnel_url.as_str()
+        } else {
+            "/ssl-tunnel-connect.sslvpn"
+        };
+        let safe_host = gp_auth::sanitize_http_header_token(host_only);
         let handshake = format!(
-            "GET {}?{} HTTP/1.1\r\nHost: {}\r\n\r\n",
-            cfg.ssl_tunnel_url, query, host_only
+            "GET {safe_tunnel_path}?{query} HTTP/1.1\r\nHost: {safe_host}\r\n\r\n"
         );
         tls.write_all(handshake.as_bytes())
             .map_err(|e| format!("Failed to send GPST tunnel request: {e}"))?;
@@ -4563,6 +4575,28 @@ impl VpnBackend for Arc<AndroidVpnBackend> {
         Ok(())
     }
 
+    fn cancel_saml(&self) {
+        let (tx_opt, snap_opt) = {
+            let mut rt = self.runtime.lock().unwrap();
+            if let Some(tx) = rt.saml_tx.take() {
+                rt.active = false;
+                rt.status.state = VpnState::Disconnected;
+                rt.status.pending_saml_url = None;
+                rt.status.message = "SAML / SSO login was cancelled.".to_string();
+                (Some(tx), Some(rt.status.clone()))
+            } else {
+                (None, None)
+            }
+        };
+        if let Some(tx) = tx_opt {
+            let _ = tx.send(None);
+        }
+        if let Some(snap) = snap_opt {
+            self.emit_log("INFO", "[GPClient Open] SAML / SSO login cancelled by user.".to_string());
+            self.emit_state(snap);
+        }
+    }
+
     fn select_gateway(&self, gateway_name: &str) -> Result<(), String> {
         let trimmed = gateway_name.trim();
         if trimmed.is_empty() {
@@ -5366,6 +5400,20 @@ pub extern "system" fn Java_org_gpclientopen_desktop_VpnBridge_nativeOnSamlCallb
             );
             let _ = st.backend.submit_saml(&cookie, parsed_user.as_deref());
         }
+}
+
+/// JNI callback invoked by `SamlAuthActivity.onDestroy()` when the user cancels SSO without completing it.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_gpclientopen_desktop_VpnBridge_nativeOnSamlCancelled(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) {
+    let handle_opt = SMS_OTP_APP_HANDLE.lock().unwrap().clone();
+    if let Some(app_handle) = handle_opt
+        && let Some(st) = app_handle.try_state::<crate::commands::AppState>()
+    {
+        st.backend.cancel_saml();
+    }
 }
 
 /// Called from Android Notification "Disconnect" button, Quick Settings Tile, or VpnService.onRevoke().

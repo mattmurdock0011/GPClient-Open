@@ -567,6 +567,7 @@ pub fn run() {
             commands::check_for_updates,
             commands::download_and_launch_update,
             commands::get_profile_password_for_export,
+            commands::get_profile_passwords_for_export,
             commands::list_installed_apps,
             commands::check_biometric_available,
             commands::authenticate_biometric,
@@ -947,7 +948,8 @@ fn open_desktop_saml_window(app: tauri::AppHandle, url_str: String) {
         return;
     }
     let app_for_nav = app.clone();
-    let _ = tauri::WebviewWindowBuilder::new(
+    let app_for_close = app.clone();
+    if let Ok(win) = tauri::WebviewWindowBuilder::new(
         &app,
         "gp-saml-login",
         tauri::WebviewUrl::External(parsed_url),
@@ -955,6 +957,7 @@ fn open_desktop_saml_window(app: tauri::AppHandle, url_str: String) {
     .title("GPClient Open — SSO / SAML")
     .inner_size(520.0, 680.0)
     .center()
+    .incognito(true)
     .on_navigation(move |nav_url| {
         if let Some((user, cookie)) = backend::gp_auth::parse_saml_callback_url(nav_url.as_str()) {
             if let Some(st) = app_for_nav.try_state::<AppState>() {
@@ -968,5 +971,14 @@ fn open_desktop_saml_window(app: tauri::AppHandle, url_str: String) {
         // Strictly restrict SSO WebView navigation to HTTPS URLs (block http://, file://, javascript:, etc.)
         nav_url.scheme() == "https"
     })
-    .build();
+    .build()
+    {
+        win.on_window_event(move |event| {
+            if let WindowEvent::Destroyed = event
+                && let Some(st) = app_for_close.try_state::<AppState>()
+            {
+                st.backend.cancel_saml();
+            }
+        });
+    }
 }

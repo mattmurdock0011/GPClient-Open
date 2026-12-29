@@ -47,6 +47,7 @@ pub trait VpnBackend: Send + Sync {
     ) -> Result<(), String>;
     fn submit_sms(&self, code: &str) -> Result<(), String>;
     fn submit_saml(&self, prelogin_cookie: &str, username: Option<&str>) -> Result<(), String>;
+    fn cancel_saml(&self) {}
     fn select_gateway(&self, gateway_name: &str) -> Result<(), String>;
     fn respond_cert(&self, accept: bool) -> Result<(), String>;
     fn disconnect(&self) -> Result<(), String>;

@@ -971,12 +971,34 @@ pub fn collect_openconnect_candidates(configured: Option<&str>) -> Vec<String> {
     candidates
 }
 
+/// Verifies that a candidate binary path actually names an `openconnect` executable
+/// before spawning it with `--version` (blocks arbitrary executable probing).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn is_valid_openconnect_filename(path: &str) -> bool {
+    let trimmed = path.trim().trim_matches('"');
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let Some(file_name) = std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|n| n.to_str())
+    else {
+        return false;
+    };
+    if cfg!(windows) {
+        file_name.eq_ignore_ascii_case("openconnect.exe")
+            || file_name.eq_ignore_ascii_case("openconnect")
+    } else {
+        file_name == "openconnect"
+    }
+}
+
 /// Runs `openconnect --version` cleanly (without flashing a console window on Windows)
 /// and returns the first version line only if the binary actually executes cleanly.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn probe_openconnect_binary(path: &str) -> Option<String> {
     let trimmed = path.trim().trim_matches('"');
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || !is_valid_openconnect_filename(trimmed) {
         return None;
     }
     let has_sep = trimmed.contains('\\') || trimmed.contains('/') || trimmed.contains(':');
@@ -1113,6 +1135,11 @@ mod tests {
     fn openconnect_candidate_discovery_prioritizes_explicit_and_standard_installs() {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
+            assert!(is_valid_openconnect_filename(r"C:\Program Files\OpenConnect\openconnect.exe"));
+            assert!(!is_valid_openconnect_filename(r"C:\Windows\System32\cmd.exe"));
+            assert!(!is_valid_openconnect_filename("/bin/sh"));
+            assert!(probe_openconnect_binary(r"C:\Windows\System32\cmd.exe").is_none());
+
             let bare_cands = collect_openconnect_candidates(Some("openconnect.exe"));
             assert!(!bare_cands.is_empty());
             #[cfg(windows)]

@@ -223,7 +223,7 @@ export const vpnApi = {
       {
         os: "windows",
         arch: "x86_64",
-        appVersion: "1.9.1",
+        appVersion: "1.9.2",
         openconnectPath: "C:\\Program Files\\GPClient Open\\runtime\\openconnect-v9.12-222-win64\\openconnect.exe",
         openconnectAvailable: true,
         openconnectVersion: "OpenConnect version v9.12-222 (Built-in)",
@@ -554,7 +554,7 @@ export const vpnApi = {
       osName: "windows",
       hostName: "DESKTOP-LOCAL",
       architecture: "x86_64",
-      xmlPreview: `<?xml version="1.0" encoding="UTF-8"?>\n<hip-report name="hip-report">\n  <host-info>\n    <os>windows</os>\n    <arch>x86_64</arch>\n    <client-version>GPClient Open 1.9.1</client-version>\n  </host-info>\n</hip-report>`,
+      xmlPreview: `<?xml version="1.0" encoding="UTF-8"?>\n<hip-report name="hip-report">\n  <host-info>\n    <os>windows</os>\n    <arch>x86_64</arch>\n    <client-version>GPClient Open 1.9.2</client-version>\n  </host-info>\n</hip-report>`,
     };
   },
 
@@ -571,7 +571,7 @@ export const vpnApi = {
     return {
       os: "windows",
       arch: "x86_64",
-      appVersion: "1.9.0",
+      appVersion: "1.9.2",
       openconnectPath: "C:\\Program Files\\GPClient Open\\runtime\\openconnect-v9.12-222-win64\\openconnect.exe",
       openconnectAvailable: true,
       openconnectVersion: "OpenConnect version v9.12-222 (Built-in)",
@@ -587,8 +587,8 @@ export const vpnApi = {
     }
     return {
       updateAvailable: false,
-      currentVersion: "1.9.1",
-      latestVersion: "1.9.1",
+      currentVersion: "1.9.2",
+      latestVersion: "1.9.2",
       releaseUrl: "https://github.com/mattmurdock0011/GPClient-Open/releases/latest",
       publishedAt: null,
       releaseNotes: "",
@@ -692,7 +692,7 @@ export const vpnApi = {
     if (isTauriRuntime()) {
       return invokeTauri("export_sanitized_diagnostics");
     }
-    return "=== GPClient Open Sanitized Diagnostics Report ===\nApp Version: 1.9.1\nPlatform: windows/x86_64\nLogs scrubbed: 0 sensitive tokens.\n";
+    return "=== GPClient Open Sanitized Diagnostics Report ===\nApp Version: 1.9.2\nPlatform: windows/x86_64\nLogs scrubbed: 0 sensitive tokens.\n";
   },
 
   async getProfilePasswordForExport(profileId: string): Promise<string | null> {
@@ -700,6 +700,20 @@ export const vpnApi = {
       return invokeTauri("get_profile_password_for_export", { profileId });
     }
     return "preview-demo-password";
+  },
+
+  async getProfilePasswordsForExport(
+    profileIds: string[]
+  ): Promise<Record<string, string | null>> {
+    if (profileIds.length === 0) return {};
+    if (isTauriRuntime()) {
+      return invokeTauri("get_profile_passwords_for_export", { profileIds });
+    }
+    const out: Record<string, string | null> = {};
+    for (const id of profileIds) {
+      out[id] = "preview-demo-password";
+    }
+    return out;
   },
 
   async launchOpenConnectSetup(): Promise<string> {
@@ -737,7 +751,8 @@ export const vpnApi = {
     onStore?: (store: PersistedStore) => void,
     onSmsOtp?: (code: string) => void,
     onQuickConnect?: () => void,
-    onUpdateProgress?: (progress: UpdateProgressEvent) => void
+    onUpdateProgress?: (progress: UpdateProgressEvent) => void,
+    onImportUri?: (uri: string) => void
   ): Promise<() => void> {
     if (isTauriRuntime()) {
       const { listen } = await import("@tauri-apps/api/event");
@@ -757,6 +772,9 @@ export const vpnApi = {
             onUpdateProgress(e.payload)
           )
         : null;
+      const unImport = onImportUri
+        ? await listen<string>("vpn://import-uri", (e) => onImportUri(e.payload))
+        : null;
       return () => {
         unState();
         unLog();
@@ -764,6 +782,7 @@ export const vpnApi = {
         unSms?.();
         unQuick?.();
         unUpd?.();
+        unImport?.();
       };
     }
     previewStateListeners.add(onState);

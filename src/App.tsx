@@ -96,6 +96,7 @@ export function App() {
   const [logsDialogOpen, setLogsDialogOpen] = useState(false);
   const [qrShareProfile, setQrShareProfile] = useState<VpnProfile | null>(null);
   const [qrImportOpen, setQrImportOpen] = useState(false);
+  const [pendingImportUri, setPendingImportUri] = useState<string | null>(null);
   const [backupDialogOpen, setBackupDialogOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [receivedSmsOtp, setReceivedSmsOtp] = useState<{ code: string; seq: number } | null>(null);
@@ -207,6 +208,13 @@ export function App() {
           },
           (prog) => {
             setUpdateProgress(prog);
+          },
+          (uri) => {
+            const cleaned = uri.trim();
+            if (cleaned) {
+              setPendingImportUri(cleaned);
+              setQrImportOpen(true);
+            }
           }
         );
       } catch (err) {
@@ -219,6 +227,32 @@ export function App() {
       unsub?.();
     };
   }, []);
+
+  // Re-lock app on resume from background when biometric lock is enabled (grace window avoids OS prompt loops)
+  useEffect(() => {
+    if (!biometricAvailable || !store?.settings.biometricLock) return;
+    let hiddenAt: number | null = null;
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        hiddenAt = Date.now();
+      } else if (document.visibilityState === "visible" && hiddenAt !== null) {
+        const awayMs = Date.now() - hiddenAt;
+        hiddenAt = null;
+        if (awayMs >= 15_000) {
+          const lang = latestStoreRef.current?.settings.language ?? "en";
+          const d = getDictionary(lang);
+          setAppLocked(true);
+          void vpnApi
+            .authenticateBiometric(d.connect.biometricLockedTitle, d.connect.biometricLockedDesc)
+            .then((ok) => {
+              if (ok) setAppLocked(false);
+            });
+        }
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [biometricAvailable, store?.settings.biometricLock]);
 
   // Sync theme & <html lang>
   useEffect(() => {
@@ -537,7 +571,7 @@ export function App() {
       {
         id: "settings/about",
         label: dict.nav.about,
-        subtitle: `v${envInfo?.appVersion || "1.9.0"}`,
+        subtitle: `v${envInfo?.appVersion || "1.9.2"}`,
         icon: <IconInfo className="nav-icon" />,
       },
     ];
@@ -948,8 +982,12 @@ export function App() {
 
       <QrImportDialog
         open={qrImportOpen}
+        initialUri={pendingImportUri}
         dict={dict}
-        onClose={() => setQrImportOpen(false)}
+        onClose={() => {
+          setQrImportOpen(false);
+          setPendingImportUri(null);
+        }}
         onImport={handleSaveProfile}
       />
 

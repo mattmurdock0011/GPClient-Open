@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use chrono::Local;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use keyring::Entry;
@@ -18,6 +19,7 @@ const KEYRING_SERVICE: &str = "org.gpclientopen.vault";
 
 pub struct StorageManager {
     config_dir: PathBuf,
+    io_lock: Mutex<()>,
 }
 
 impl StorageManager {
@@ -34,7 +36,10 @@ impl StorageManager {
         let _ = fs::create_dir_all(&logs_dir);
         harden_dir_permissions(&config_dir);
         harden_dir_permissions(&logs_dir);
-        Self { config_dir }
+        Self {
+            config_dir,
+            io_lock: Mutex::new(()),
+        }
     }
 
     #[allow(dead_code)]
@@ -97,13 +102,12 @@ impl StorageManager {
     }
 
     pub fn save_store(&self, store: &PersistedStore) -> Result<(), String> {
+        let _guard = self.io_lock.lock().unwrap();
         fs::create_dir_all(&self.config_dir).map_err(|e| e.to_string())?;
         harden_dir_permissions(&self.config_dir);
         let path = self.config_file_path();
         let json = serde_json::to_string_pretty(store).map_err(|e| e.to_string())?;
-        fs::write(&path, json).map_err(|e| e.to_string())?;
-        harden_file_permissions(&path);
-        Ok(())
+        atomic_write_private(&path, json.as_bytes())
     }
 
     pub fn save_profile(&self, store: &mut PersistedStore, input: SaveProfileInput) -> Result<VpnProfile, String> {
@@ -483,20 +487,50 @@ impl StorageManager {
         self.config_dir.join("vault.json")
     }
 
+    /// Reads and decrypts `vault.json`. Fails closed (`Err`) if an encrypted `AKS1:` vault
+    /// cannot be decrypted so transient Keystore errors NEVER wipe existing credentials on write.
     #[cfg(target_os = "android")]
-    fn load_mobile_vault(&self) -> HashMap<String, String> {
-        let Ok(raw) = fs::read_to_string(self.mobile_vault_path()) else {
-            return HashMap::new();
+    fn load_mobile_vault_strict(&self) -> Result<HashMap<String, String>, String> {
+        let path = self.mobile_vault_path();
+        let raw = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+            Err(e) => return Err(format!("Failed to read mobile credential vault: {e}")),
         };
-        let decoded = crate::backend::gpst_android::jni_decrypt_vault(&raw).unwrap_or(raw);
-        serde_json::from_str(&decoded).unwrap_or_default()
+        if raw.trim().is_empty() {
+            return Ok(HashMap::new());
+        }
+        let decoded = if raw.starts_with("AKS1:") {
+            crate::backend::gpst_android::jni_decrypt_vault(&raw)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "AndroidKeyStore vault decryption failed; refusing to overwrite existing encrypted vault."
+                        .to_string()
+                })?
+        } else {
+            raw
+        };
+        serde_json::from_str::<HashMap<String, String>>(&decoded)
+            .map_err(|_| "Mobile credential vault JSON is corrupted; refusing to overwrite.".to_string())
     }
 
     #[cfg(target_os = "android")]
-    fn save_mobile_vault(&self, map: &HashMap<String, String>) -> Result<(), String> {
+    fn load_mobile_vault_readonly(&self) -> HashMap<String, String> {
+        let _guard = self.io_lock.lock().unwrap();
+        self.load_mobile_vault_strict().unwrap_or_default()
+    }
+
+    #[cfg(target_os = "android")]
+    fn mutate_mobile_vault<F>(&self, mutate: F) -> Result<(), String>
+    where
+        F: FnOnce(&mut HashMap<String, String>),
+    {
+        let _guard = self.io_lock.lock().unwrap();
+        let mut map = self.load_mobile_vault_strict()?;
+        mutate(&mut map);
         fs::create_dir_all(&self.config_dir).map_err(|e| e.to_string())?;
         harden_dir_permissions(&self.config_dir);
-        let json = serde_json::to_string(map).map_err(|e| e.to_string())?;
+        let json = serde_json::to_string(&map).map_err(|e| e.to_string())?;
         let payload = crate::backend::gpst_android::jni_encrypt_vault(&json)
             .filter(|s| s.starts_with("AKS1:") && s.len() > 16)
             .ok_or_else(|| {
@@ -504,21 +538,19 @@ impl StorageManager {
                     .to_string()
             })?;
         let path = self.mobile_vault_path();
-        fs::write(&path, payload).map_err(|e| e.to_string())?;
-        harden_file_permissions(&path);
-        Ok(())
+        atomic_write_private(&path, payload.as_bytes())
     }
 
     #[cfg(target_os = "android")]
     pub fn set_password(&self, profile_id: &str, password: &str) -> Result<(), String> {
-        let mut map = self.load_mobile_vault();
-        map.insert(profile_id.to_string(), password.to_string());
-        self.save_mobile_vault(&map)
+        self.mutate_mobile_vault(|map| {
+            map.insert(profile_id.to_string(), password.to_string());
+        })
     }
 
     #[cfg(target_os = "android")]
     pub fn get_password(&self, profile_id: &str) -> Option<String> {
-        self.load_mobile_vault()
+        self.load_mobile_vault_readonly()
             .get(profile_id)
             .cloned()
             .filter(|s| !s.is_empty())
@@ -531,21 +563,22 @@ impl StorageManager {
 
     #[cfg(target_os = "android")]
     pub fn delete_password(&self, profile_id: &str) -> Result<(), String> {
-        let mut map = self.load_mobile_vault();
-        map.remove(profile_id);
-        self.save_mobile_vault(&map)
+        self.mutate_mobile_vault(|map| {
+            map.remove(profile_id);
+        })
     }
 
     #[cfg(target_os = "android")]
     pub fn set_portal_cookie(&self, profile_id: &str, cookie: &str) -> Result<(), String> {
-        let mut map = self.load_mobile_vault();
-        map.insert(format!("{profile_id}:gp_portal_cookie"), cookie.to_string());
-        self.save_mobile_vault(&map)
+        let key = format!("{profile_id}:gp_portal_cookie");
+        self.mutate_mobile_vault(|map| {
+            map.insert(key, cookie.to_string());
+        })
     }
 
     #[cfg(target_os = "android")]
     pub fn get_portal_cookie(&self, profile_id: &str) -> Option<String> {
-        self.load_mobile_vault()
+        self.load_mobile_vault_readonly()
             .get(&format!("{profile_id}:gp_portal_cookie"))
             .cloned()
             .filter(|s| !s.is_empty())
@@ -553,21 +586,23 @@ impl StorageManager {
 
     #[cfg(target_os = "android")]
     pub fn delete_portal_cookie(&self, profile_id: &str) -> Result<(), String> {
-        let mut map = self.load_mobile_vault();
-        map.remove(&format!("{profile_id}:gp_portal_cookie"));
-        self.save_mobile_vault(&map)
+        let key = format!("{profile_id}:gp_portal_cookie");
+        self.mutate_mobile_vault(|map| {
+            map.remove(&key);
+        })
     }
 
     #[cfg(target_os = "android")]
     pub fn set_totp_secret(&self, profile_id: &str, secret: &str) -> Result<(), String> {
-        let mut map = self.load_mobile_vault();
-        map.insert(format!("{profile_id}:totp_secret"), secret.to_string());
-        self.save_mobile_vault(&map)
+        let key = format!("{profile_id}:totp_secret");
+        self.mutate_mobile_vault(|map| {
+            map.insert(key, secret.to_string());
+        })
     }
 
     #[cfg(target_os = "android")]
     pub fn get_totp_secret(&self, profile_id: &str) -> Option<String> {
-        self.load_mobile_vault()
+        self.load_mobile_vault_readonly()
             .get(&format!("{profile_id}:totp_secret"))
             .cloned()
             .filter(|s| !s.is_empty())
@@ -580,21 +615,23 @@ impl StorageManager {
 
     #[cfg(target_os = "android")]
     pub fn delete_totp_secret(&self, profile_id: &str) -> Result<(), String> {
-        let mut map = self.load_mobile_vault();
-        map.remove(&format!("{profile_id}:totp_secret"));
-        self.save_mobile_vault(&map)
+        let key = format!("{profile_id}:totp_secret");
+        self.mutate_mobile_vault(|map| {
+            map.remove(&key);
+        })
     }
 
     #[cfg(target_os = "android")]
     pub fn set_client_cert_password(&self, profile_id: &str, password: &str) -> Result<(), String> {
-        let mut map = self.load_mobile_vault();
-        map.insert(format!("{profile_id}:cert_pass"), password.to_string());
-        self.save_mobile_vault(&map)
+        let key = format!("{profile_id}:cert_pass");
+        self.mutate_mobile_vault(|map| {
+            map.insert(key, password.to_string());
+        })
     }
 
     #[cfg(target_os = "android")]
     pub fn get_client_cert_password(&self, profile_id: &str) -> Option<String> {
-        self.load_mobile_vault()
+        self.load_mobile_vault_readonly()
             .get(&format!("{profile_id}:cert_pass"))
             .cloned()
             .filter(|s| !s.is_empty())
@@ -607,9 +644,10 @@ impl StorageManager {
 
     #[cfg(target_os = "android")]
     pub fn delete_client_cert_password(&self, profile_id: &str) -> Result<(), String> {
-        let mut map = self.load_mobile_vault();
-        map.remove(&format!("{profile_id}:cert_pass"));
-        self.save_mobile_vault(&map)
+        let key = format!("{profile_id}:cert_pass");
+        self.mutate_mobile_vault(|map| {
+            map.remove(&key);
+        })
     }
 
     // iOS fail-closed App Group hardware Keychain vault via IosSecurityBridge.swift C-ABI
@@ -711,6 +749,52 @@ impl StorageManager {
             let _ = writeln!(file, "[{ts}] [{level}] {clean}");
         }
     }
+}
+
+fn atomic_write_private(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Target storage path has no parent directory.".to_string())?;
+    let stem = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("state");
+    let tmp_path = parent.join(format!(".{stem}.tmp.{}", Uuid::new_v4()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        harden_file_permissions(&tmp_path);
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.to_string());
+    }
+
+    if let Err(rename_err) = fs::rename(&tmp_path, path) {
+        // On Windows, fs::rename fails if destination exists and is temporarily held; replace cleanly.
+        #[cfg(windows)]
+        {
+            let _ = rename_err;
+            let _ = fs::remove_file(path);
+            if let Err(retry_err) = fs::rename(&tmp_path, path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("Failed to replace {}: {retry_err}", path.display()));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Failed to replace {}: {rename_err}", path.display()));
+        }
+    }
+    harden_file_permissions(path);
+    Ok(())
 }
 
 fn harden_dir_permissions(path: &std::path::Path) {

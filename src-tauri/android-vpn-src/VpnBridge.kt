@@ -57,6 +57,9 @@ object VpnBridge {
     @JvmStatic
     external fun nativeOnSamlCallback(payload: String, username: String)
 
+    @JvmStatic
+    external fun nativeOnSamlCancelled()
+
     fun attachActivity(activity: Activity) {
         activityRef = WeakReference(activity)
     }
@@ -116,6 +119,16 @@ object VpnBridge {
                 nativeOnSamlCallback(payload, username)
             } catch (e: Throwable) {
                 Log.w(TAG, "nativeOnSamlCallback warning: ${e.message}")
+            }
+        }.start()
+    }
+
+    fun notifySamlCancelled() {
+        Thread {
+            try {
+                nativeOnSamlCancelled()
+            } catch (e: Throwable) {
+                Log.w(TAG, "nativeOnSamlCancelled warning: ${e.message}")
             }
         }.start()
     }

@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.9.2 (2026-12-29) — Deep Security Hardening, Android IPv6 Leak Shield & Zero-Warning Builds
+
+### Security
+- **Same-Origin HTTPS Redirect & Form Action Enforcement (`gp_auth.rs`, `gpst_android.rs`):** Blocked cross-origin and `http://` redirects on GlobalProtect HTTP authentication clients (`strict_same_origin_https_redirect_policy`) and enforced `resolve_same_origin_https_action` across Cisco AnyConnect, Ivanti/Pulse, Juniper NC, F5 BIG-IP, and Array Networks Android engines so credentials and OTP codes cannot be downgraded or redirected to third-party origins.
+- **Android Full-Tunnel IPv6 Leak Shield & Proxy-Safe ESP (`GpVpnService.kt`, `gpst_android.rs`):** Automatically routes `::/0` into the local TUN sink whenever an IPv4 full-tunnel (`0.0.0.0/0`) VPN is active on Android (preventing IPv6 traffic & DNS leaks on dual-stack cellular/Wi-Fi networks even with Kill Switch off), and disables direct UDP ESP probing whenever a corporate proxy is configured.
+- **Managed IT Policy, Binary Probing & Unix Wrapper Hardening (`managed_policy.rs`, `models.rs`, `openconnect.rs`):** Authoritatively strips user-injected hooks and bypass exclude routes on `managed: true` profiles, blocks OpenConnect `--csd-wrapper` custom HIP scripts when `allowDesktopHooks` is locked `false`, adds `openconnectPath` / `hipGenerationMode` locks to `ManagedLockedSettings`, restricts `probe_openconnect_binary` strictly to `openconnect` / `openconnect.exe` basenames, switched Unix `vpnc-script` wrappers to POSIX single-quoting (`0700` script directory), and added strict `ssl-tunnel-url` & raw HTTP header CRLF sanitization across GPST, NC, F5, and Array engines.
+- **Fail-Closed Atomic Vault & Updater Hardening (`SecurityBridge.kt`, `storage.rs`, `commands.rs`, `totp.rs`):** Prevented transient AndroidKeyStore decryption failures from ever overwriting `vault.json` with an empty map, added mutex-serialized atomic temp-file + `sync_all` + rename writes for `config.json` and `vault.json`, strictly validated updater `release_tag` against URL-encoded path traversal with a 256 MB download cap and corporate proxy support, and zeroized TOTP secret buffers in memory.
+- **Isolated SAML WebViews & Biometric Re-Lock (`lib.rs`, `SamlAuthActivity.kt`, `VpnBridge.kt`, `App.tsx`, `BackupDialog.tsx`):** Enabled `.incognito(true)` on the Desktop SAML WebView and `WebStorage.deleteAllData()` on Android `SamlAuthActivity` with clean cancellation callbacks on window/activity close, added automatic biometric re-lock after returning from background, replaced N+1 biometric backup prompts with a single-prompt batch export command (`get_profile_passwords_for_export`), and wired `vpn://import-uri` deep-links to the confirmation dialog.
+
+### Build & Maintenance
+- **Zero-Warning Builds & Node 24 CI (`ci.yml`, `release.yml`, `sync-android-project.mjs`):** Eliminated all Desktop, Linux, macOS, and Android Rust Clippy & `dead_code` warnings, enforced `cargo clippy --all-targets -- -D warnings` in CI across all OS runners, migrated Android `build.gradle.kts` to AGP 9.5 `extensions.configure<ApplicationExtension>`, and upgraded pinned GitHub Actions to Node-24-native versions.
+
 ## v1.9.1 (2026-12-29) — Comprehensive Security & Cryptography Hardening
 
 ### Security

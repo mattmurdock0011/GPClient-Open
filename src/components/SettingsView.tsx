@@ -1516,18 +1516,18 @@ export function SettingsView({
         <>
           <div className="about-hero">
             <BrandMark size={52} />
-            <div className="setting-copy" style={{ gap: 6 }}>
+            <div className="setting-copy about-hero-copy">
               <div className="about-title-row">
                 <h1 className="about-title">{dict.appName}</h1>
                 <span className="about-version">
-                  v{envInfo?.appVersion || "1.9.0"}
+                  v{envInfo?.appVersion || "1.9.2"}
                 </span>
                 <span className="tag saved">{dict.settings.about.openSourceBadge}</span>
               </div>
               <p className="setting-desc" style={{ margin: 0 }}>
                 {dict.settings.about.description}
               </p>
-              <div className="about-update-row">
+              <div className="about-update-row" aria-live="polite">
                 <button
                   type="button"
                   className="btn"
@@ -1544,11 +1544,14 @@ export function SettingsView({
                 {updateInfo && !checkingUpdate && (
                   updateInfo.updateAvailable ? (
                     <>
-                      <span className="about-status-pill">
-                        {dict.settings.about.updateAvailableBadge.replace(
-                          "{ver}",
-                          updateInfo.latestVersion
-                        )}
+                      <span className="about-status-pill update-available" role="status">
+                        <IconInfo size={14} />
+                        <span>
+                          {dict.settings.about.updateAvailableBadge.replace(
+                            "{ver}",
+                            updateInfo.latestVersion
+                          )}
+                        </span>
                       </span>
                       {!isAndroid && updateInfo.assetDownloadUrl ? (
                         <button
@@ -1599,23 +1602,25 @@ export function SettingsView({
             </div>
           </div>
 
-          <section className="section-block">
-            <h2 className="section-heading">{dict.settings.about.whatsNewHeading}</h2>
-            <div className="setting-group">
-              <div className="setting-row setting-row-stack">
-                <div className="setting-copy">
-                  <span className="setting-title">{dict.settings.about.releaseTitle}</span>
-                  <span className="setting-desc">{dict.settings.about.releaseDate}</span>
+          {settings.featureHighlights && (
+            <section className="section-block">
+              <h2 className="section-heading">{dict.settings.about.whatsNewHeading}</h2>
+              <div className="setting-group">
+                <div className="setting-row setting-row-stack">
+                  <div className="setting-copy">
+                    <span className="setting-title">{dict.settings.about.releaseTitle}</span>
+                    <span className="setting-desc">{dict.settings.about.releaseDate}</span>
+                  </div>
+                  <ul className="about-bullets">
+                    <li>{dict.settings.about.releaseBullet1}</li>
+                    <li>{dict.settings.about.releaseBullet2}</li>
+                    <li>{dict.settings.about.releaseBullet3}</li>
+                    <li>{dict.settings.about.releaseBullet4}</li>
+                  </ul>
                 </div>
-                <ul className="about-bullets">
-                  <li>{dict.settings.about.releaseBullet1}</li>
-                  <li>{dict.settings.about.releaseBullet2}</li>
-                  <li>{dict.settings.about.releaseBullet3}</li>
-                  <li>{dict.settings.about.releaseBullet4}</li>
-                </ul>
               </div>
-            </div>
-          </section>
+            </section>
+          )}
 
           <section className="section-block">
             <h2 className="section-heading">{dict.settings.about.prefsHeading}</h2>

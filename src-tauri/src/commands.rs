@@ -442,11 +442,17 @@ pub fn refresh_environment(app: AppHandle, state: State<'_, AppState>) -> Enviro
 }
 
 #[tauri::command]
-pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
+pub async fn check_for_updates(state: State<'_, AppState>) -> Result<UpdateCheckResult, String> {
     let current = env!("CARGO_PKG_VERSION").to_string();
-    tauri::async_runtime::spawn_blocking(move || gp_auth::check_github_latest_release(&current))
-        .await
-        .map_err(|e| format!("Update check failed: {e}"))?
+    let proxy_url = {
+        let p = state.store.lock().unwrap().settings.proxy_url.trim().to_string();
+        if p.is_empty() { None } else { Some(p) }
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        gp_auth::check_github_latest_release(&current, proxy_url.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Update check failed: {e}"))?
 }
 
 #[tauri::command]
@@ -473,6 +479,38 @@ pub async fn get_profile_password_for_export(
     let _ = require_biometric;
 
     Ok(state.storage.get_password(&profile_id))
+}
+
+/// Batch export helper that prompts for Android biometric verification ONCE for an entire backup.
+#[tauri::command]
+pub async fn get_profile_passwords_for_export(
+    state: State<'_, AppState>,
+    profile_ids: Vec<String>,
+) -> Result<std::collections::HashMap<String, Option<String>>, String> {
+    let require_biometric = state.store.lock().unwrap().settings.biometric_lock;
+    #[cfg(target_os = "android")]
+    if require_biometric && !profile_ids.is_empty() {
+        let ok = tauri::async_runtime::spawn_blocking(|| {
+            crate::backend::gpst_android::jni_authenticate_biometric(
+                "GPClient Open",
+                "Verify your identity to export saved credentials.",
+            )
+        })
+        .await
+        .map_err(|e| format!("Biometric verification failed: {e}"))?;
+        if !ok {
+            return Err("Biometric verification required before exporting credentials.".to_string());
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = require_biometric;
+
+    let mut out = std::collections::HashMap::with_capacity(profile_ids.len());
+    for id in profile_ids.into_iter().take(128) {
+        let pw = state.storage.get_password(&id);
+        out.insert(id, pw);
+    }
+    Ok(out)
 }
 
 #[tauri::command]
@@ -692,6 +730,15 @@ pub async fn download_and_launch_update(
         return Err("Only official GPClient Open GitHub Release assets can be downloaded.".to_string());
     }
     let release_tag = path_segments[4].to_string();
+    let valid_release_tag = !release_tag.is_empty()
+        && release_tag.len() <= 64
+        && !release_tag.contains("..")
+        && release_tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+    if !valid_release_tag {
+        return Err("Invalid release tag in update download URL.".to_string());
+    }
     let url_asset_name = path_segments[5];
     let safe_name: String = filename
         .chars()
@@ -714,11 +761,16 @@ pub async fn download_and_launch_update(
     }
 
     let updates_base_dir = state.storage.config_dir().join("updates");
+    let proxy_url = {
+        let p = state.store.lock().unwrap().settings.proxy_url.trim().to_string();
+        if p.is_empty() { None } else { Some(p) }
+    };
 
     tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
         use sha2::{Digest, Sha256};
         use std::io::{Read, Write};
 
+        const MAX_UPDATE_BYTES: u64 = 256 * 1024 * 1024;
         let ua = format!("GPClient-Open/{}", env!("CARGO_PKG_VERSION"));
         let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 5 {
@@ -737,10 +789,18 @@ pub async fn download_and_launch_update(
                 attempt.error("Blocked redirect to untrusted update host.")
             }
         });
-        let client = reqwest::blocking::Client::builder()
+        let mut client_builder = reqwest::blocking::Client::builder()
             .user_agent(&ua)
             .timeout(std::time::Duration::from_secs(60))
-            .redirect(redirect_policy)
+            .redirect(redirect_policy);
+        if let Some(raw_proxy) = proxy_url.as_deref()
+            && let Some(valid_proxy) = gp_auth::validate_proxy_url(raw_proxy)?
+        {
+            let proxy = reqwest::Proxy::all(&valid_proxy)
+                .map_err(|e| format!("Invalid proxy configuration for update: {e}"))?;
+            client_builder = client_builder.proxy(proxy);
+        }
+        let client = client_builder
             .build()
             .map_err(|e| format!("Failed to initialize update HTTP client: {e}"))?;
 
@@ -784,6 +844,9 @@ pub async fn download_and_launch_update(
         }
 
         let total = resp.content_length().unwrap_or(0);
+        if total > MAX_UPDATE_BYTES {
+            return Err("Update package exceeds the 256 MB maximum size limit.".to_string());
+        }
         // Use a private per-user updates folder with a unique UUID subdirectory (never shared %TEMP%)
         let run_dir = updates_base_dir.join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
@@ -809,8 +872,14 @@ pub async fn download_and_launch_update(
             if n == 0 {
                 break;
             }
+            downloaded = downloaded.saturating_add(n as u64);
+            if downloaded > MAX_UPDATE_BYTES {
+                drop(file);
+                let _ = std::fs::remove_file(&dest);
+                let _ = std::fs::remove_dir(&run_dir);
+                return Err("Update download exceeded the 256 MB maximum size limit.".to_string());
+            }
             file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-            downloaded += n as u64;
 
             let pct = downloaded
                 .saturating_mul(100)

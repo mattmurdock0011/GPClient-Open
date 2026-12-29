@@ -889,6 +889,50 @@ Proxy-Connection: Keep-Alive\r\n\r\n"
     }
 }
 
+fn strict_same_origin_https_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many HTTP redirects.");
+        }
+        let target = attempt.url();
+        let Some(origin) = attempt.previous().first() else {
+            return attempt.stop();
+        };
+        let same_host = target
+            .host_str()
+            .zip(origin.host_str())
+            .map(|(a, b)| a.eq_ignore_ascii_case(b))
+            .unwrap_or(false);
+        let same_port = target.port_or_known_default() == origin.port_or_known_default();
+        if target.scheme() == "https" && same_host && same_port {
+            attempt.follow()
+        } else {
+            attempt.error("Blocked cross-origin or non-HTTPS redirect to protect credentials.")
+        }
+    })
+}
+
+fn github_release_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many redirects during GitHub release check.");
+        }
+        let url = attempt.url();
+        let host = url.host_str().unwrap_or("");
+        let allowed_host = url.scheme() == "https"
+            && (host == "github.com"
+                || host == "api.github.com"
+                || host == "objects.githubusercontent.com"
+                || host == "release-assets.githubusercontent.com"
+                || host == "github-releases.githubusercontent.com");
+        if allowed_host {
+            attempt.follow()
+        } else {
+            attempt.error("Blocked redirect to untrusted update host.")
+        }
+    })
+}
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn build_http_client(identity: &GpClientIdentity, ignore_cert_errors: bool) -> Result<Client, String> {
     build_http_client_pinned_with_proxy(identity, ignore_cert_errors, None, None)
@@ -913,7 +957,8 @@ pub fn build_http_client_pinned_with_proxy(
 ) -> Result<Client, String> {
     let mut builder = Client::builder()
         .user_agent(&identity.user_agent)
-        .timeout(Duration::from_secs(20));
+        .timeout(Duration::from_secs(20))
+        .redirect(strict_same_origin_https_redirect_policy());
 
     let pin_clean = cert_pin.map(str::trim).filter(|s| !s.is_empty());
     if let Some(pin) = pin_clean {
@@ -951,6 +996,7 @@ pub fn build_http_client_pinned_with_proxy(
     let mut builder = Client::builder()
         .user_agent(&identity.user_agent)
         .timeout(Duration::from_secs(20))
+        .redirect(strict_same_origin_https_redirect_policy())
         .tls_backend_preconfigured(tls_cfg);
     if let Some(raw) = proxy_url
         && let Some(valid) = validate_proxy_url(raw)? {
@@ -1913,7 +1959,9 @@ pub fn parse_gateway_config_xml(xml: &str) -> Result<GatewayTunnelConfig, String
         .unwrap_or(1326);
 
     let ssl_tunnel_url = find_descendant_text_ci(&doc, "ssl-tunnel-url")
-        .filter(|s| !s.is_empty())
+        .filter(|s| {
+            s.starts_with('/') && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+        })
         .unwrap_or_else(|| "/ssl-tunnel-connect.sslvpn".to_string());
 
     let mut dns_servers = Vec::new();
@@ -2059,12 +2107,13 @@ pub fn decode_base64_str(input: &str) -> Option<String> {
 
 fn extract_saml_login_url(method: &str, decoded: &str) -> Option<String> {
     let trimmed = decoded.trim();
-    if method.eq_ignore_ascii_case("REDIRECT")
-        && (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
-    {
+    if trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    if method.eq_ignore_ascii_case("REDIRECT") && trimmed.starts_with("https://") {
         return Some(trimmed.to_string());
     }
-    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+    if trimmed.starts_with("https://") {
         return Some(trimmed.to_string());
     }
     None
@@ -2524,16 +2573,28 @@ pub fn compare_semver(current: &str, latest: &str) -> bool {
 /// Checks GitHub Releases API for a newer version of GPClient Open.
 pub fn check_github_latest_release(
     current_version: &str,
+    proxy_url: Option<&str>,
 ) -> Result<crate::models::UpdateCheckResult, String> {
-    let identity = GpClientIdentity {
-        client_os: "Generic",
-        os_version: std::env::consts::OS.to_string(),
-        client_version: current_version.to_string(),
-        user_agent: format!("GPClient-Open/{current_version}"),
-        computer: String::new(),
-        host_id: String::new(),
-    };
-    let client = build_http_client(&identity, false)?;
+    let ua = format!("GPClient-Open/{current_version}");
+    let mut builder = Client::builder()
+        .user_agent(&ua)
+        .timeout(Duration::from_secs(20))
+        .redirect(github_release_redirect_policy());
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let tls_cfg = build_android_rustls_config_pinned(false, None)?;
+        builder = builder.tls_backend_preconfigured(tls_cfg);
+    }
+    if let Some(raw) = proxy_url
+        && let Some(valid) = validate_proxy_url(raw)?
+    {
+        let proxy = reqwest::Proxy::all(&valid)
+            .map_err(|e| format!("Invalid proxy configuration: {e}"))?;
+        builder = builder.proxy(proxy);
+    }
+    let client = builder
+        .build()
+        .map_err(|e| format!("Failed to initialize update HTTP client: {e}"))?;
     let resp = client
         .get("https://api.github.com/repos/mattmurdock0011/GPClient-Open/releases/latest")
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
@@ -3116,5 +3177,19 @@ thisForm.inputStr.value = "5ef64e83000119ed";"#;
         assert!(resolve_same_origin_https_action("https://vpn.example.com", "https://evil.example.net/steal").is_err());
         assert!(resolve_same_origin_https_action("https://vpn.example.com", "//evil.example.net/steal").is_err());
         assert!(resolve_same_origin_https_action("https://vpn.example.com", "/ok\r\nEvil: 1").is_err());
+
+        // SAML URL extraction must strictly reject cleartext http:// and control characters
+        assert_eq!(
+            extract_saml_login_url("REDIRECT", "https://idp.corp.example/sso"),
+            Some("https://idp.corp.example/sso".to_string())
+        );
+        assert_eq!(extract_saml_login_url("REDIRECT", "http://idp.corp.example/sso"), None);
+        assert_eq!(extract_saml_login_url("REDIRECT", "https://idp.corp.example/sso\r\n"), Some("https://idp.corp.example/sso".to_string()));
+        assert_eq!(extract_saml_login_url("REDIRECT", "https://idp.corp.example/\r\nEvil"), None);
+
+        // GlobalProtect gateway XML must reject CRLF / whitespace in <ssl-tunnel-url>
+        let evil_gw_xml = r#"<response><ip-address>10.10.0.5</ip-address><ssl-tunnel-url>/ok HTTP/1.1&#13;&#10;X-Evil: 1</ssl-tunnel-url></response>"#;
+        let parsed_gw = parse_gateway_config_xml(evil_gw_xml).unwrap();
+        assert_eq!(parsed_gw.ssl_tunnel_url, "/ssl-tunnel-connect.sslvpn");
     }
 }

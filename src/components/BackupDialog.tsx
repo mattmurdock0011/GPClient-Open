@@ -71,19 +71,23 @@ export function BackupDialog({
     }
     setBusy(true);
     try {
-      const passwordsById: Record<string, string | null> = {};
+      let passwordsById: Record<string, string | null> = {};
       if (includePasswords) {
-        if (biometricRequired) {
-          const ok = await vpnApi.authenticateBiometric(t.title, t.exportDesc);
-          if (!ok) {
-            setError(t.errBiometricDenied);
-            setBusy(false);
-            return;
-          }
-        }
-        for (const p of profiles) {
-          if (p.hasSavedPassword) {
-            passwordsById[p.id] = await vpnApi.getProfilePasswordForExport(p.id);
+        const idsWithPasswords = profiles
+          .filter((p) => p.hasSavedPassword)
+          .map((p) => p.id);
+        if (idsWithPasswords.length > 0) {
+          // Rust enforces biometric verification ONCE for the entire batch on Android.
+          try {
+            passwordsById = await vpnApi.getProfilePasswordsForExport(idsWithPasswords);
+          } catch (bioErr) {
+            const msg = String(bioErr);
+            if (biometricRequired && msg.toLowerCase().includes("biometric")) {
+              setError(t.errBiometricDenied);
+              setBusy(false);
+              return;
+            }
+            throw bioErr;
           }
         }
       }

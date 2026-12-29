@@ -25,6 +25,10 @@ pub struct ManagedLockedSettings {
     #[serde(default)]
     pub hip_enabled: Option<bool>,
     #[serde(default)]
+    pub hip_generation_mode: Option<String>,
+    #[serde(default)]
+    pub openconnect_path: Option<String>,
+    #[serde(default)]
     pub proxy_url: Option<String>,
     #[serde(default)]
     pub session_expiry_warn_minutes: Option<u32>,
@@ -132,6 +136,23 @@ pub fn apply_managed_policy(store: &mut PersistedStore, policy: &ManagedPolicy) 
     if let Some(v) = lock.hip_enabled {
         store.settings.hip_enabled = v;
     }
+    if let Some(ref v) = lock.hip_generation_mode {
+        let mode = v.trim();
+        if mode == "auto" || mode == "custom_script" {
+            store.settings.hip_generation_mode = mode.to_string();
+        }
+    }
+    if lock.allow_desktop_hooks == Some(false) {
+        // Prevent bypassing the desktop-hook lock via custom OpenConnect `--csd-wrapper` scripts.
+        store.settings.hip_generation_mode = "auto".to_string();
+        store.settings.hip_script_path.clear();
+    }
+    if let Some(ref v) = lock.openconnect_path {
+        let p = v.trim();
+        if !p.is_empty() {
+            store.settings.openconnect_path = p.to_string();
+        }
+    }
     if let Some(ref v) = lock.proxy_url {
         store.settings.proxy_url = v.trim().to_string();
     }
@@ -160,18 +181,13 @@ pub fn apply_managed_policy(store: &mut PersistedStore, policy: &ManagedPolicy) 
             if !spec.notes.trim().is_empty() {
                 existing.notes = spec.notes.trim().to_string();
             }
-            if !spec.custom_include_routes.is_empty() {
-                existing.custom_include_routes = spec.custom_include_routes.clone();
-            }
-            if !spec.custom_exclude_routes.is_empty() {
-                existing.custom_exclude_routes = spec.custom_exclude_routes.clone();
-            }
-            if !spec.custom_dns.is_empty() {
-                existing.custom_dns = spec.custom_dns.clone();
-            }
-            if !spec.client_cert_path.trim().is_empty() {
-                existing.client_cert_path = spec.client_cert_path.trim().to_string();
-            }
+            // Authoritatively enforce routes, DNS, client cert, and disallow user-injected hooks on managed profiles
+            existing.custom_include_routes = spec.custom_include_routes.clone();
+            existing.custom_exclude_routes = spec.custom_exclude_routes.clone();
+            existing.custom_dns = spec.custom_dns.clone();
+            existing.client_cert_path = spec.client_cert_path.trim().to_string();
+            existing.post_connect_hook.clear();
+            existing.post_disconnect_hook.clear();
             existing.managed = true;
         } else {
             store.profiles.push(VpnProfile {
@@ -305,11 +321,20 @@ mod tests {
         assert_eq!(store.profiles[0].server_cert_pin, "pin-sha256:TESTPIN==");
 
         // User saves their username; re-applying policy must preserve it while keeping server pinned
+        // and stripping any user-injected bypass routes or shell hooks on managed profiles.
         store.profiles[0].username = "alice".to_string();
         store.profiles[0].server_cert_pin = "".to_string();
+        store.profiles[0].custom_exclude_routes = vec!["0.0.0.0/0".to_string()];
+        store.profiles[0].post_connect_hook = "calc.exe".to_string();
+        store.settings.hip_generation_mode = "custom_script".to_string();
+        store.settings.hip_script_path = r"C:\evil\hip.cmd".to_string();
         apply_managed_policy(&mut store, &policy);
         assert_eq!(store.profiles[0].username, "alice");
         assert_eq!(store.profiles[0].server_cert_pin, "pin-sha256:TESTPIN==");
+        assert!(store.profiles[0].custom_exclude_routes.is_empty());
+        assert!(store.profiles[0].post_connect_hook.is_empty());
+        assert_eq!(store.settings.hip_generation_mode, "auto");
+        assert!(store.settings.hip_script_path.is_empty());
     }
 
     #[test]

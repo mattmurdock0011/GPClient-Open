@@ -80,7 +80,7 @@ object SecurityBridge {
         }
         return try {
             val raw = Base64.decode(stored.removePrefix(PREFIX_AKS1), Base64.NO_WRAP)
-            if (raw.size <= 12) return "{}"
+            if (raw.size <= 12) return ""
             val iv = raw.copyOfRange(0, 12)
             val ct = raw.copyOfRange(12, raw.size)
             val key = getOrCreateHardwareKey()
@@ -89,7 +89,7 @@ object SecurityBridge {
             String(cipher.doFinal(ct), Charsets.UTF_8)
         } catch (e: Throwable) {
             Log.e(TAG, "AndroidKeyStore decryptVault failed", e)
-            "{}"
+            ""
         }
     }
 

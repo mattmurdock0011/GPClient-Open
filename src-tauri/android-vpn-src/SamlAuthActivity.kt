@@ -10,6 +10,7 @@ import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
@@ -159,10 +160,15 @@ class SamlAuthActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (!completed) {
+            completed = true
+            VpnBridge.notifySamlCancelled()
+        }
         try {
             val cm = CookieManager.getInstance()
             cm.removeAllCookies(null)
             cm.flush()
+            WebStorage.getInstance().deleteAllData()
             webView?.apply {
                 stopLoading()
                 clearFormData()

@@ -191,12 +191,19 @@ export function QrShareDialog({
 
 interface QrImportDialogProps {
   open: boolean;
+  initialUri?: string | null;
   dict: Dictionary;
   onClose: () => void;
   onImport: (input: SaveProfileInput) => Promise<void>;
 }
 
-export function QrImportDialog({ open, dict, onClose, onImport }: QrImportDialogProps) {
+export function QrImportDialog({
+  open,
+  initialUri,
+  dict,
+  onClose,
+  onImport,
+}: QrImportDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -227,11 +234,22 @@ export function QrImportDialog({ open, dict, onClose, onImport }: QrImportDialog
     const dlg = dialogRef.current;
     if (!dlg) return;
     if (open && !dlg.open) {
-      setPasteValue("");
-      setParsed(null);
+      const seed = initialUri?.trim() ?? "";
+      setPasteValue(seed);
       setPin("");
-      setError(null);
       setSaving(false);
+      if (seed) {
+        try {
+          setParsed(parseProfileFromQrUri(seed));
+          setError(null);
+        } catch {
+          setParsed(null);
+          setError(dict.qrTransfer.errInvalidQr);
+        }
+      } else {
+        setParsed(null);
+        setError(null);
+      }
       dlg.showModal();
     }
     if (!open && dlg.open) {
@@ -241,7 +259,7 @@ export function QrImportDialog({ open, dict, onClose, onImport }: QrImportDialog
     return () => {
       if (!open) stopCamera();
     };
-  }, [open]);
+  }, [open, initialUri, dict.qrTransfer.errInvalidQr]);
 
   const t = dict.qrTransfer;
 
