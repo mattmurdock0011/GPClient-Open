@@ -101,6 +101,10 @@ public func gpclient_swift_keychain_delete(_ accountPtr: UnsafePointer<CChar>?) 
 @_cdecl("gpclient_swift_free_string")
 public func gpclient_swift_free_string(_ ptr: UnsafeMutablePointer<CChar>?) {
     if let ptr {
+        let len = strlen(ptr)
+        if len > 0 {
+            memset(ptr, 0, len)
+        }
         free(ptr)
     }
 }

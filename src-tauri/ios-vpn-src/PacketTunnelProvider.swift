@@ -67,22 +67,27 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let allowLan = (parsed["allowLan"] as? Bool) ?? false
         let customDns = (parsed["customDns"] as? [String]) ?? []
         let includeCidrs = (parsed["customIncludeRoutes"] as? [String]) ?? ["0.0.0.0/0"]
-        var excludeCidrs = (parsed["customExcludeRoutes"] as? [String]) ?? []
+        var excludeCidrs = killSwitch ? [] : ((parsed["customExcludeRoutes"] as? [String]) ?? [])
         if allowLan && !killSwitch {
             excludeCidrs.append(contentsOf: ["192.168.0.0/16", "172.16.0.0/12", "169.254.0.0/16"])
         }
 
-        // Configure NEPacketTunnelNetworkSettings (IPv4 routes, DNS, MTU, Kill Switch)
+        // Configure NEPacketTunnelNetworkSettings (IPv4 routes, IPv6 leak shield, DNS, MTU, Kill Switch)
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: server)
         settings.mtu = NSNumber(value: max(576, min(1500, mtu)))
 
         let ipv4 = NEIPv4Settings(addresses: ["10.250.0.2"], subnetMasks: ["255.255.255.255"])
-        ipv4.includedRoutes = includeCidrs.compactMap(Self.parseIpv4Route)
-        if ipv4.includedRoutes?.isEmpty ?? true {
-            ipv4.includedRoutes = [NEIPv4Route.default()]
-        }
-        ipv4.excludedRoutes = excludeCidrs.compactMap(Self.parseIpv4Route)
+        let parsedIncludes = killSwitch ? [NEIPv4Route.default()] : includeCidrs.compactMap(Self.parseIpv4Route)
+        ipv4.includedRoutes = parsedIncludes.isEmpty ? [NEIPv4Route.default()] : parsedIncludes
+        ipv4.excludedRoutes = killSwitch ? [] : excludeCidrs.compactMap(Self.parseIpv4Route)
         settings.ipv4Settings = ipv4
+
+        let isFullIpv4Tunnel = killSwitch || includeCidrs.isEmpty || includeCidrs.contains("0.0.0.0/0")
+        if isFullIpv4Tunnel {
+            let ipv6 = NEIPv6Settings(addresses: ["fd00:4750::2"], networkPrefixLengths: [128])
+            ipv6.includedRoutes = [NEIPv6Route.default()]
+            settings.ipv6Settings = ipv6
+        }
 
         if !customDns.isEmpty {
             let dns = NEDNSSettings(servers: customDns)

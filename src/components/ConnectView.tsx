@@ -406,10 +406,19 @@ export function ConnectView({
                     className="totp-live-pill totp-live-pill-inline"
                     title={dict.connect.totpLiveCopyHint}
                     onClick={async () => {
+                      const codeVal = liveTotp.code;
                       try {
-                        await navigator.clipboard.writeText(liveTotp.code);
+                        await navigator.clipboard.writeText(codeVal);
                         setTotpCopied(true);
                         window.setTimeout(() => setTotpCopied(false), 1600);
+                        window.setTimeout(() => {
+                          void navigator.clipboard
+                            ?.readText?.()
+                            .then((cur) => {
+                              if (cur === codeVal) return navigator.clipboard.writeText("");
+                            })
+                            .catch(() => {});
+                        }, 45_000);
                       } catch {
                         // ignore clipboard failure
                       }
@@ -613,7 +622,12 @@ export function ConnectView({
               <button
                 type="button"
                 className="btn btn-primary"
-                onClick={() => void onOpenExternalUrl(status.pendingSamlUrl!)}
+                onClick={() => {
+                  setActionError(null);
+                  void onOpenExternalUrl(status.pendingSamlUrl!).catch((err) => {
+                    setActionError(String(err));
+                  });
+                }}
               >
                 {dict.connect.samlOpenBrowserBtn}
               </button>
@@ -726,7 +740,7 @@ export function ConnectView({
                 value={selectedGateway || status.pendingGateways[0].name}
                 onChange={(v) => setSelectedGateway(v)}
                 options={status.pendingGateways.map((gw) => {
-                  const hasProbe = gw.host in gatewayLatencies;
+                  const hasProbe = Object.hasOwn(gatewayLatencies, gw.host);
                   const ms = gatewayLatencies[gw.host];
                   const rttLabel = hasProbe
                     ? ms != null

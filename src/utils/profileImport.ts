@@ -101,10 +101,10 @@ export function parseOpenConnectCliCommand(input: string): ImportedProfileDraft 
 
     if (tok.startsWith("--protocol=")) {
       const val = tok.slice("--protocol=".length).toLowerCase();
-      if (val in PROTOCOL_MAP) protocol = PROTOCOL_MAP[val];
+      if (Object.hasOwn(PROTOCOL_MAP, val)) protocol = PROTOCOL_MAP[val];
     } else if (tok === "--protocol" && next) {
       const val = next.toLowerCase();
-      if (val in PROTOCOL_MAP) protocol = PROTOCOL_MAP[val];
+      if (Object.hasOwn(PROTOCOL_MAP, val)) protocol = PROTOCOL_MAP[val];
       i++;
     } else if (tok.startsWith("--user=")) {
       username = tok.slice("--user=".length);

@@ -64,6 +64,8 @@ export function ProfileDialog({
   const videoRef = useRef<HTMLVideoElement>(null);
   const scanRafRef = useRef<number | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const cameraSessionRef = useRef<number>(0);
+  const initializedKeyRef = useRef<string | null>(null);
 
   const [name, setName] = useState("");
   const [protocol, setProtocol] = useState<VpnProtocol>("gp");
@@ -99,6 +101,7 @@ export function ProfileDialog({
   const [saving, setSaving] = useState(false);
 
   const stopTotpCamera = () => {
+    cameraSessionRef.current += 1;
     if (scanRafRef.current !== null) {
       cancelAnimationFrame(scanRafRef.current);
       scanRafRef.current = null;
@@ -162,58 +165,65 @@ export function ProfileDialog({
     if (!dlg) return;
 
     if (open) {
-      setError(null);
-      setTotpNotice(null);
-      setImportNotice(null);
-      setCliInput("");
-      setGwLatencies({});
-      setProbingGw(false);
-      stopTotpCamera();
-      setPassword("");
-      setTotpSecret("");
-      setClientCertPassword("");
-      setCertInspection(null);
-      setFetchingPin(false);
-      setShowPassword(false);
-      if (editing) {
-        setName(editing.name);
-        setProtocol(editing.protocol);
-        setEnvironment(((editing.environment ?? "") as ProfileEnvironment) || "");
-        setServer(editing.server);
-        setUseDirectGateway(editing.useDirectGateway);
-        setAuthGroup(editing.authGroup);
-        setUsername(editing.username);
-        setServerCertPin(editing.serverCertPin);
-        setNotes(editing.notes);
-        setCustomIncludeRoutes((editing.customIncludeRoutes ?? []).join(", "));
-        setCustomExcludeRoutes((editing.customExcludeRoutes ?? []).join(", "));
-        setCustomDns((editing.customDns ?? []).join(", "));
-        setPostConnectHook(editing.postConnectHook ?? "");
-        setPostDisconnectHook(editing.postDisconnectHook ?? "");
-        setClientCertPath(editing.clientCertPath ?? "");
-        setAdvancedOpen(false);
-      } else {
-        setName("");
-        setProtocol("gp");
-        setEnvironment("");
-        setServer("");
-        setUseDirectGateway(false);
-        setAuthGroup("");
-        setUsername("");
-        setServerCertPin("");
-        setNotes("");
-        setCustomIncludeRoutes("");
-        setCustomExcludeRoutes("");
-        setCustomDns("");
-        setPostConnectHook("");
-        setPostDisconnectHook("");
-        setClientCertPath("");
-        setAdvancedOpen(false);
+      const targetKey = editing ? `edit:${editing.id}` : "create";
+      if (initializedKeyRef.current !== targetKey) {
+        initializedKeyRef.current = targetKey;
+        setError(null);
+        setTotpNotice(null);
+        setImportNotice(null);
+        setCliInput("");
+        setGwLatencies({});
+        setProbingGw(false);
+        stopTotpCamera();
+        setPassword("");
+        setTotpSecret("");
+        setClientCertPassword("");
+        setCertInspection(null);
+        setFetchingPin(false);
+        setShowPassword(false);
+        if (editing) {
+          setName(editing.name);
+          setProtocol(editing.protocol);
+          setEnvironment(((editing.environment ?? "") as ProfileEnvironment) || "");
+          setServer(editing.server);
+          setUseDirectGateway(editing.useDirectGateway);
+          setAuthGroup(editing.authGroup);
+          setUsername(editing.username);
+          setServerCertPin(editing.serverCertPin);
+          setNotes(editing.notes);
+          setCustomIncludeRoutes((editing.customIncludeRoutes ?? []).join(", "));
+          setCustomExcludeRoutes((editing.customExcludeRoutes ?? []).join(", "));
+          setCustomDns((editing.customDns ?? []).join(", "));
+          setPostConnectHook(editing.postConnectHook ?? "");
+          setPostDisconnectHook(editing.postDisconnectHook ?? "");
+          setClientCertPath(editing.clientCertPath ?? "");
+          setAdvancedOpen(false);
+        } else {
+          setName("");
+          setProtocol("gp");
+          setEnvironment("");
+          setServer("");
+          setUseDirectGateway(false);
+          setAuthGroup("");
+          setUsername("");
+          setServerCertPin("");
+          setNotes("");
+          setCustomIncludeRoutes("");
+          setCustomExcludeRoutes("");
+          setCustomDns("");
+          setPostConnectHook("");
+          setPostDisconnectHook("");
+          setClientCertPath("");
+          setAdvancedOpen(false);
+        }
       }
       if (!dlg.open) dlg.showModal();
-    } else if (dlg.open) {
-      stopTotpCamera();
-      dlg.close();
+    } else {
+      initializedKeyRef.current = null;
+      if (dlg.open) {
+        stopTotpCamera();
+        dlg.close();
+      }
     }
   }, [open, editing]);
 
@@ -235,14 +245,23 @@ export function ProfileDialog({
       setError(dict.qrTransfer.errCameraUnavailable);
       return;
     }
+    const sessionId = ++cameraSessionRef.current;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: "environment" },
         audio: false,
       });
+      if (cameraSessionRef.current !== sessionId) {
+        stream.getTracks().forEach((tr) => tr.stop());
+        return;
+      }
       streamRef.current = stream;
       setTotpCameraActive(true);
       const { default: jsQR } = await import("jsqr");
+      if (cameraSessionRef.current !== sessionId) {
+        stopTotpCamera();
+        return;
+      }
       window.setTimeout(() => {
         const video = videoRef.current;
         if (!video) return;
@@ -284,16 +303,20 @@ export function ProfileDialog({
         import("jsqr"),
         createImageBitmap(file),
       ]);
-      const canvas = document.createElement("canvas");
-      canvas.width = bitmap.width;
-      canvas.height = bitmap.height;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return;
-      ctx.drawImage(bitmap, 0, 0);
-      const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      const decoded = jsQR(imgData.data, imgData.width, imgData.height);
-      if (!decoded?.data || !applyScannedTotpQr(decoded.data)) {
-        setError(dict.profileDialog.totpQrInvalid);
+      try {
+        const canvas = document.createElement("canvas");
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return;
+        ctx.drawImage(bitmap, 0, 0);
+        const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const decoded = jsQR(imgData.data, imgData.width, imgData.height);
+        if (!decoded?.data || !applyScannedTotpQr(decoded.data)) {
+          setError(dict.profileDialog.totpQrInvalid);
+        }
+      } finally {
+        bitmap.close();
       }
     } catch {
       setError(dict.profileDialog.totpQrInvalid);
@@ -370,6 +393,7 @@ export function ProfileDialog({
   };
 
   const t = dict.profileDialog;
+  const isManaged = Boolean(editing?.managed);
 
   return (
     <dialog
@@ -503,6 +527,7 @@ export function ProfileDialog({
               type="text"
               className="text-input"
               value={name}
+              disabled={isManaged}
               onChange={(e) => setName(e.target.value)}
               placeholder={t.namePlaceholder}
               required
@@ -515,6 +540,7 @@ export function ProfileDialog({
               <AppSelect<VpnProtocol>
                 id="prof-protocol"
                 fullWidth
+                disabled={isManaged}
                 value={protocol}
                 options={protocolSelectOptions}
                 onChange={(v) => setProtocol(v)}
@@ -526,6 +552,7 @@ export function ProfileDialog({
               <AppSelect<ProfileEnvironment>
                 id="prof-env"
                 fullWidth
+                disabled={isManaged}
                 value={environment}
                 options={envSelectOptions}
                 onChange={(v) => setEnvironment(v)}
@@ -540,6 +567,7 @@ export function ProfileDialog({
               type="text"
               className="text-input mono"
               value={server}
+              disabled={isManaged}
               onChange={(e) => setServer(e.target.value)}
               placeholder={t.serverPlaceholder}
               autoCapitalize="none"
@@ -554,6 +582,7 @@ export function ProfileDialog({
               <input
                 type="checkbox"
                 checked={useDirectGateway}
+                disabled={isManaged}
                 onChange={(e) => setUseDirectGateway(e.target.checked)}
               />
               <span className="setting-copy">
@@ -575,7 +604,7 @@ export function ProfileDialog({
                       "{list}",
                       editing.cachedGateways
                         .map((g) => {
-                          if (g.host in gwLatencies) {
+                          if (Object.hasOwn(gwLatencies, g.host)) {
                             const ms = gwLatencies[g.host];
                             return `${g.name} (${ms != null ? `${ms} ms` : dict.connect.gatewayUnreachable})`;
                           }
@@ -730,10 +759,19 @@ export function ProfileDialog({
                       className="totp-live-pill"
                       title={dict.connect.totpLiveCopyHint}
                       onClick={async () => {
+                        const codeVal = liveTotp.code;
                         try {
-                          await navigator.clipboard.writeText(liveTotp.code);
+                          await navigator.clipboard.writeText(codeVal);
                           setTotpCopied(true);
                           window.setTimeout(() => setTotpCopied(false), 1600);
+                          window.setTimeout(() => {
+                            void navigator.clipboard
+                              ?.readText?.()
+                              .then((cur) => {
+                                if (cur === codeVal) return navigator.clipboard.writeText("");
+                              })
+                              .catch(() => {});
+                          }, 45_000);
                         } catch {
                           // ignore clipboard failure
                         }
@@ -749,7 +787,7 @@ export function ProfileDialog({
                 </div>
                 {totpNotice && <span className="field-help">{totpNotice}</span>}
                 {totpCameraActive && (
-                  <div className="qr-video-wrap" style={{ maxHeight: 190 }}>
+                  <div className="qr-video-frame" style={{ maxHeight: 190 }}>
                     <video ref={videoRef} playsInline muted className="qr-video" />
                   </div>
                 )}
@@ -762,6 +800,7 @@ export function ProfileDialog({
                   type="text"
                   className="text-input"
                   value={authGroup}
+                  disabled={isManaged}
                   onChange={(e) => setAuthGroup(e.target.value)}
                   placeholder={t.authGroupPlaceholder}
                 />
@@ -770,32 +809,35 @@ export function ProfileDialog({
               <div className="field">
                 <div className="field-label-row">
                   <label htmlFor="prof-pin">{t.certPinLabel}</label>
-                  <button
-                    type="button"
-                    className="link-action"
-                    disabled={fetchingPin || !server.trim()}
-                    onClick={async () => {
-                      setFetchingPin(true);
-                      setError(null);
-                      try {
-                        const info = await vpnApi.inspectServerCertificate(server.trim());
-                        setServerCertPin(info.pinSha256);
-                        setCertInspection(info);
-                      } catch (err) {
-                        setError(String(err));
-                      } finally {
-                        setFetchingPin(false);
-                      }
-                    }}
-                  >
-                    {fetchingPin ? t.fetchingPinLabel : t.fetchPinBtn}
-                  </button>
+                  {!isManaged && (
+                    <button
+                      type="button"
+                      className="inline-link-btn"
+                      disabled={fetchingPin || !server.trim()}
+                      onClick={async () => {
+                        setFetchingPin(true);
+                        setError(null);
+                        try {
+                          const info = await vpnApi.inspectServerCertificate(server.trim());
+                          setServerCertPin(info.pinSha256);
+                          setCertInspection(info);
+                        } catch (err) {
+                          setError(String(err));
+                        } finally {
+                          setFetchingPin(false);
+                        }
+                      }}
+                    >
+                      {fetchingPin ? t.fetchingPinLabel : t.fetchPinBtn}
+                    </button>
+                  )}
                 </div>
                 <input
                   id="prof-pin"
                   type="text"
                   className="text-input mono"
                   value={serverCertPin}
+                  disabled={isManaged}
                   onChange={(e) => setServerCertPin(e.target.value)}
                   placeholder={t.certPinPlaceholder}
                   spellCheck={false}
@@ -813,10 +855,10 @@ export function ProfileDialog({
               <div className="field">
                 <div className="field-label-row">
                   <label htmlFor="prof-client-cert">{t.clientCertLabel}</label>
-                  {!isAndroid && (
+                  {!isAndroid && !isManaged && (
                     <button
                       type="button"
-                      className="link-action"
+                      className="inline-link-btn"
                       onClick={async () => {
                         const chosen = await vpnApi.pickFile([
                           { name: "Certificates", extensions: ["p12", "pfx", "pem", "crt"] },
@@ -833,6 +875,7 @@ export function ProfileDialog({
                   type="text"
                   className="text-input mono"
                   value={clientCertPath}
+                  disabled={isManaged}
                   onChange={(e) => setClientCertPath(e.target.value)}
                   placeholder={t.clientCertPlaceholder}
                   spellCheck={false}
@@ -846,7 +889,7 @@ export function ProfileDialog({
                     {editing?.hasClientCertPassword && onClearCertPassword && (
                       <button
                         type="button"
-                        className="link-action"
+                        className="inline-link-btn"
                         onClick={() => void onClearCertPassword(editing.id)}
                       >
                         {t.clearSavedPassword}
@@ -876,6 +919,7 @@ export function ProfileDialog({
                   type="text"
                   className="text-input mono"
                   value={customIncludeRoutes}
+                  disabled={isManaged}
                   onChange={(e) => setCustomIncludeRoutes(e.target.value)}
                   placeholder={t.customIncludeRoutesPlaceholder}
                   spellCheck={false}
@@ -889,6 +933,7 @@ export function ProfileDialog({
                   type="text"
                   className="text-input mono"
                   value={customExcludeRoutes}
+                  disabled={isManaged}
                   onChange={(e) => setCustomExcludeRoutes(e.target.value)}
                   placeholder={t.customExcludeRoutesPlaceholder}
                   spellCheck={false}
@@ -902,13 +947,14 @@ export function ProfileDialog({
                   type="text"
                   className="text-input mono"
                   value={customDns}
+                  disabled={isManaged}
                   onChange={(e) => setCustomDns(e.target.value)}
                   placeholder={t.customDnsPlaceholder}
                   spellCheck={false}
                 />
               </div>
 
-              {!isAndroid && (
+              {!isAndroid && !isManaged && (
                 <>
                   <div className="field">
                     <label htmlFor="prof-post-connect">{t.postConnectHookLabel}</label>
@@ -956,8 +1002,8 @@ export function ProfileDialog({
           </details>
         </div>
 
-        <div className={`dialog-footer ${editing && onDuplicate ? "dialog-footer-split" : ""}`}>
-          {editing && onDuplicate && (
+        <div className={`dialog-footer ${editing && !isManaged && onDuplicate ? "dialog-footer-split" : ""}`}>
+          {editing && !isManaged && onDuplicate && (
             <button
               type="button"
               className="btn"

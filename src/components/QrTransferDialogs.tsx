@@ -55,9 +55,22 @@ export function QrShareDialog({
         setError(null);
         let pwOpt: { password: string; pin: string } | null = null;
         if (includePassword && profile.hasSavedPassword) {
-          const pw = await vpnApi.getProfilePasswordForExport(profile.id);
-          if (pw) {
-            pwOpt = { password: pw, pin: transferPin };
+          try {
+            // Rust enforces Android BiometricPrompt once when biometricLock is enabled.
+            const pw = await vpnApi.getProfilePasswordForExport(profile.id);
+            if (pw) {
+              pwOpt = { password: pw, pin: transferPin };
+            }
+          } catch (exportErr) {
+            if (!active) return;
+            setIncludePassword(false);
+            const msg = String(exportErr);
+            if (biometricRequired && msg.toLowerCase().includes("biometric")) {
+              setError(dict.backupDialog.errBiometricDenied);
+            } else {
+              setError(msg);
+            }
+            return;
           }
         }
         const uri = await encodeProfileToQrUri(profile, pwOpt);
@@ -78,16 +91,28 @@ export function QrShareDialog({
     return () => {
       active = false;
     };
-  }, [profile, includePassword, transferPin]);
+  }, [profile, includePassword, transferPin, biometricRequired, dict.backupDialog.errBiometricDenied]);
 
   const t = dict.qrTransfer;
 
   const handleCopyUri = async () => {
     if (!uriText) return;
+    const copiedVal = uriText;
     try {
-      await navigator.clipboard.writeText(uriText);
+      await navigator.clipboard.writeText(copiedVal);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1600);
+      // Auto-clear transferred profile URI from clipboard after 45s if unchanged
+      window.setTimeout(() => {
+        void navigator.clipboard
+          ?.readText?.()
+          .then((cur) => {
+            if (cur === copiedVal) {
+              return navigator.clipboard.writeText("");
+            }
+          })
+          .catch(() => {});
+      }, 45_000);
     } catch {
       // Clipboard may be restricted
     }
@@ -147,13 +172,9 @@ export function QrShareDialog({
               <input
                 type="checkbox"
                 checked={includePassword}
-                onChange={async (e) => {
+                onChange={(e) => {
                   const checked = e.target.checked;
                   if (checked) {
-                    if (biometricRequired) {
-                      const ok = await vpnApi.authenticateBiometric(t.shareTitle, t.includePasswordLabel);
-                      if (!ok) return;
-                    }
                     setTransferPin(generateTransferPin());
                   }
                   setIncludePassword(checked);
@@ -210,6 +231,7 @@ export function QrImportDialog({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const rafRef = useRef<number | null>(null);
+  const cameraSessionRef = useRef<number>(0);
 
   const [scanning, setScanning] = useState(false);
   const [pasteValue, setPasteValue] = useState("");
@@ -219,6 +241,7 @@ export function QrImportDialog({
   const [saving, setSaving] = useState(false);
 
   const stopCamera = () => {
+    cameraSessionRef.current += 1;
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
@@ -229,6 +252,10 @@ export function QrImportDialog({
     }
     setScanning(false);
   };
+
+  useEffect(() => {
+    return () => stopCamera();
+  }, []);
 
   useEffect(() => {
     const dlg = dialogRef.current;
@@ -254,11 +281,12 @@ export function QrImportDialog({
     }
     if (!open && dlg.open) {
       stopCamera();
+      setPasteValue("");
+      setParsed(null);
+      setPin("");
+      setError(null);
       dlg.close();
     }
-    return () => {
-      if (!open) stopCamera();
-    };
   }, [open, initialUri, dict.qrTransfer.errInvalidQr]);
 
   const t = dict.qrTransfer;
@@ -281,14 +309,23 @@ export function QrImportDialog({
       setError(t.errCameraUnavailable);
       return;
     }
+    const sessionId = ++cameraSessionRef.current;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: { ideal: "environment" } },
         audio: false,
       });
+      if (cameraSessionRef.current !== sessionId) {
+        stream.getTracks().forEach((tr) => tr.stop());
+        return;
+      }
       streamRef.current = stream;
       setScanning(true);
       const { default: jsQR } = await import("jsqr");
+      if (cameraSessionRef.current !== sessionId) {
+        stopCamera();
+        return;
+      }
 
       const tick = () => {
         const video = videoRef.current;
@@ -493,7 +530,7 @@ export function QrImportDialog({
           {parsed && (
             <div className="setting-group">
               <div className="setting-row setting-row-stack">
-                <div className="profile-name-row">
+                <div className="profile-name-line">
                   <span className="setting-title">{parsed.profile.name}</span>
                   <span className="tag">{protoLabel(parsed.profile.protocol)}</span>
                   <span className={`tag ${parsed.encryptedPassword ? "saved" : ""}`}>

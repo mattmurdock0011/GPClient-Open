@@ -110,8 +110,20 @@ export function App() {
 
   const latestStoreRef = useRef<PersistedStore | null>(null);
   const latestStatusRef = useRef<VpnStatusSnapshot>(status);
+  const appLockedRef = useRef<boolean>(appLocked);
+  const bioAuthInFlightRef = useRef<boolean>(false);
   latestStoreRef.current = store;
   latestStatusRef.current = status;
+  appLockedRef.current = appLocked;
+
+  const closeTransientDialogs = () => {
+    setProfileDialogOpen(false);
+    setQrShareProfile(null);
+    setQrImportOpen(false);
+    setBackupDialogOpen(false);
+    setCommandPaletteOpen(false);
+    setLogsDialogOpen(false);
+  };
 
   // Hash navigation listener (real browser & Android Back gesture support)
   useEffect(() => {
@@ -120,9 +132,10 @@ export function App() {
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
-  // Global keyboard shortcut: Ctrl/Cmd + K opens Command Palette
+  // Global keyboard shortcut: Ctrl/Cmd + K opens Command Palette (blocked while biometric-locked)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (appLockedRef.current) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setCommandPaletteOpen((prev) => !prev);
@@ -150,6 +163,7 @@ export function App() {
         setBiometricAvailable(bioAvail);
         if (bioAvail && initialStore.settings.biometricLock) {
           setAppLocked(true);
+          bioAuthInFlightRef.current = true;
           void vpnApi
             .authenticateBiometric(
               getDictionary(initialStore.settings.language).connect.biometricLockedTitle,
@@ -157,6 +171,10 @@ export function App() {
             )
             .then((ok) => {
               if (active && ok) setAppLocked(false);
+            })
+            .catch(() => {})
+            .finally(() => {
+              bioAuthInFlightRef.current = false;
             });
         }
 
@@ -171,7 +189,7 @@ export function App() {
             });
         }
 
-        unsub = await vpnApi.subscribeEvents(
+        const subCleanup = await vpnApi.subscribeEvents(
           (nextStatus) => {
             setStatus(nextStatus);
             if (nextStatus.state !== "waiting_for_sms") {
@@ -196,6 +214,7 @@ export function App() {
             setReceivedSmsOtp((prev) => ({ code, seq: (prev?.seq ?? 0) + 1 }));
           },
           () => {
+            if (appLockedRef.current) return;
             const st = latestStoreRef.current;
             const cur = latestStatusRef.current;
             if (!st || cur.state !== "disconnected") return;
@@ -213,10 +232,17 @@ export function App() {
             const cleaned = uri.trim();
             if (cleaned) {
               setPendingImportUri(cleaned);
-              setQrImportOpen(true);
+              if (!appLockedRef.current) {
+                setQrImportOpen(true);
+              }
             }
           }
         );
+        if (!active) {
+          subCleanup();
+          return;
+        }
+        unsub = subCleanup;
       } catch (err) {
         if (active) setLoadError(String(err));
       }
@@ -238,14 +264,20 @@ export function App() {
       } else if (document.visibilityState === "visible" && hiddenAt !== null) {
         const awayMs = Date.now() - hiddenAt;
         hiddenAt = null;
-        if (awayMs >= 15_000) {
+        if (awayMs >= 15_000 && !bioAuthInFlightRef.current) {
           const lang = latestStoreRef.current?.settings.language ?? "en";
           const d = getDictionary(lang);
+          closeTransientDialogs();
           setAppLocked(true);
+          bioAuthInFlightRef.current = true;
           void vpnApi
             .authenticateBiometric(d.connect.biometricLockedTitle, d.connect.biometricLockedDesc)
             .then((ok) => {
               if (ok) setAppLocked(false);
+            })
+            .catch(() => {})
+            .finally(() => {
+              bioAuthInFlightRef.current = false;
             });
         }
       }
@@ -253,6 +285,13 @@ export function App() {
     document.addEventListener("visibilitychange", onVisibility);
     return () => document.removeEventListener("visibilitychange", onVisibility);
   }, [biometricAvailable, store?.settings.biometricLock]);
+
+  // Open any deep-link import URI queued while biometric lock was active
+  useEffect(() => {
+    if (!appLocked && pendingImportUri) {
+      setQrImportOpen(true);
+    }
+  }, [appLocked, pendingImportUri]);
 
   // Sync theme & <html lang>
   useEffect(() => {
@@ -392,6 +431,7 @@ export function App() {
   };
 
   const handleRevokePin = async (profile: VpnProfile) => {
+    if (profile.managed) return;
     const updated = await vpnApi.saveProfile({
       id: profile.id,
       name: profile.name,
@@ -401,6 +441,7 @@ export function App() {
       authGroup: profile.authGroup,
       username: profile.username,
       password: null,
+      environment: profile.environment ?? "",
       serverCertPin: "",
       notes: profile.notes,
       customIncludeRoutes: profile.customIncludeRoutes ?? [],
@@ -571,7 +612,7 @@ export function App() {
       {
         id: "settings/about",
         label: dict.nav.about,
-        subtitle: `v${envInfo?.appVersion || "1.9.3"}`,
+        subtitle: `v${envInfo?.appVersion || "1.9.4"}`,
         icon: <IconInfo className="nav-icon" />,
       },
     ];
@@ -639,11 +680,19 @@ export function App() {
             type="button"
             className="btn btn-primary btn-lg"
             onClick={async () => {
-              const ok = await vpnApi.authenticateBiometric(
-                dict.connect.biometricLockedTitle,
-                dict.connect.biometricLockedDesc
-              );
-              if (ok) setAppLocked(false);
+              if (bioAuthInFlightRef.current) return;
+              bioAuthInFlightRef.current = true;
+              try {
+                const ok = await vpnApi.authenticateBiometric(
+                  dict.connect.biometricLockedTitle,
+                  dict.connect.biometricLockedDesc
+                );
+                if (ok) setAppLocked(false);
+              } catch {
+                // Keep lock screen active if biometric service throws
+              } finally {
+                bioAuthInFlightRef.current = false;
+              }
             }}
           >
             <IconLock size={16} />
@@ -783,7 +832,7 @@ export function App() {
           <div className="content-container mobile-logs-container">
             <div className="profiles-header">
               <h1 className="section-heading">
-                {envInfo?.os === "android"
+                {envInfo?.os === "android" || envInfo?.os === "ios"
                   ? dict.settings.diagnostics.appLogsTitle
                   : dict.settings.diagnostics.logsModalTitle}{" "}
                 ({logs.length})
@@ -890,7 +939,7 @@ export function App() {
       <ProfileDialog
         open={profileDialogOpen}
         editing={editingProfile}
-        isAndroid={envInfo?.os === "android"}
+        isAndroid={envInfo?.os === "android" || envInfo?.os === "ios"}
         desktopHooksEnabled={Boolean(store.settings.allowDesktopHooks)}
         dict={dict}
         onClose={() => setProfileDialogOpen(false)}
@@ -908,7 +957,7 @@ export function App() {
         profiles={store.profiles}
         activeProfileId={store.activeProfileId}
         status={status}
-        isAndroid={envInfo?.os === "android"}
+        isAndroid={envInfo?.os === "android" || envInfo?.os === "ios"}
         dict={dict}
         onClose={() => setCommandPaletteOpen(false)}
         onSelectAndConnectProfile={(profileId) => {
@@ -951,7 +1000,7 @@ export function App() {
         onImportQr={() => setQrImportOpen(true)}
         onOpenBackup={() => setBackupDialogOpen(true)}
         onOpenLogs={() => {
-          if (envInfo?.os === "android") {
+          if (envInfo?.os === "android" || envInfo?.os === "ios") {
             window.location.hash = "#/logs";
           } else {
             setLogsDialogOpen(true);

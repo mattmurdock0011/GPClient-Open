@@ -1860,7 +1860,7 @@ dialog.app-dialog.cmd-palette-dialog {
     justify-content: space-between;
     gap: 10px;
     min-height: 56px;
-    padding: 8px 14px;
+    padding: calc(8px + env(safe-area-inset-top, 0px)) 14px 8px;
     background-color: var(--bg-sidebar);
     border-bottom: 1px solid var(--border-subtle);
   }
@@ -1943,7 +1943,7 @@ dialog.app-dialog.cmd-palette-dialog {
     grid-template-columns: repeat(3, 1fr);
     align-items: center;
     min-height: 66px;
-    padding: 6px 8px 8px;
+    padding: 6px 8px calc(8px + env(safe-area-inset-bottom, 0px));
     background-color: var(--bg-sidebar);
     border-top: 1px solid var(--border-subtle);
   }

@@ -14,7 +14,7 @@ use regex::Regex;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 use tauri::{Emitter, Manager};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::backend::array_proto::{
     self, ArrayLoginOutcome, ARRAY_FLAG_DATA, ARRAY_FLAG_DATA_ALT, ARRAY_FLAG_DISCONNECT,
@@ -420,6 +420,7 @@ impl AndroidVpnBackend {
             VpnProtocol::Gp => {}
         }
 
+        let password = Zeroizing::new(password);
         let username = profile.username.trim().to_string();
         if username.is_empty() {
             self.fail_with("Please enter a valid username.".to_string());
@@ -568,7 +569,7 @@ impl AndroidVpnBackend {
                 } else if usable_cached.len() == 1 {
                     Some(usable_cached[0].clone())
                 } else {
-                    Some(pick_fastest_gateway(&usable_cached))
+                    Some(pick_fastest_gateway(&usable_cached, proxy_opt.is_some()))
                 };
 
                 if let Some(chosen) = chosen_opt {
@@ -579,11 +580,30 @@ impl AndroidVpnBackend {
                             chosen.name, chosen.host
                         ),
                     );
-                    if let Ok(GpHttpOutcome::Ready(_)) = gp_auth::prelogin(&client, &chosen.host, true, &identity) {
+                    let cached_gw_pin = if extract_bare_host_android(&chosen.host)
+                        .eq_ignore_ascii_case(&extract_bare_host_android(&profile.server))
+                    {
+                        pin_opt
+                    } else {
+                        None
+                    };
+                    let cached_gw_client = match gp_auth::build_http_client_pinned_with_proxy(
+                        &identity,
+                        settings.ignore_cert_errors,
+                        cached_gw_pin,
+                        proxy_opt,
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            self.fail_with(e);
+                            return;
+                        }
+                    };
+                    if let Ok(GpHttpOutcome::Ready(_)) = gp_auth::prelogin(&cached_gw_client, &chosen.host, true, &identity) {
                         if settings.remember_session_cookies
                             && let Some(saved_cookie) = self.storage.get_portal_cookie(&profile.id) {
                                 if let Ok(GpHttpOutcome::Ready(jnlp_cookie)) = gp_auth::gateway_login(
-                                    &client,
+                                    &cached_gw_client,
                                     &chosen,
                                     &username,
                                     GatewayLoginAuth::PortalCookie {
@@ -605,7 +625,7 @@ impl AndroidVpnBackend {
                             }
 
                         if cached_auth.is_none() {
-                            cached_auth = match run_gw_password_login(&client, &chosen, &identity, None) {
+                            cached_auth = match run_gw_password_login(&cached_gw_client, &chosen, &identity, None) {
                                 Some(Ok(cookie)) => Some(Ok((chosen, cookie, identity.clone()))),
                                 Some(Err(e)) => Some(Err(e)),
                                 None => Some(Err("Connection cancelled.".to_string())),
@@ -721,7 +741,6 @@ impl AndroidVpnBackend {
                     if let Some(ver) = policy.portal_version.as_deref() {
                         identity = identity.with_version(ver);
                     }
-                    let gw_client = gp_auth::build_http_client(&identity, settings.ignore_cert_errors).unwrap_or(client);
                     let has_override = policy.user_auth_cookie.is_some() || policy.prelogon_user_auth_cookie.is_some();
 
                     self.emit_log(
@@ -747,7 +766,27 @@ impl AndroidVpnBackend {
                             }
                         }
                     } else {
-                        pick_fastest_gateway(&policy.gateways)
+                        pick_fastest_gateway(&policy.gateways, proxy_opt.is_some())
+                    };
+
+                    let gw_pin_opt = if extract_bare_host_android(&chosen.host)
+                        .eq_ignore_ascii_case(&extract_bare_host_android(&profile.server))
+                    {
+                        pin_opt
+                    } else {
+                        None
+                    };
+                    let gw_client = match gp_auth::build_http_client_pinned_with_proxy(
+                        &identity,
+                        settings.ignore_cert_errors,
+                        gw_pin_opt,
+                        proxy_opt,
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            self.fail_with(e);
+                            return;
+                        }
                     };
 
                     self.emit_gateways_cached(
@@ -1551,6 +1590,7 @@ impl AndroidVpnBackend {
         password: String,
         settings: AppSettings,
     ) {
+        let password = Zeroizing::new(password);
         let username = profile.username.trim().to_string();
         if username.is_empty() {
             self.fail_with("Please enter a valid username.".to_string());
@@ -1967,6 +2007,7 @@ X-CSTP-Address-Type: IPv4\r\n\r\n"
         password: String,
         settings: AppSettings,
     ) {
+        let password = Zeroizing::new(password);
         let username = profile.username.trim().to_string();
         if username.is_empty() {
             self.fail_with("Please enter a valid username.".to_string());
@@ -2500,6 +2541,7 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n"
         password: String,
         settings: AppSettings,
     ) {
+        let password = Zeroizing::new(password);
         let stop_flag = self.runtime.lock().unwrap().stop_flag.clone();
 
         let bare = profile
@@ -2550,14 +2592,18 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n"
         let mut form: Vec<(String, String)> = vec![
             ("tz_offset".to_string(), "0".to_string()),
             ("username".to_string(), profile.username.clone()),
-            ("password".to_string(), password.clone()),
+            ("password".to_string(), password.to_string()),
             ("btnSubmit".to_string(), "Sign In".to_string()),
         ];
         if !profile.auth_group.trim().is_empty() {
             form.push(("realm".to_string(), profile.auth_group.trim().to_string()));
         }
 
-        let resp = match client.post(&login_url).form(&form).send() {
+        let resp_res = client.post(&login_url).form(&form).send();
+        for (_, v) in &mut form {
+            v.zeroize();
+        }
+        let resp = match resp_res {
             Ok(r) => r,
             Err(e) => {
                 self.fail_with(gp_auth::format_reqwest_error(
@@ -3001,6 +3047,7 @@ Cookie: {clean_cookie}\r\n\r\n"
         password: String,
         settings: AppSettings,
     ) {
+        let password = Zeroizing::new(password);
         let username = profile.username.trim().to_string();
         if username.is_empty() {
             self.fail_with("Please enter a valid username.".to_string());
@@ -3055,14 +3102,18 @@ Cookie: {clean_cookie}\r\n\r\n"
         let mut form: Vec<(String, String)> = vec![
             ("tz_offset".to_string(), "0".to_string()),
             ("username".to_string(), username),
-            ("password".to_string(), password),
+            ("password".to_string(), password.to_string()),
             ("btnSubmit".to_string(), "Sign In".to_string()),
         ];
         if !profile.auth_group.trim().is_empty() {
             form.push(("realm".to_string(), profile.auth_group.trim().to_string()));
         }
 
-        let resp = match client.post(&login_url).form(&form).send() {
+        let resp_res = client.post(&login_url).form(&form).send();
+        for (_, v) in &mut form {
+            v.zeroize();
+        }
+        let resp = match resp_res {
             Ok(r) => r,
             Err(e) => {
                 self.fail_with(gp_auth::format_reqwest_error(
@@ -3472,6 +3523,7 @@ Cookie: {clean_cookie}\r\n\r\n"
         password: String,
         settings: AppSettings,
     ) {
+        let password = Zeroizing::new(password);
         let username = profile.username.trim().to_string();
         if username.is_empty() {
             self.fail_with("Please enter a valid username.".to_string());
@@ -4070,6 +4122,7 @@ Cookie: {clean_cookie}\r\n\r\n"
         password: String,
         settings: AppSettings,
     ) {
+        let password = Zeroizing::new(password);
         let username = profile.username.trim().to_string();
         if username.is_empty() {
             self.fail_with("Please enter a valid username.".to_string());
@@ -4123,14 +4176,18 @@ Cookie: {clean_cookie}\r\n\r\n"
         let login_url = format!("{origin}/prx/000/http/localhost/login");
         let mut form: Vec<(String, String)> = vec![
             ("uname".to_string(), username),
-            ("pwd".to_string(), password),
+            ("pwd".to_string(), password.to_string()),
             ("submitbutton".to_string(), "Sign In".to_string()),
         ];
         if !profile.auth_group.trim().is_empty() {
             form.push(("method".to_string(), profile.auth_group.trim().to_string()));
         }
 
-        let resp = match client.post(&login_url).form(&form).send() {
+        let resp_res = client.post(&login_url).form(&form).send();
+        for (_, v) in &mut form {
+            v.zeroize();
+        }
+        let resp = match resp_res {
             Ok(r) => r,
             Err(e) => {
                 self.fail_with(gp_auth::format_reqwest_error(
@@ -4745,7 +4802,22 @@ fn read_exact_interruptible<R: Read>(
     Ok(())
 }
 
-fn pick_fastest_gateway(gateways: &[GatewayOption]) -> GatewayOption {
+fn extract_bare_host_android(server: &str) -> String {
+    let bare = server
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    bare.split('/')
+        .next()
+        .unwrap_or(bare)
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(bare)
+        .to_string()
+}
+
+fn pick_fastest_gateway(gateways: &[GatewayOption], skip_direct_probe: bool) -> GatewayOption {
     if gateways.len() <= 1 {
         return gateways[0].clone();
     }
@@ -4754,6 +4826,9 @@ fn pick_fastest_gateway(gateways: &[GatewayOption]) -> GatewayOption {
         Some(p) => gateways.iter().filter(|g| g.priority == Some(p)).collect(),
         None => gateways.iter().collect(),
     };
+    if skip_direct_probe {
+        return candidates[0].clone();
+    }
     let mut best = candidates[0];
     let mut best_rtt = Duration::from_secs(10);
     for gw in candidates {

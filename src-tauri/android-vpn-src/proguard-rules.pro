@@ -5,3 +5,4 @@
 -keep class org.gpclientopen.desktop.GpVpnService { *; }
 -keep class org.gpclientopen.desktop.GpQuickSettingsTileService { *; }
 -keep class org.gpclientopen.desktop.MainActivity { *; }
+-keep class org.gpclientopen.desktop.SamlAuthActivity { *; }

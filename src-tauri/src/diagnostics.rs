@@ -1,4 +1,4 @@
-use std::net::{Ipv4Addr, Ipv6Addr, TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -34,23 +34,20 @@ pub fn run_network_diagnostics(
     active_server: &str,
     vpn_connected: bool,
     assigned_vpn_ip: &str,
+    proxy_url: Option<&str>,
 ) -> NetworkDiagnosticsResult {
     let checked_at = Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string();
     let gateway_host = extract_bare_host(active_server);
 
     let (dns_resolve_ok, gateway_tcp_ms) = if !gateway_host.is_empty() {
-        match (gateway_host.as_str(), 443u16).to_socket_addrs() {
-            Ok(mut addrs) => {
-                if let Some(addr) = addrs.next() {
-                    let start = Instant::now();
-                    let rtt = TcpStream::connect_timeout(&addr, Duration::from_millis(2000))
-                        .ok()
-                        .map(|_| start.elapsed().as_millis().max(1) as u32);
-                    (true, rtt)
-                } else {
-                    (false, None)
-                }
-            }
+        let start = Instant::now();
+        match gp_auth::connect_tcp_stream(
+            &gateway_host,
+            443,
+            proxy_url,
+            Duration::from_millis(2000),
+        ) {
+            Ok(_) => (true, Some(start.elapsed().as_millis().max(1) as u32)),
             Err(_) => (false, None),
         }
     } else {
@@ -66,9 +63,9 @@ pub fn run_network_diagnostics(
         host_id: String::new(),
     };
 
-    let public_ipv4 = probe_public_ip(&identity, "https://api4.ipify.org?format=text")
+    let public_ipv4 = probe_public_ip(&identity, "https://api4.ipify.org?format=text", proxy_url)
         .filter(|s| s.parse::<Ipv4Addr>().is_ok());
-    let public_ipv6 = probe_public_ip(&identity, "https://api6.ipify.org?format=text")
+    let public_ipv6 = probe_public_ip(&identity, "https://api6.ipify.org?format=text", proxy_url)
         .filter(|s| s.parse::<Ipv6Addr>().is_ok());
 
     let dns_servers = detect_system_dns_servers();
@@ -87,8 +84,8 @@ pub fn run_network_diagnostics(
     }
 }
 
-fn probe_public_ip(identity: &GpClientIdentity, url: &str) -> Option<String> {
-    let client = gp_auth::build_http_client(identity, false).ok()?;
+fn probe_public_ip(identity: &GpClientIdentity, url: &str, proxy_url: Option<&str>) -> Option<String> {
+    let client = gp_auth::build_http_client_pinned_with_proxy(identity, false, None, proxy_url).ok()?;
     let resp = client
         .get(url)
         .timeout(Duration::from_secs(4))

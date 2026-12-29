@@ -18,6 +18,7 @@ export interface BackupProfileItem {
   authGroup: string;
   username: string;
   password?: string;
+  environment?: string;
   serverCertPin: string;
   notes: string;
   customIncludeRoutes?: string[];
@@ -99,6 +100,7 @@ export async function createEncryptedBackupFile(
       authGroup: p.authGroup,
       username: p.username,
       password: passwordsById[p.id] ?? undefined,
+      environment: p.environment ?? "",
       serverCertPin: p.serverCertPin,
       notes: p.notes,
       customIncludeRoutes: p.customIncludeRoutes ?? [],
@@ -141,6 +143,7 @@ export async function decryptBackupFile(
   if (
     envelope.format !== "gpclient-backup" ||
     envelope.version !== 1 ||
+    (envelope.kdf !== undefined && envelope.kdf !== "pbkdf2-sha256") ||
     typeof envelope.salt !== "string" ||
     typeof envelope.iv !== "string" ||
     typeof envelope.ct !== "string"
@@ -149,17 +152,34 @@ export async function decryptBackupFile(
   }
 
   const iter =
-    typeof envelope.iter === "number" && envelope.iter >= 50_000 && envelope.iter <= 1_000_000
+    typeof envelope.iter === "number" &&
+    Number.isSafeInteger(envelope.iter) &&
+    envelope.iter >= 50_000 &&
+    envelope.iter <= 1_000_000
       ? envelope.iter
       : 600_000;
 
+  let saltBytes: Uint8Array<ArrayBuffer>;
+  let ivBytes: Uint8Array<ArrayBuffer>;
+  let ctBytes: Uint8Array<ArrayBuffer>;
+  try {
+    saltBytes = base64ToBytes(envelope.salt);
+    ivBytes = base64ToBytes(envelope.iv);
+    ctBytes = base64ToBytes(envelope.ct);
+  } catch {
+    throw new Error("INVALID_FILE");
+  }
+  if (saltBytes.length < 16 || ivBytes.length !== 12 || ctBytes.length < 16) {
+    throw new Error("INVALID_FILE");
+  }
+
   let plainBytes: ArrayBuffer;
   try {
-    const key = await deriveVaultKey(passphrase, base64ToBytes(envelope.salt), iter);
+    const key = await deriveVaultKey(passphrase, saltBytes, iter);
     plainBytes = await crypto.subtle.decrypt(
-      { name: "AES-GCM", iv: base64ToBytes(envelope.iv) },
+      { name: "AES-GCM", iv: ivBytes },
       key,
-      base64ToBytes(envelope.ct)
+      ctBytes
     );
   } catch {
     throw new Error("WRONG_PASSPHRASE");
@@ -172,6 +192,7 @@ export async function decryptBackupFile(
 
   return payload.profiles
     .filter((p) => p && typeof p.server === "string" && p.server.trim().length > 0)
+    .slice(0, 256)
     .map((p) => ({
       id: null,
       name: (p.name && p.name.trim()) || p.server.trim(),
@@ -181,6 +202,7 @@ export async function decryptBackupFile(
       authGroup: typeof p.authGroup === "string" ? p.authGroup : "",
       username: typeof p.username === "string" ? p.username : "",
       password: typeof p.password === "string" ? p.password : "",
+      environment: typeof p.environment === "string" ? p.environment.trim().toLowerCase() : "",
       serverCertPin: typeof p.serverCertPin === "string" ? p.serverCertPin : "",
       notes: typeof p.notes === "string" ? p.notes : "",
       customIncludeRoutes: Array.isArray(p.customIncludeRoutes)

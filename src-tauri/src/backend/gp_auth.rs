@@ -5,6 +5,7 @@ use std::time::Duration;
 use reqwest::blocking::Client;
 use roxmltree::Document;
 use urlencoding::{decode, encode};
+use zeroize::Zeroize;
 
 use crate::backend::esp_proto::{decode_hex, parse_hex_u32, EspEncAlgo, EspHmacAlgo, EspParams};
 use crate::models::{AppSettings, GatewayOption, ServerCertInspection};
@@ -370,14 +371,19 @@ fn extract_dn_common_name(mut dn_bytes: &[u8]) -> Option<String> {
 }
 
 fn format_asn1_time(tag: u8, bytes: &[u8]) -> String {
-    let s = String::from_utf8_lossy(bytes);
-    if tag == 0x17 && s.len() >= 6 {
+    if !bytes.is_ascii() {
+        return String::from_utf8_lossy(bytes).trim().to_string();
+    }
+    let Ok(s) = std::str::from_utf8(bytes) else {
+        return String::new();
+    };
+    if tag == 0x17 && s.len() >= 6 && s.as_bytes()[0..6].iter().all(|b| b.is_ascii_digit()) {
         // UTCTime: YYMMDDHHMMSSZ
         let yy: u32 = s[0..2].parse().unwrap_or(0);
         let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
         return format!("{year}-{}-{}", &s[2..4], &s[4..6]);
     }
-    if tag == 0x18 && s.len() >= 8 {
+    if tag == 0x18 && s.len() >= 8 && s.as_bytes()[0..8].iter().all(|b| b.is_ascii_digit()) {
         // GeneralizedTime: YYYYMMDDHHMMSSZ
         return format!("{}-{}-{}", &s[0..4], &s[4..6], &s[6..8]);
     }
@@ -640,8 +646,6 @@ pub fn validate_proxy_url(raw: &str) -> Result<Option<String>, String> {
         r
     } else if let Some(r) = lower.strip_prefix("socks5h://") {
         r
-    } else if let Some(r) = lower.strip_prefix("socks4://") {
-        r
     } else {
         return Err(
             "Unsupported proxy scheme (use http://, https://, socks5://, or socks5h://)."
@@ -668,6 +672,15 @@ pub struct ParsedProxy {
     pub host: String,
     pub port: u16,
     pub auth: Option<(String, String)>,
+}
+
+impl Drop for ParsedProxy {
+    fn drop(&mut self) {
+        if let Some((ref mut u, ref mut p)) = self.auth {
+            u.zeroize();
+            p.zeroize();
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -799,9 +812,9 @@ pub fn connect_tcp_stream(
             req.extend_from_slice(ub);
             req.push(pb.len() as u8);
             req.extend_from_slice(pb);
-            stream
-                .write_all(&req)
-                .map_err(|e| format!("SOCKS5 auth send failed: {e}"))?;
+            let write_res = stream.write_all(&req);
+            req.zeroize();
+            write_res.map_err(|e| format!("SOCKS5 auth send failed: {e}"))?;
             let mut auth_rep = [0u8; 2];
             stream
                 .read_exact(&mut auth_rep)
@@ -852,22 +865,26 @@ pub fn connect_tcp_stream(
         Ok(stream)
     } else {
         // HTTP CONNECT tunnel
-        let auth_hdr = if let Some((u, p)) = proxy.auth {
-            let b64 = base64_encode_std(format!("{u}:{p}").as_bytes());
-            format!("Proxy-Authorization: Basic {b64}\r\n")
+        let mut auth_hdr = if let Some((ref u, ref p)) = proxy.auth {
+            let mut creds = format!("{u}:{p}");
+            let mut b64 = base64_encode_std(creds.as_bytes());
+            creds.zeroize();
+            let hdr = format!("Proxy-Authorization: Basic {b64}\r\n");
+            b64.zeroize();
+            hdr
         } else {
             String::new()
         };
-        let req = format!(
+        let mut req = format!(
             "CONNECT {target_host}:{target_port} HTTP/1.1\r\n\
 Host: {target_host}:{target_port}\r\n\
 {auth_hdr}\
 Proxy-Connection: Keep-Alive\r\n\r\n"
         );
-        stream
-            .write_all(req.as_bytes())
-            .and_then(|_| stream.flush())
-            .map_err(|e| format!("HTTP proxy CONNECT send failed: {e}"))?;
+        auth_hdr.zeroize();
+        let write_res = stream.write_all(req.as_bytes()).and_then(|_| stream.flush());
+        req.zeroize();
+        write_res.map_err(|e| format!("HTTP proxy CONNECT send failed: {e}"))?;
 
         let mut resp = Vec::with_capacity(512);
         let mut one = [0u8; 1];
@@ -934,11 +951,6 @@ fn github_release_redirect_policy() -> reqwest::redirect::Policy {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn build_http_client(identity: &GpClientIdentity, ignore_cert_errors: bool) -> Result<Client, String> {
-    build_http_client_pinned_with_proxy(identity, ignore_cert_errors, None, None)
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[allow(dead_code)]
 pub fn build_http_client_with_proxy(
     identity: &GpClientIdentity,
@@ -978,11 +990,6 @@ pub fn build_http_client_pinned_with_proxy(
     builder
         .build()
         .map_err(|e| format!("Failed to initialize HTTP client: {e}"))
-}
-
-#[cfg(any(target_os = "android", target_os = "ios"))]
-pub fn build_http_client(identity: &GpClientIdentity, ignore_cert_errors: bool) -> Result<Client, String> {
-    build_http_client_pinned_with_proxy(identity, ignore_cert_errors, None, None)
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -3191,5 +3198,14 @@ thisForm.inputStr.value = "5ef64e83000119ed";"#;
         let evil_gw_xml = r#"<response><ip-address>10.10.0.5</ip-address><ssl-tunnel-url>/ok HTTP/1.1&#13;&#10;X-Evil: 1</ssl-tunnel-url></response>"#;
         let parsed_gw = parse_gateway_config_xml(evil_gw_xml).unwrap();
         assert_eq!(parsed_gw.ssl_tunnel_url, "/ssl-tunnel-connect.sslvpn");
+
+        // SOCKS4 proxy scheme must be rejected (no protocol confusion with HTTP CONNECT)
+        assert!(validate_proxy_url("socks4://proxy.corp.example:1080").is_err());
+
+        // Malformed / non-ASCII ASN.1 certificate timestamps must never panic
+        assert_eq!(format_asn1_time(0x17, b"261231235959Z"), "2026-12-31");
+        assert_eq!(format_asn1_time(0x18, b"20280115000000Z"), "2028-01-15");
+        let _ = format_asn1_time(0x17, &[0xFF, 0xFE, 0xFD, 0xFC, 0xFB, 0xFA]);
+        let _ = format_asn1_time(0x18, &[0xFF, b'2', b'0', b'2', b'6', 0x80, 0x81, 0x82]);
     }
 }

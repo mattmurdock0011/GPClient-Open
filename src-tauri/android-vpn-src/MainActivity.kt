@@ -72,9 +72,11 @@ class MainActivity : TauriActivity() {
   private fun maybeHandleQuickSettingsConnect(intent: Intent?) {
     if (intent?.getBooleanExtra(GpQuickSettingsTileService.EXTRA_QS_CONNECT, false) == true) {
       intent.removeExtra(GpQuickSettingsTileService.EXTRA_QS_CONNECT)
-      window.decorView.postDelayed({
-        VpnBridge.requestQuickConnectFromTile()
-      }, 650L)
+      if (VpnBridge.consumeQuickConnectFromTile()) {
+        window.decorView.postDelayed({
+          VpnBridge.requestQuickConnectFromTile()
+        }, 650L)
+      }
     }
   }
 

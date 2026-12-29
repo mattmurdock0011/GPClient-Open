@@ -102,10 +102,11 @@ pub fn sync_autostart(at_login: &str) -> Result<(), String> {
         }
 
         std::fs::create_dir_all(&autostart_dir).map_err(|e| e.to_string())?;
+        let escaped_exec = escape_xdg_exec_arg(&exe_str);
         let exec_line = if at_login == "start_minimized" {
-            format!("\"{exe_str}\" --minimized")
+            format!("\"{escaped_exec}\" --minimized")
         } else {
-            format!("\"{exe_str}\"")
+            format!("\"{escaped_exec}\"")
         };
         let entry = format!(
             "[Desktop Entry]\n\
@@ -219,5 +220,36 @@ pub fn copy_to_desktop_clipboard(text: &str) -> Result<(), String> {
             }
         }
         Err("No clipboard utility found (wl-copy, xclip, or xsel).".to_string())
+    }
+}
+
+/// Escapes an executable path for a double-quoted XDG Desktop Entry `Exec=` field.
+#[allow(dead_code)]
+fn escape_xdg_exec_arg(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    for ch in input.chars() {
+        match ch {
+            '\r' | '\n' | '\0' => {}
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '$' => out.push_str("\\$"),
+            '`' => out.push_str("\\`"),
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escapes_xdg_desktop_entry_exec_special_chars() {
+        assert_eq!(
+            escape_xdg_exec_arg("/opt/GP\"$HOME`id`%u\\bin\nEvil"),
+            r#"/opt/GP\"\$HOME\`id\`%%u\\binEvil"#
+        );
     }
 }

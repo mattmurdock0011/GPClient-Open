@@ -172,16 +172,21 @@ pub fn get_profile_totp_code(
 
 #[tauri::command]
 pub async fn probe_gateways_latency(
+    state: State<'_, AppState>,
     gateways: Vec<GatewayOption>,
 ) -> Result<Vec<GatewayLatencyResult>, String> {
+    let proxy_url = {
+        let p = state.store.lock().unwrap().settings.proxy_url.trim().to_string();
+        if p.is_empty() { None } else { Some(p) }
+    };
     tauri::async_runtime::spawn_blocking(move || {
-        use std::net::{TcpStream, ToSocketAddrs};
         use std::time::{Duration, Instant};
 
         let handles: Vec<_> = gateways
             .into_iter()
             .take(16)
             .map(|gw| {
+                let proxy_clone = proxy_url.clone();
                 std::thread::spawn(move || {
                     let bare = gw
                         .host
@@ -189,20 +194,20 @@ pub async fn probe_gateways_latency(
                         .trim_start_matches("https://")
                         .trim_start_matches("http://")
                         .trim_end_matches('/');
-                    let (host_only, port) = match bare.rsplit_once(':') {
+                    let host_port = bare.split('/').next().unwrap_or(bare);
+                    let (host_only, port) = match host_port.rsplit_once(':') {
                         Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(443)),
-                        None => (bare.to_string(), 443),
+                        None => (host_port.to_string(), 443),
                     };
-                    let latency_ms = (host_only.as_str(), port)
-                        .to_socket_addrs()
-                        .ok()
-                        .and_then(|mut it| it.next())
-                        .and_then(|addr| {
-                            let start = Instant::now();
-                            TcpStream::connect_timeout(&addr, Duration::from_millis(1200))
-                                .ok()
-                                .map(|_| start.elapsed().as_millis().max(1) as u32)
-                        });
+                    let start = Instant::now();
+                    let latency_ms = gp_auth::connect_tcp_stream(
+                        &host_only,
+                        port,
+                        proxy_clone.as_deref(),
+                        Duration::from_millis(1500),
+                    )
+                    .ok()
+                    .map(|_| start.elapsed().as_millis().max(1) as u32);
                     GatewayLatencyResult {
                         name: gw.name,
                         host: gw.host,
@@ -393,20 +398,34 @@ pub fn select_gateway(state: State<'_, AppState>, gateway_name: String) -> Resul
 
 #[tauri::command]
 pub fn respond_cert_approval(
+    app: AppHandle,
     state: State<'_, AppState>,
     accept: bool,
     save_pin: bool,
     pin: Option<String>,
 ) -> Result<(), String> {
     if accept && save_pin
-        && let Some(pin_val) = pin.filter(|s| !s.trim().is_empty()) {
-            let mut store = state.store.lock().unwrap();
-            if let Some(active_id) = store.active_profile_id.clone()
-                && let Some(p) = store.profiles.iter_mut().find(|p| p.id == active_id)
-                    && !p.managed {
-                        p.server_cert_pin = pin_val;
-                        let _ = state.storage.save_store(&store);
-                    }
+        && let Some(pin_val) = pin
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.starts_with("pin-sha256:") && s.len() > 15)
+        {
+            let target_id = state.backend.status().active_profile_id;
+            let updated_store = {
+                let mut store = state.store.lock().unwrap();
+                let pid = target_id.or_else(|| store.active_profile_id.clone());
+                if let Some(active_id) = pid
+                    && let Some(p) = store.profiles.iter_mut().find(|p| p.id == active_id)
+                        && !p.managed {
+                            p.server_cert_pin = pin_val;
+                            let _ = state.storage.save_store(&store);
+                            Some(store.clone())
+                        } else {
+                            None
+                        }
+            };
+            if let Some(next_store) = updated_store {
+                let _ = app.emit("vpn://store", next_store);
+            }
         }
     state.backend.respond_cert(accept)
 }
@@ -585,23 +604,32 @@ pub async fn run_network_diagnostics(
     state: State<'_, AppState>,
 ) -> Result<NetworkDiagnosticsResult, String> {
     let status = state.backend.status();
-    let active_server = if !status.active_server.trim().is_empty() {
-        status.active_server.clone()
-    } else {
+    let (active_server, proxy_url) = {
         let store = state.store.lock().unwrap();
-        store
-            .active_profile_id
-            .as_deref()
-            .and_then(|id| store.profiles.iter().find(|p| p.id == id))
-            .or_else(|| store.profiles.first())
-            .map(|p| p.server.clone())
-            .unwrap_or_default()
+        let srv = if !status.active_server.trim().is_empty() {
+            status.active_server.clone()
+        } else {
+            store
+                .active_profile_id
+                .as_deref()
+                .and_then(|id| store.profiles.iter().find(|p| p.id == id))
+                .or_else(|| store.profiles.first())
+                .map(|p| p.server.clone())
+                .unwrap_or_default()
+        };
+        let p = store.settings.proxy_url.trim().to_string();
+        (srv, if p.is_empty() { None } else { Some(p) })
     };
     let vpn_connected = status.state == crate::models::VpnState::Connected;
     let assigned_ip = status.assigned_ip.clone();
 
     let result = tauri::async_runtime::spawn_blocking(move || {
-        diagnostics::run_network_diagnostics(&active_server, vpn_connected, &assigned_ip)
+        diagnostics::run_network_diagnostics(
+            &active_server,
+            vpn_connected,
+            &assigned_ip,
+            proxy_url.as_deref(),
+        )
     })
     .await
     .map_err(|e| format!("Network diagnostics failed: {e}"))?;

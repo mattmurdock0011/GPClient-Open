@@ -32,6 +32,7 @@ class GpQuickSettingsTileService : TileService() {
             return
         }
 
+        VpnBridge.armQuickConnectFromTile()
         val launchIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
             putExtra(EXTRA_QS_CONNECT, true)

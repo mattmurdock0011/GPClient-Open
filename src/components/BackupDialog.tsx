@@ -51,6 +51,9 @@ export function BackupDialog({
       dlg.showModal();
     }
     if (!open && dlg.open) {
+      setPassphrase("");
+      setImportFileText("");
+      setImportFileName("");
       dlg.close();
     }
   }, [open]);
@@ -105,7 +108,8 @@ export function BackupDialog({
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+      setPassphrase("");
       setStatusMsg(t.exportDone.replace("{count}", String(profiles.length)));
     } catch (err) {
       setError(String(err));
@@ -118,11 +122,21 @@ export function BackupDialog({
     const f = e.target.files?.[0];
     e.target.value = "";
     if (!f) return;
+    if (f.size > 10 * 1024 * 1024) {
+      setImportFileName("");
+      setImportFileText("");
+      setError(t.errInvalidFile);
+      return;
+    }
     setImportFileName(f.name);
     setError(null);
     setStatusMsg(null);
     const reader = new FileReader();
     reader.onload = () => setImportFileText(String(reader.result || ""));
+    reader.onerror = () => {
+      setImportFileText("");
+      setError(t.errInvalidFile);
+    };
     reader.readAsText(f);
   };
 
@@ -142,6 +156,7 @@ export function BackupDialog({
     try {
       const restored = await decryptBackupFile(importFileText, passphrase);
       const count = await onRestoreProfiles(restored);
+      setPassphrase("");
       setStatusMsg(t.importDone.replace("{count}", String(count)));
     } catch (err) {
       const code = err instanceof Error ? err.message : String(err);

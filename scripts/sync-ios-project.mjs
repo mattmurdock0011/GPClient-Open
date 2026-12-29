@@ -38,4 +38,24 @@ for (const [from, to] of [
   }
 }
 
+// Keep PacketTunnel Extension Info.plist version aligned with tauri.conf.json
+const tauriConfPath = path.join(root, "src-tauri", "tauri.conf.json");
+const plistDest = path.join(extDest, "Info.plist");
+if (fs.existsSync(tauriConfPath) && fs.existsSync(plistDest)) {
+  const conf = JSON.parse(fs.readFileSync(tauriConfPath, "utf8"));
+  const ver = String(conf.version || "1.9.4");
+  const parts = ver.split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const buildCode = String((parts[0] || 0) * 10000 + (parts[1] || 0) * 100 + (parts[2] || 0));
+  let plist = fs.readFileSync(plistDest, "utf8");
+  plist = plist.replace(
+    /(<key>CFBundleShortVersionString<\/key>\s*<string>)[^<]+(<\/string>)/,
+    `$1${ver}$2`
+  );
+  plist = plist.replace(
+    /(<key>CFBundleVersion<\/key>\s*<string>)[^<]+(<\/string>)/,
+    `$1${buildCode}$2`
+  );
+  fs.writeFileSync(plistDest, plist, "utf8");
+}
+
 console.log("Synced iOS PacketTunnelProvider, Keychain/Biometric bridge, C-ABI header, and entitlements.");

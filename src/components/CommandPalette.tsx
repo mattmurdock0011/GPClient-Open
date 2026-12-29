@@ -149,7 +149,10 @@ export function CommandPalette({
       },
     });
 
-    if (activeProfileId) {
+    const activeProfForDup = activeProfileId
+      ? profiles.find((p) => p.id === activeProfileId)
+      : undefined;
+    if (activeProfForDup && !activeProfForDup.managed) {
       list.push({
         id: "act:duplicate",
         group: "actions",
@@ -263,6 +266,12 @@ export function CommandPalette({
   useEffect(() => {
     setActiveIndex(0);
   }, [query]);
+
+  useEffect(() => {
+    if (activeIndex >= filtered.length) {
+      setActiveIndex(Math.max(0, filtered.length - 1));
+    }
+  }, [activeIndex, filtered.length]);
 
   const groupLabels: Record<CommandItem["group"], string> = {
     profiles: t.profilesGroup,

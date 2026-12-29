@@ -223,7 +223,7 @@ export const vpnApi = {
       {
         os: "windows",
         arch: "x86_64",
-        appVersion: "1.9.3",
+        appVersion: "1.9.4",
         openconnectPath: "C:\\Program Files\\GPClient Open\\runtime\\openconnect-v9.12-222-win64\\openconnect.exe",
         openconnectAvailable: true,
         openconnectVersion: "OpenConnect version v9.12-222 (Built-in)",
@@ -428,7 +428,7 @@ export const vpnApi = {
       });
     }
     const p = previewStore.profiles.find((x) => x.id === profileId);
-    if (!p) throw new Error("Profil bulunamadı.");
+    if (!p) throw new Error("Profile not found.");
     emitPreviewLog("INFO", `[Preview] Connecting to ${p.server} (${p.protocol})...`);
     emitPreviewState({
       ...previewStatus,
@@ -554,7 +554,7 @@ export const vpnApi = {
       osName: "windows",
       hostName: "DESKTOP-LOCAL",
       architecture: "x86_64",
-      xmlPreview: `<?xml version="1.0" encoding="UTF-8"?>\n<hip-report name="hip-report">\n  <host-info>\n    <os>windows</os>\n    <arch>x86_64</arch>\n    <client-version>GPClient Open 1.9.3</client-version>\n  </host-info>\n</hip-report>`,
+      xmlPreview: `<?xml version="1.0" encoding="UTF-8"?>\n<hip-report name="hip-report">\n  <host-info>\n    <os>windows</os>\n    <arch>x86_64</arch>\n    <client-version>GPClient Open 1.9.4</client-version>\n  </host-info>\n</hip-report>`,
     };
   },
 
@@ -571,7 +571,7 @@ export const vpnApi = {
     return {
       os: "windows",
       arch: "x86_64",
-      appVersion: "1.9.3",
+      appVersion: "1.9.4",
       openconnectPath: "C:\\Program Files\\GPClient Open\\runtime\\openconnect-v9.12-222-win64\\openconnect.exe",
       openconnectAvailable: true,
       openconnectVersion: "OpenConnect version v9.12-222 (Built-in)",
@@ -587,8 +587,8 @@ export const vpnApi = {
     }
     return {
       updateAvailable: false,
-      currentVersion: "1.9.3",
-      latestVersion: "1.9.3",
+      currentVersion: "1.9.4",
+      latestVersion: "1.9.4",
       releaseUrl: "https://github.com/mattmurdock0011/GPClient-Open/releases/latest",
       publishedAt: null,
       releaseNotes: "",
@@ -692,7 +692,7 @@ export const vpnApi = {
     if (isTauriRuntime()) {
       return invokeTauri("export_sanitized_diagnostics");
     }
-    return "=== GPClient Open Sanitized Diagnostics Report ===\nApp Version: 1.9.3\nPlatform: windows/x86_64\nLogs scrubbed: 0 sensitive tokens.\n";
+    return "=== GPClient Open Sanitized Diagnostics Report ===\nApp Version: 1.9.4\nPlatform: windows/x86_64\nLogs scrubbed: 0 sensitive tokens.\n";
   },
 
   async getProfilePasswordForExport(profileId: string): Promise<string | null> {
@@ -725,15 +725,24 @@ export const vpnApi = {
 
   async openExternalUrl(url: string): Promise<void> {
     const trimmed = url.trim();
-    if (!/^https:\/\//i.test(trimmed)) {
+    if (/[\r\n\0]/.test(trimmed)) {
+      throw new Error("Invalid URL.");
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new Error("Invalid URL.");
+    }
+    if (parsed.protocol !== "https:" || !parsed.hostname) {
       throw new Error("Only HTTPS URLs are permitted.");
     }
     if (isTauriRuntime()) {
       const { openUrl } = await import("@tauri-apps/plugin-opener");
-      await openUrl(trimmed);
+      await openUrl(parsed.toString());
       return;
     }
-    window.open(trimmed, "_blank", "noopener,noreferrer");
+    window.open(parsed.toString(), "_blank", "noopener,noreferrer");
   },
 
   async pickFile(filters: { name: string; extensions: string[] }[]): Promise<string | null> {

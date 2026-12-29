@@ -81,7 +81,7 @@ Under **App content → Foreground service permissions**:
   - Native rootless support for all 7 corporate protocols: Palo Alto GlobalProtect (single-SMS, SAML/SSO, HIP, UDP ESP + GPST TLS), Cisco AnyConnect, Fortinet FortiGate, Ivanti/Pulse, Juniper NC, F5 BIG-IP APM, and Array Networks
   - Built-in RFC 6238 TOTP authenticator + QR scanner, hardware-backed `AndroidKeyStore` AES-256-GCM vault, `FLAG_SECURE` screen protection, and biometric lock
   - Per-app split tunneling, custom CIDR/hostname routes & DNS, Allow Local LAN, corporate HTTP/SOCKS5 proxy, Kill Switch, and Always-On VPN compatibility
-  - Encrypted QR profile transfer (4-digit PIN) and multi-profile `.gpclient` vault backups
+  - Encrypted QR profile transfer (8-digit PIN) and multi-profile `.gpclient` vault backups
   - Zero ads, zero telemetry, 100% open source (GPL-3.0)
 
 ---

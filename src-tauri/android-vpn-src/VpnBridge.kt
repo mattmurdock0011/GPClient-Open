@@ -45,6 +45,16 @@ object VpnBridge {
     @Volatile
     private var tileSubtitle: String = ""
 
+    // Single-use in-process flag armed strictly by GpQuickSettingsTileService so external
+    // third-party apps cannot forge an exported MainActivity Intent to trigger VPN connect.
+    private val pendingTileConnect = AtomicBoolean(false)
+
+    fun armQuickConnectFromTile() {
+        pendingTileConnect.set(true)
+    }
+
+    fun consumeQuickConnectFromTile(): Boolean = pendingTileConnect.getAndSet(false)
+
     @JvmStatic
     external fun nativeRequestDisconnect()
 

@@ -98,7 +98,7 @@ export function AppSelect<T extends string>({
   useEffect(() => {
     if (!open) return;
 
-    const onPointerDown = (e: MouseEvent) => {
+    const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node;
       if (rootRef.current?.contains(target)) return;
       setOpen(false);
@@ -113,10 +113,10 @@ export function AppSelect<T extends string>({
       }
     };
 
-    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("pointerdown", onPointerDown);
     document.addEventListener("keydown", onKeyDown, true);
     return () => {
-      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown, true);
     };
   }, [open]);
@@ -143,7 +143,7 @@ export function AppSelect<T extends string>({
   };
 
   const handleTriggerKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
-    if (disabled) return;
+    if (disabled || options.length === 0) return;
 
     if (e.key === "ArrowDown") {
       e.preventDefault();

@@ -99,15 +99,20 @@ class GpVpnService : VpnService() {
                     .map { it.trim() }
                     .filter { it.isNotEmpty() && it != packageName }
 
+                var usedIncludeAllowList = false
                 if (!killSwitch && splitMode == "include" && splitApps.isNotEmpty()) {
+                    var addedAllowed = 0
                     for (pkg in splitApps) {
                         try {
                             builder.addAllowedApplication(pkg)
+                            addedAllowed++
                         } catch (e: Exception) {
                             Log.w(TAG, "Skipped allowed app $pkg: ${e.message}")
                         }
                     }
-                } else {
+                    usedIncludeAllowList = addedAllowed > 0
+                }
+                if (!usedIncludeAllowList) {
                     try {
                         builder.addDisallowedApplication(packageName)
                     } catch (e: Exception) {

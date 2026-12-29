@@ -25,6 +25,7 @@ interface QrPayloadV1 {
   dg: boolean;
   ag?: string;
   u?: string;
+  env?: string;
   cp?: string;
   nt?: string;
   inc?: string[];
@@ -134,8 +135,14 @@ export async function decryptPasswordWithPin(
   const salt = base64UrlToBytes(blob.s);
   const iv = base64UrlToBytes(blob.iv);
   const ct = base64UrlToBytes(blob.ct);
+  if (salt.length < 16 || iv.length !== 12 || ct.length < 16) {
+    throw new Error("INVALID_QR");
+  }
   const iterations =
-    typeof blob.it === "number" && blob.it >= 50_000 && blob.it <= 1_000_000
+    typeof blob.it === "number" &&
+    Number.isSafeInteger(blob.it) &&
+    blob.it >= 50_000 &&
+    blob.it <= 1_000_000
       ? blob.it
       : LEGACY_QR_PBKDF2_ITERATIONS;
   const key = await deriveAesKey(pin, salt, iterations);
@@ -156,6 +163,7 @@ export async function encodeProfileToQrUri(
   };
   if (profile.authGroup.trim()) payload.ag = profile.authGroup.trim();
   if (profile.username.trim()) payload.u = profile.username.trim();
+  if (profile.environment?.trim()) payload.env = profile.environment.trim().toLowerCase();
   if (profile.serverCertPin.trim()) payload.cp = profile.serverCertPin.trim();
   if (profile.notes.trim()) payload.nt = profile.notes.trim();
   if (profile.customIncludeRoutes?.length) payload.inc = profile.customIncludeRoutes;
@@ -177,6 +185,9 @@ export function parseProfileFromQrUri(rawInput: string): ParsedQrProfile {
   const trimmed = rawInput.trim();
   if (!trimmed) {
     throw new Error("EMPTY_QR");
+  }
+  if (trimmed.length > 16_384) {
+    throw new Error("INVALID_QR");
   }
 
   let jsonStr = trimmed;
@@ -212,6 +223,7 @@ export function parseProfileFromQrUri(rawInput: string): ParsedQrProfile {
       useDirectGateway: Boolean(data.dg),
       authGroup: typeof data.ag === "string" ? data.ag.trim() : "",
       username: typeof data.u === "string" ? data.u.trim() : "",
+      environment: typeof data.env === "string" ? data.env.trim().toLowerCase() : "",
       serverCertPin: typeof data.cp === "string" ? data.cp.trim() : "",
       notes: typeof data.nt === "string" ? data.nt.trim() : "",
       customIncludeRoutes: Array.isArray(data.inc) ? data.inc.filter((x): x is string => typeof x === "string") : [],

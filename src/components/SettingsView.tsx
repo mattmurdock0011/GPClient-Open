@@ -208,7 +208,7 @@ export function SettingsView({
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
       setResetMessage(dict.settings.diagnostics.exportDiagDone);
       window.setTimeout(() => setResetMessage(null), 3000);
     } catch (err) {
@@ -217,6 +217,7 @@ export function SettingsView({
   };
 
   const isAndroid = envInfo?.os === "android";
+  const isMobile = isAndroid || envInfo?.os === "ios";
 
   useEffect(() => {
     if (section !== "settings/connection") return;
@@ -310,7 +311,7 @@ export function SettingsView({
             </div>
           </section>
 
-          {!isAndroid && (
+          {!isMobile && (
             <>
               <section className="section-block">
                 <h2 className="section-heading">{dict.settings.general.trayGroup}</h2>
@@ -503,7 +504,7 @@ export function SettingsView({
           <section className="section-block">
             <h2 className="section-heading">{dict.settings.connection.transportGroup}</h2>
             <div className="setting-group">
-              {!isAndroid && (
+              {!isMobile && (
                 <>
                   <div className="setting-row">
                     <div className="setting-copy">
@@ -579,7 +580,7 @@ export function SettingsView({
                 </div>
               </div>
 
-              {!isAndroid && (
+              {!isMobile && (
                 <>
                   <SwitchRow
                     id="sw-disable-xmlpost"
@@ -893,7 +894,7 @@ export function SettingsView({
                 onChange={(v) => patch({ hipEnabled: v })}
               />
 
-              {!isAndroid && (
+              {!isMobile && (
                 <>
                   <div className="setting-row">
                     <div className="setting-copy">
@@ -1042,7 +1043,7 @@ export function SettingsView({
                 />
               )}
 
-              {!isAndroid && (
+              {!isMobile && (
                 <>
                   <SwitchRow
                     id="sw-sys-browser"
@@ -1082,7 +1083,7 @@ export function SettingsView({
             </div>
           </section>
 
-          {!isAndroid && (
+          {!isMobile && (
             <section className="section-block">
               <h2 className="section-heading">{dict.settings.auth.clientCertGroup}</h2>
               <div className="setting-group">
@@ -1161,9 +1162,13 @@ export function SettingsView({
                         <span className="setting-mono">{p.serverCertPin}</span>
                       </div>
                       <div className="setting-control">
-                        <button type="button" className="btn" onClick={() => onRevokePin(p)}>
-                          {dict.settings.tls.revokePin}
-                        </button>
+                        {p.managed ? (
+                          <span className="tag env-client">{dict.connect.managedBadge}</span>
+                        ) : (
+                          <button type="button" className="btn" onClick={() => onRevokePin(p)}>
+                            {dict.settings.tls.revokePin}
+                          </button>
+                        )}
                       </div>
                     </div>
                   ))
@@ -1221,7 +1226,7 @@ export function SettingsView({
                 </div>
               </div>
 
-              {!isAndroid && (
+              {!isMobile && (
                 <div className="setting-row">
                   <div className="setting-copy">
                     <span className="setting-title">{dict.settings.diagnostics.logFileTitle}</span>
@@ -1400,12 +1405,12 @@ export function SettingsView({
           <section className="section-block">
             <h2 className="section-heading">{dict.settings.diagnostics.engineGroup}</h2>
             <div className="setting-group">
-              {isAndroid ? (
+              {isMobile ? (
                 <div className="setting-row setting-row-inline">
                   <div className="setting-copy">
                     <span className="setting-title">{dict.settings.diagnostics.androidEngineTitle}</span>
                     <span className="setting-desc">
-                      {envInfo?.openconnectVersion || "Rust GPST (Android VpnService)"}
+                      {envInfo?.openconnectVersion || "Rust Native VPN Engine"}
                     </span>
                   </div>
                   <span className="tag saved">{dict.settings.diagnostics.engineStatusReady}</span>
@@ -1422,7 +1427,7 @@ export function SettingsView({
                       </label>
                       <button
                         type="button"
-                        className="link-action"
+                        className="inline-link-btn"
                         onClick={async () => {
                           const filters =
                             envInfo?.os === "windows"
@@ -1520,7 +1525,7 @@ export function SettingsView({
               <div className="about-title-row">
                 <h1 className="about-title">{dict.appName}</h1>
                 <span className="about-version">
-                  v{envInfo?.appVersion || "1.9.3"}
+                  v{envInfo?.appVersion || "1.9.4"}
                 </span>
                 <span className="tag saved">{dict.settings.about.openSourceBadge}</span>
               </div>
@@ -1553,7 +1558,7 @@ export function SettingsView({
                           )}
                         </span>
                       </span>
-                      {!isAndroid && updateInfo.assetDownloadUrl ? (
+                      {!isMobile && updateInfo.assetDownloadUrl ? (
                         <button
                           type="button"
                           className="btn btn-primary"
@@ -1578,7 +1583,9 @@ export function SettingsView({
                         <button
                           type="button"
                           className="btn btn-primary"
-                          onClick={() => void vpnApi.openExternalUrl(updateInfo.releaseUrl)}
+                          onClick={() =>
+                            void vpnApi.openExternalUrl(updateInfo.releaseUrl).catch(() => {})
+                          }
                         >
                           <IconDownload size={14} />
                           <span>{dict.settings.about.downloadUpdateBtn}</span>
@@ -1659,7 +1666,7 @@ export function SettingsView({
                 </div>
                 <div className="setting-row">
                   <span className="setting-title">
-                    {isAndroid ? dict.settings.diagnostics.androidEngineTitle : "OpenConnect"}
+                    {isMobile ? dict.settings.diagnostics.androidEngineTitle : "OpenConnect"}
                   </span>
                   <span className="setting-mono">{envInfo.openconnectVersion}</span>
                 </div>

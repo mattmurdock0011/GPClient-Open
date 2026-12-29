@@ -1034,7 +1034,15 @@ impl OpenConnectDesktopBackend {
                     self.emit_state(self.status());
                     let backend = Arc::clone(self);
                     std::thread::spawn(move || {
-                        let chosen = pick_fastest_gateway(&gateways);
+                        let has_proxy = backend
+                            .runtime
+                            .lock()
+                            .unwrap()
+                            .active_settings
+                            .as_ref()
+                            .map(|s| !s.proxy_url.trim().is_empty())
+                            .unwrap_or(false);
+                        let chosen = pick_fastest_gateway(&gateways, has_proxy);
                         backend.emit_log(
                             "INFO",
                             format!(
@@ -1067,8 +1075,9 @@ impl OpenConnectDesktopBackend {
                     } else {
                         "Username or password rejected (HTTP 512).".to_string()
                     };
-                    rt.pending_password.clear();
-                    rt.session_password.clear();
+                    rt.pending_password.zeroize();
+                    rt.session_password.zeroize();
+                    rt.pending_cert_password.zeroize();
                     rt.sms_prompt_active = false;
                     rt.gateway_prompt_active = false;
                     rt.user_requested_disconnect = true;
@@ -1110,8 +1119,10 @@ impl OpenConnectDesktopBackend {
                     "[GPClient Open] Unlocking client certificate with saved passphrase.".to_string(),
                 );
                 std::thread::spawn(move || {
+                    let mut cpw = cpw;
                     std::thread::sleep(Duration::from_millis(80));
                     let _ = proc.send_line(&cpw);
+                    cpw.zeroize();
                 });
                 return;
             }
@@ -1150,7 +1161,9 @@ impl OpenConnectDesktopBackend {
                         rt.status.message = "Sending gateway credentials...".to_string();
                         (PasswordAction::Send(pw, rt.status.clone()), rt.process.clone())
                     } else {
-                        rt.session_password.clear();
+                        rt.session_password.zeroize();
+                        rt.pending_password.zeroize();
+                        rt.pending_cert_password.zeroize();
                         rt.user_requested_disconnect = true;
                         rt.status.state = VpnState::Error;
                         rt.status.message = "Credentials or OTP code were rejected.".to_string();
@@ -1180,8 +1193,10 @@ impl OpenConnectDesktopBackend {
                     self.emit_state(snap);
                     if let Some(proc) = proc_opt {
                         std::thread::spawn(move || {
+                            let mut pw = pw;
                             std::thread::sleep(Duration::from_millis(80));
                             let _ = proc.send_line(&pw);
+                            pw.zeroize();
                         });
                     }
                 }
@@ -1241,8 +1256,10 @@ impl OpenConnectDesktopBackend {
                     self.emit_state(snap);
                     if let Some(proc) = proc_opt {
                         std::thread::spawn(move || {
+                            let mut code = code;
                             std::thread::sleep(Duration::from_millis(80));
                             let _ = proc.send_line(&code);
+                            code.zeroize();
                         });
                     }
                     return;
@@ -1300,8 +1317,9 @@ impl OpenConnectDesktopBackend {
                 let ip = ip_m.as_str().to_string();
                 let snap = {
                     let mut rt = self.runtime.lock().unwrap();
-                    rt.pending_password.clear();
-                    rt.session_password.clear();
+                    rt.pending_password.zeroize();
+                    rt.session_password.zeroize();
+                    rt.pending_cert_password.zeroize();
                     rt.status.assigned_ip = ip.clone();
                     rt.status.pending_sms_prompt = None;
                     rt.status.pending_cert_server = None;
@@ -1325,8 +1343,9 @@ impl OpenConnectDesktopBackend {
         if lower.contains("esp session established") || lower.contains("esp tunnel connected") {
             let snap = {
                 let mut rt = self.runtime.lock().unwrap();
-                rt.pending_password.clear();
-                rt.session_password.clear();
+                rt.pending_password.zeroize();
+                rt.session_password.zeroize();
+                rt.pending_cert_password.zeroize();
                 rt.status.tunnel_protocol = "ESP (UDP)".to_string();
                 if rt.status.connected_at_epoch_ms.is_none() {
                     rt.status.connected_at_epoch_ms = Some(Utc::now().timestamp_millis());
@@ -1345,8 +1364,9 @@ impl OpenConnectDesktopBackend {
         if lower.contains("cstp connected") || lower.contains("tunnel is up") {
             let snap = {
                 let mut rt = self.runtime.lock().unwrap();
-                rt.pending_password.clear();
-                rt.session_password.clear();
+                rt.pending_password.zeroize();
+                rt.session_password.zeroize();
+                rt.pending_cert_password.zeroize();
                 if rt.status.tunnel_protocol.is_empty() {
                     rt.status.tunnel_protocol = "TLS (TCP)".to_string();
                 }
@@ -2500,6 +2520,14 @@ impl OpenConnectDesktopBackend {
             script_override.as_deref(),
         )?;
 
+        let cert_pass = if !portal_profile.client_cert_path.trim().is_empty() {
+            self.storage
+                .get_client_cert_password(&portal_profile.id)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+
         {
             let mut rt = self.runtime.lock().unwrap();
             if rt.user_requested_disconnect {
@@ -2522,8 +2550,10 @@ impl OpenConnectDesktopBackend {
             rt.saw_dns_or_connect_error = false;
             rt.last_connect_error = None;
             rt.session_generation = rt.session_generation.wrapping_add(1);
-            rt.pending_password.clear();
-            rt.session_password.clear();
+            rt.pending_password.zeroize();
+            rt.session_password.zeroize();
+            rt.pending_cert_password.zeroize();
+            rt.pending_cert_password = cert_pass;
             rt.password_sent = true;
             rt.sms_prompt_active = false;
             rt.gateway_prompt_active = false;
@@ -2579,8 +2609,10 @@ impl OpenConnectDesktopBackend {
 
         // Feed the gateway JNLP session cookie directly to openconnect's --cookie-on-stdin
         std::thread::spawn(move || {
+            let mut jnlp_cookie = jnlp_cookie;
             std::thread::sleep(Duration::from_millis(80));
             let _ = proc.send_line(&jnlp_cookie);
+            jnlp_cookie.zeroize();
         });
 
         Ok(())
@@ -2705,7 +2737,7 @@ impl OpenConnectDesktopBackend {
             } else if cached.len() == 1 {
                 cached[0].clone()
             } else {
-                pick_fastest_gateway(&cached)
+                pick_fastest_gateway(&cached, !settings.proxy_url.trim().is_empty())
             };
 
             if self.runtime.lock().unwrap().user_requested_disconnect {
@@ -2720,13 +2752,33 @@ impl OpenConnectDesktopBackend {
                 ),
             );
 
-            match gp_auth::prelogin(&client, &chosen.host, true, &identity) {
+            let cached_gw_pin = if extract_bare_host(&chosen.host)
+                .eq_ignore_ascii_case(&extract_bare_host(&portal_profile.server))
+            {
+                portal_pin_opt
+            } else {
+                None
+            };
+            let cached_gw_client = match gp_auth::build_http_client_pinned_with_proxy(
+                &identity,
+                settings.ignore_cert_errors,
+                cached_gw_pin,
+                Some(settings.proxy_url.as_str()),
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    self.fail_native_auth(e);
+                    return;
+                }
+            };
+
+            match gp_auth::prelogin(&cached_gw_client, &chosen.host, true, &identity) {
                 Ok(GpHttpOutcome::Ready(_)) => {
                     // Try cached portal override cookie first (0 SMS while valid!)
                     if settings.remember_session_cookies
                         && let Some(saved_cookie) = self.storage.get_portal_cookie(&portal_profile.id) {
                             match gp_auth::gateway_login(
-                                &client,
+                                &cached_gw_client,
                                 &chosen,
                                 &username,
                                 GatewayLoginAuth::PortalCookie {
@@ -2760,7 +2812,7 @@ impl OpenConnectDesktopBackend {
                         }
 
                     // Otherwise authenticate directly on the cached gateway (1 SMS!)
-                    match run_gateway_password_login(&client, &chosen, &identity, None) {
+                    match run_gateway_password_login(&cached_gw_client, &chosen, &identity, None) {
                         None => {
                             self.fail_native_auth("Connection cancelled.".to_string());
                             return;
@@ -2810,7 +2862,7 @@ impl OpenConnectDesktopBackend {
                         && let Some((saml_user, prelogin_cookie)) = self.wait_for_native_saml(&url) {
                             let eff_user = saml_user.unwrap_or_else(|| username.clone());
                             if let Ok(GpHttpOutcome::Ready(jnlp_cookie)) = gp_auth::gateway_login(
-                                &client,
+                                &cached_gw_client,
                                 &chosen,
                                 &eff_user,
                                 GatewayLoginAuth::PreloginCookie { cookie: &prelogin_cookie },
@@ -2975,13 +3027,6 @@ impl OpenConnectDesktopBackend {
         if let Some(ver) = policy.portal_version.as_deref() {
             identity = identity.with_version(ver);
         }
-        let gw_client = gp_auth::build_http_client_pinned_with_proxy(
-            &identity,
-            settings.ignore_cert_errors,
-            None,
-            Some(settings.proxy_url.as_str()),
-        )
-        .unwrap_or(client);
 
         let has_override_cookie =
             policy.user_auth_cookie.is_some() || policy.prelogon_user_auth_cookie.is_some();
@@ -3012,7 +3057,7 @@ impl OpenConnectDesktopBackend {
                 }
             }
         } else {
-            let best = pick_fastest_gateway(&policy.gateways);
+            let best = pick_fastest_gateway(&policy.gateways, !settings.proxy_url.trim().is_empty());
             self.emit_log(
                 "INFO",
                 format!(
@@ -3021,6 +3066,26 @@ impl OpenConnectDesktopBackend {
                 ),
             );
             best
+        };
+
+        let gw_pin_opt = if extract_bare_host(&chosen.host)
+            .eq_ignore_ascii_case(&extract_bare_host(&portal_profile.server))
+        {
+            portal_pin_opt
+        } else {
+            None
+        };
+        let gw_client = match gp_auth::build_http_client_pinned_with_proxy(
+            &identity,
+            settings.ignore_cert_errors,
+            gw_pin_opt,
+            Some(settings.proxy_url.as_str()),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                self.fail_native_auth(e);
+                return;
+            }
         };
 
         // Persist discovered gateways right away so future connections always skip Portal
@@ -3417,8 +3482,9 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
     fn disconnect(&self) -> Result<(), String> {
         let (sms_tx, gw_tx, saml_tx, proc_opt, snap_opt, cleanup_nrpt) = {
             let mut rt = self.runtime.lock().unwrap();
-            rt.pending_password.clear();
-            rt.session_password.clear();
+            rt.pending_password.zeroize();
+            rt.session_password.zeroize();
+            rt.pending_cert_password.zeroize();
             rt.pre_launch_cached_gateways.clear();
             rt.gateway_prompt_active = false;
             rt.sms_prompt_active = false;
@@ -3607,7 +3673,7 @@ fn parse_gateway_entry(line: &str) -> Option<GatewayOption> {
     Some(GatewayOption { name, host, priority })
 }
 
-fn pick_fastest_gateway(gateways: &[GatewayOption]) -> GatewayOption {
+fn pick_fastest_gateway(gateways: &[GatewayOption], skip_direct_probe: bool) -> GatewayOption {
     if gateways.len() <= 1 {
         return gateways[0].clone();
     }
@@ -3618,6 +3684,10 @@ fn pick_fastest_gateway(gateways: &[GatewayOption]) -> GatewayOption {
         Some(p) => gateways.iter().filter(|g| g.priority == Some(p)).collect(),
         None => gateways.iter().collect(),
     };
+
+    if skip_direct_probe {
+        return candidates[0].clone();
+    }
 
     let mut best = candidates[0];
     let mut best_rtt = Duration::from_secs(10);

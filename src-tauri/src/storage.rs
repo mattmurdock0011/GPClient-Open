@@ -160,9 +160,10 @@ impl StorageManager {
         let pinned = input
             .pinned
             .unwrap_or_else(|| existing_profile.map(|p| p.pinned).unwrap_or(false));
-        let same_endpoint = existing_profile
-            .map(|p| p.server.eq_ignore_ascii_case(&server) && p.protocol == input.protocol)
-            .unwrap_or(false);
+        let same_endpoint = is_managed
+            || existing_profile
+                .map(|p| p.server.eq_ignore_ascii_case(&server) && p.protocol == input.protocol)
+                .unwrap_or(false);
         let (cached_gateways, preferred_gateway) = if same_endpoint {
             (
                 existing_profile
@@ -731,6 +732,7 @@ impl StorageManager {
 
     pub fn append_log_line(&self, level: &str, message: &str) {
         const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+        let _guard = self.io_lock.lock().unwrap();
         let log_path = self.log_file_path();
         if let Some(parent) = log_path.parent() {
             let _ = fs::create_dir_all(parent);
