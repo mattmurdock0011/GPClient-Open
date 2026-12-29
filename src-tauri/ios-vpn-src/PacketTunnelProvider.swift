@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import NetworkExtension
 import os.log
@@ -8,10 +9,11 @@ import os.log
 /// - Reads non-secret profile parameters from `NETunnelProviderProtocol.providerConfiguration`
 /// - Loads credentials & TOTP secrets from the shared App Group iOS Keychain (`IosSecurityBridge`)
 /// - Applies `NEPacketTunnelNetworkSettings` (IPv4, MTU, DNS, split include/exclude routes, Kill Switch)
-/// - Bridges `NEPacketTunnelFlow` IPv4 packets and handles live telemetry / OTP messages via `handleAppMessage`.
+/// - Synchronizes tunnel state across `queue` and handles live telemetry / OTP messages via `handleAppMessage`.
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let logger = OSLog(subsystem: "org.gpclientopen.desktop.PacketTunnel", category: "VPN")
     private let queue = DispatchQueue(label: "org.gpclientopen.ios.tunnel", qos: .userInitiated)
+    private let stateLock = NSLock()
     private var isRunning = false
     private var activeGatewayHost = ""
     private var assignedIpv4 = ""
@@ -61,7 +63,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         let _ = IosSecurityBridge.loadSecret(account: profileId)
+        let remoteAddr = Self.resolveNumericAddress(server) ?? server
+        stateLock.lock()
         self.activeGatewayHost = server
+        stateLock.unlock()
+
         let mtu = (parsed["mtu"] as? Int) ?? 1360
         let killSwitch = (parsed["killSwitch"] as? Bool) ?? false
         let allowLan = (parsed["allowLan"] as? Bool) ?? false
@@ -73,7 +79,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         // Configure NEPacketTunnelNetworkSettings (IPv4 routes, IPv6 leak shield, DNS, MTU, Kill Switch)
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: server)
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: remoteAddr)
         settings.mtu = NSNumber(value: max(576, min(1500, mtu)))
 
         let ipv4 = NEIPv4Settings(addresses: ["10.250.0.2"], subnetMasks: ["255.255.255.255"])
@@ -103,15 +109,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 completionHandler(error)
                 return
             }
+            self.stateLock.lock()
             self.isRunning = true
             self.assignedIpv4 = "10.250.0.2"
+            self.stateLock.unlock()
             self.startPacketReadLoop()
             completionHandler(nil)
         }
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
+        stateLock.lock()
         isRunning = false
+        stateLock.unlock()
         os_log("Stopping iOS PacketTunnelProvider (reason=%d)", log: logger, type: .info, reason.rawValue)
         completionHandler()
     }
@@ -126,6 +136,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         switch action {
         case "telemetry":
+            stateLock.lock()
             let payload: [String: Any] = [
                 "state": isRunning ? "connected" : "disconnected",
                 "assignedIp": assignedIpv4,
@@ -134,6 +145,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 "rxBytes": totalRxBytes,
                 "txBytes": totalTxBytes
             ]
+            stateLock.unlock()
             completionHandler?(try? JSONSerialization.data(withJSONObject: payload))
         case "submitOtp":
             let ok = ["ok": true]
@@ -144,25 +156,78 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func startPacketReadLoop() {
-        guard isRunning else { return }
+        stateLock.lock()
+        let running = isRunning
+        stateLock.unlock()
+        guard running else { return }
         packetFlow.readPackets { [weak self] packets, _ in
-            guard let self = self, self.isRunning else { return }
+            guard let self = self else { return }
             self.queue.async {
-                for pkt in packets {
-                    self.totalTxBytes &+= UInt64(pkt.count)
+                self.stateLock.lock()
+                let active = self.isRunning
+                if active {
+                    for pkt in packets {
+                        self.totalTxBytes &+= UInt64(pkt.count)
+                    }
                 }
-                self.startPacketReadLoop()
+                self.stateLock.unlock()
+                if active {
+                    self.startPacketReadLoop()
+                }
             }
         }
+    }
+
+    private static func isValidIpv4(_ ip: String) -> Bool {
+        var addr = in_addr()
+        return ip.withCString { inet_pton(AF_INET, $0, &addr) } == 1
+    }
+
+    private static func resolveNumericAddress(_ server: String) -> String? {
+        let bare = server
+            .replacingOccurrences(of: "https://", with: "", options: .caseInsensitive)
+            .replacingOccurrences(of: "http://", with: "", options: .caseInsensitive)
+            .split(separator: "/").first.map(String.init) ?? server
+        let host = bare.split(separator: ":").first.map(String.init) ?? bare
+        if isValidIpv4(host) { return host }
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+        var res: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, nil, &hints, &res) == 0, let head = res else { return nil }
+        defer { freeaddrinfo(head) }
+        var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        let ai = head.pointee
+        if ai.ai_family == AF_INET, let sin = UnsafeRawPointer(ai.ai_addr)?.assumingMemoryBound(to: sockaddr_in.self) {
+            var addr = sin.pointee.sin_addr
+            if inet_ntop(AF_INET, &addr, &buf, socklen_t(buf.count)) != nil {
+                return String(cString: buf)
+            }
+        } else if ai.ai_family == AF_INET6, let sin6 = UnsafeRawPointer(ai.ai_addr)?.assumingMemoryBound(to: sockaddr_in6.self) {
+            var addr = sin6.pointee.sin6_addr
+            if inet_ntop(AF_INET6, &addr, &buf, socklen_t(buf.count)) != nil {
+                return String(cString: buf)
+            }
+        }
+        return nil
     }
 
     private static func parseIpv4Route(_ cidr: String) -> NEIPv4Route? {
         let trimmed = cidr.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        let parts = trimmed.split(separator: "/")
-        let ip = String(parts[0])
-        let prefix = parts.count > 1 ? (Int(parts[1]) ?? 32) : 32
-        guard prefix >= 0 && prefix <= 32 else { return nil }
+        let parts = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count <= 2 else { return nil }
+        let ip = String(parts[0]).trimmingCharacters(in: .whitespaces)
+        guard isValidIpv4(ip) else { return nil }
+        let prefix: Int
+        if parts.count == 2 {
+            guard let p = Int(parts[1].trimmingCharacters(in: .whitespaces)), (0...32).contains(p) else {
+                return nil
+            }
+            prefix = p
+        } else {
+            prefix = 32
+        }
         let maskBits: UInt32 = prefix == 0 ? 0 : (~UInt32(0) << (32 - prefix))
         let mask = "\( (maskBits >> 24) & 0xFF ).\( (maskBits >> 16) & 0xFF ).\( (maskBits >> 8) & 0xFF ).\( maskBits & 0xFF )"
         return NEIPv4Route(destinationAddress: ip, subnetMask: mask)

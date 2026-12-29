@@ -16,8 +16,24 @@ type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
 type HmacSha1 = Hmac<Sha1>;
 type HmacSha256 = Hmac<Sha256>;
 
-const ICV_LEN: usize = 12;
 const IV_LEN: usize = 16;
+
+impl EspHmacAlgo {
+    /// RFC 2404 (`HMAC-SHA-1-96` = 12 bytes) and RFC 4868 (`HMAC-SHA-256-128` = 16 bytes).
+    pub const fn icv_len(self) -> usize {
+        match self {
+            EspHmacAlgo::Sha1 => 12,
+            EspHmacAlgo::Sha256 => 16,
+        }
+    }
+
+    pub const fn min_key_len(self) -> usize {
+        match self {
+            EspHmacAlgo::Sha1 => 20,
+            EspHmacAlgo::Sha256 => 32,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EspEncAlgo {
@@ -107,11 +123,11 @@ impl EspSession {
             EspEncAlgo::Aes128Cbc => 16,
             EspEncAlgo::Aes256Cbc => 32,
         };
-        if params.enc_key.len() < expected_key_len {
-            return Err("ESP encryption key is missing or too short.".to_string());
+        if params.enc_key.len() != expected_key_len {
+            return Err("ESP encryption key has invalid length.".to_string());
         }
-        if params.hmac_key.is_empty() {
-            return Err("ESP HMAC key is missing.".to_string());
+        if params.hmac_key.len() < params.hmac_algo.min_key_len() {
+            return Err("ESP HMAC key is missing or too short.".to_string());
         }
         Ok(Self {
             params,
@@ -162,7 +178,8 @@ impl EspSession {
         let pad_len = (16 - (unpadded % 16)) % 16;
         let plain_len = unpadded + pad_len;
 
-        let mut buf = vec![0u8; 8 + IV_LEN + plain_len + ICV_LEN];
+        let icv_len = self.params.hmac_algo.icv_len();
+        let mut buf = vec![0u8; 8 + IV_LEN + plain_len + icv_len];
         buf[0..4].copy_from_slice(&self.params.c2s_spi.to_be_bytes());
         buf[4..8].copy_from_slice(&seq.to_be_bytes());
         buf[8..8 + IV_LEN].copy_from_slice(&iv);
@@ -192,13 +209,14 @@ impl EspSession {
         }
 
         let icv = compute_icv(self.params.hmac_algo, &self.params.hmac_key, &buf[..pt_end])?;
-        buf[pt_end..pt_end + ICV_LEN].copy_from_slice(&icv);
+        buf[pt_end..pt_end + icv_len].copy_from_slice(&icv);
         Ok(buf)
     }
 
     /// Authenticates and decrypts an inbound UDP-ESP packet, returning `(next_header, payload)`.
     pub fn decrypt_packet(&self, datagram: &[u8]) -> Result<(u8, Vec<u8>), String> {
-        let min_len = 8 + IV_LEN + 16 + ICV_LEN;
+        let icv_len = self.params.hmac_algo.icv_len();
+        let min_len = 8 + IV_LEN + 16 + icv_len;
         if datagram.len() < min_len {
             return Err("ESP packet is too short".to_string());
         }
@@ -211,16 +229,18 @@ impl EspSession {
             return Err("ESP anti-replay check rejected duplicate or stale sequence number".to_string());
         }
 
-        let ct_end = datagram.len() - ICV_LEN;
+        let ct_end = datagram.len() - icv_len;
         let ct_start = 8 + IV_LEN;
         if (ct_end - ct_start) % 16 != 0 {
             return Err("Invalid ESP ciphertext block length".to_string());
         }
 
-        let expected_icv = compute_icv(self.params.hmac_algo, &self.params.hmac_key, &datagram[..ct_end])?;
-        if !ct_eq(&expected_icv, &datagram[ct_end..]) {
-            return Err("ESP HMAC authentication failed".to_string());
-        }
+        verify_icv(
+            self.params.hmac_algo,
+            &self.params.hmac_key,
+            &datagram[..ct_end],
+            &datagram[ct_end..],
+        )?;
 
         // RFC 4303 §3.4.3: Advance anti-replay window ONLY after HMAC authentication succeeds.
         {
@@ -232,7 +252,7 @@ impl EspSession {
         }
 
         let iv = &datagram[8..ct_start];
-        let mut plain = datagram[ct_start..ct_end].to_vec();
+        let mut plain = zeroize::Zeroizing::new(datagram[ct_start..ct_end].to_vec());
 
         match self.params.enc_algo {
             EspEncAlgo::Aes128Cbc => {
@@ -261,51 +281,71 @@ impl EspSession {
                 return Err("Invalid ESP padding bytes".to_string());
             }
         }
-        plain.truncate(payload_len);
-        Ok((next_hdr, plain))
+        let mut out = plain[..payload_len].to_vec();
+        // Ensure plaintext staging buffer is zeroized (handled automatically on drop).
+        plain.zeroize();
+        if out.capacity() < payload_len {
+            out.reserve(0);
+        }
+        Ok((next_hdr, out))
     }
 }
 
-fn compute_icv(algo: EspHmacAlgo, key: &[u8], data: &[u8]) -> Result<[u8; ICV_LEN], String> {
-    let mut out = [0u8; ICV_LEN];
+fn compute_icv(algo: EspHmacAlgo, key: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+    let icv_len = algo.icv_len();
     match algo {
         EspHmacAlgo::Sha1 => {
             let mut mac = <HmacSha1 as Mac>::new_from_slice(key)
                 .map_err(|_| "Invalid HMAC-SHA1 key".to_string())?;
             mac.update(data);
             let res = mac.finalize().into_bytes();
-            out.copy_from_slice(&res[..ICV_LEN]);
+            Ok(res[..icv_len].to_vec())
         }
         EspHmacAlgo::Sha256 => {
             let mut mac = <HmacSha256 as Mac>::new_from_slice(key)
                 .map_err(|_| "Invalid HMAC-SHA256 key".to_string())?;
             mac.update(data);
             let res = mac.finalize().into_bytes();
-            out.copy_from_slice(&res[..ICV_LEN]);
+            Ok(res[..icv_len].to_vec())
         }
     }
-    Ok(out)
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+fn verify_icv(algo: EspHmacAlgo, key: &[u8], data: &[u8], tag: &[u8]) -> Result<(), String> {
+    if tag.len() != algo.icv_len() {
+        return Err("ESP HMAC authentication failed".to_string());
     }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+    match algo {
+        EspHmacAlgo::Sha1 => {
+            let mut mac = <HmacSha1 as Mac>::new_from_slice(key)
+                .map_err(|_| "Invalid HMAC-SHA1 key".to_string())?;
+            mac.update(data);
+            mac.verify_truncated_left(tag)
+                .map_err(|_| "ESP HMAC authentication failed".to_string())
+        }
+        EspHmacAlgo::Sha256 => {
+            let mut mac = <HmacSha256 as Mac>::new_from_slice(key)
+                .map_err(|_| "Invalid HMAC-SHA256 key".to_string())?;
+            mac.update(data);
+            mac.verify_truncated_left(tag)
+                .map_err(|_| "ESP HMAC authentication failed".to_string())
+        }
     }
-    diff == 0
 }
 
 pub fn decode_hex(raw: &str) -> Option<Vec<u8>> {
-    let clean = raw.trim().trim_start_matches("0x").trim_start_matches("0X");
-    if clean.is_empty() || clean.len() % 2 != 0 {
+    let trimmed = raw.trim();
+    let clean = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if clean.is_empty() || !clean.is_ascii() || clean.len() % 2 != 0 {
         return None;
     }
     let mut out = Vec::with_capacity(clean.len() / 2);
-    for i in (0..clean.len()).step_by(2) {
-        let byte = u8::from_str_radix(&clean[i..i + 2], 16).ok()?;
+    for chunk in clean.as_bytes().as_chunks::<2>().0 {
+        let pair = std::str::from_utf8(chunk).ok()?;
+        let byte = u8::from_str_radix(pair, 16).ok()?;
         out.push(byte);
     }
     Some(out)
@@ -396,5 +436,45 @@ mod tests {
         assert!(receiver.decrypt_packet(&pkt_30).is_err());
         let pkt_0 = sender.encrypt_with_iv(&sample_ipv4, 4, 0, iv).unwrap();
         assert!(receiver.decrypt_packet(&pkt_0).is_err());
+
+        // RFC 4868 HMAC-SHA-256-128 uses 16-byte ICV; RFC 2404 HMAC-SHA-1-96 uses 12-byte ICV
+        assert_eq!(EspHmacAlgo::Sha256.icv_len(), 16);
+        assert_eq!(EspHmacAlgo::Sha1.icv_len(), 12);
+        // Non-ASCII multi-byte UTF-8 must return None instead of panicking on char boundaries
+        assert_eq!(decode_hex("aéa"), None);
+        assert_eq!(decode_hex("0xdeadbeef"), Some(vec![0xde, 0xad, 0xbe, 0xef]));
+    }
+
+    #[test]
+    fn round_trips_rfc4303_esp_aes128_hmac_sha1_96() {
+        let key = vec![0x24u8; 16];
+        let akey = vec![0x77u8; 20];
+        let mut sender = EspSession::new(EspParams {
+            udp_port: 4501,
+            c2s_spi: 0x01020304,
+            s2c_spi: 0x05060708,
+            enc_algo: EspEncAlgo::Aes128Cbc,
+            hmac_algo: EspHmacAlgo::Sha1,
+            enc_key: key.clone(),
+            hmac_key: akey.clone(),
+            gw_address: None,
+        })
+        .unwrap();
+        let receiver = EspSession::new(EspParams {
+            udp_port: 4501,
+            c2s_spi: 0x05060708,
+            s2c_spi: 0x01020304,
+            enc_algo: EspEncAlgo::Aes128Cbc,
+            hmac_algo: EspHmacAlgo::Sha1,
+            enc_key: key,
+            hmac_key: akey,
+            gw_address: None,
+        })
+        .unwrap();
+        let sample = vec![0x45u8; 20];
+        let wire = sender.encrypt_ipv4(&sample).unwrap();
+        let (nh, pt) = receiver.decrypt_packet(&wire).unwrap();
+        assert_eq!(nh, 4);
+        assert_eq!(pt, sample);
     }
 }

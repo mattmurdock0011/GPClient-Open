@@ -149,8 +149,23 @@ export function SettingsView({
     if (!hipPreview && dlg.open) dlg.close();
   }, [hipPreview]);
 
+  const lockedSet = new Set(envInfo?.lockedSettings ?? []);
+  const [proxyDraft, setProxyDraft] = useState(settings.proxyUrl ?? "");
+  const [hipScriptDraft, setHipScriptDraft] = useState(settings.hipScriptPath ?? "");
+  const [ocPathDraft, setOcPathDraft] = useState(settings.openconnectPath ?? "");
+
+  useEffect(() => {
+    setProxyDraft(settings.proxyUrl ?? "");
+  }, [settings.proxyUrl]);
+  useEffect(() => {
+    setHipScriptDraft(settings.hipScriptPath ?? "");
+  }, [settings.hipScriptPath]);
+  useEffect(() => {
+    setOcPathDraft(settings.openconnectPath ?? "");
+  }, [settings.openconnectPath]);
+
   const patch = (partial: Partial<AppSettings>) => {
-    void onUpdateSettings({ ...settings, ...partial });
+    void onUpdateSettings({ ...settings, ...partial }).catch(() => {});
   };
 
   const handlePickCertificate = async () => {
@@ -571,9 +586,15 @@ export function SettingsView({
                     id="inp-proxy-url"
                     type="text"
                     className="text-input mono"
-                    style={{ width: 260 }}
-                    value={settings.proxyUrl ?? ""}
-                    onChange={(e) => patch({ proxyUrl: e.target.value })}
+                    style={{ maxWidth: 260, width: "100%" }}
+                    value={proxyDraft}
+                    disabled={lockedSet.has("proxyUrl")}
+                    onChange={(e) => setProxyDraft(e.target.value)}
+                    onBlur={() => {
+                      if (proxyDraft !== (settings.proxyUrl ?? "")) {
+                        patch({ proxyUrl: proxyDraft });
+                      }
+                    }}
                     placeholder={dict.settings.connection.proxyUrlPlaceholder}
                     spellCheck={false}
                   />
@@ -907,6 +928,7 @@ export function SettingsView({
                       <AppSelect<AppSettings["hipGenerationMode"]>
                         id="sel-hip-mode"
                         value={settings.hipGenerationMode}
+                        disabled={lockedSet.has("hipGenerationMode")}
                         onChange={(v) => patch({ hipGenerationMode: v })}
                         options={[
                           { value: "auto", label: dict.settings.hip.modeAuto },
@@ -922,6 +944,10 @@ export function SettingsView({
                         {dict.settings.hip.detectorTitle}
                       </label>
                       <span className="setting-desc">{dict.settings.hip.detectorDesc}</span>
+                      {settings.hipGenerationMode === "custom_script" &&
+                        !settings.allowDesktopHooks && (
+                          <span className="field-help">{dict.profileDialog.hooksDisabledHint}</span>
+                        )}
                     </div>
                     <div className="setting-control">
                       {settings.hipGenerationMode === "auto" ? (
@@ -932,12 +958,23 @@ export function SettingsView({
                             id="inp-hip-script"
                             type="text"
                             className="text-input mono"
-                            style={{ width: 220 }}
-                            value={settings.hipScriptPath}
-                            onChange={(e) => patch({ hipScriptPath: e.target.value })}
+                            style={{ maxWidth: 220, width: "100%" }}
+                            value={hipScriptDraft}
+                            disabled={lockedSet.has("allowDesktopHooks") || !settings.allowDesktopHooks}
+                            onChange={(e) => setHipScriptDraft(e.target.value)}
+                            onBlur={() => {
+                              if (hipScriptDraft !== settings.hipScriptPath) {
+                                patch({ hipScriptPath: hipScriptDraft });
+                              }
+                            }}
                             placeholder={dict.settings.hip.scriptPlaceholder}
                           />
-                          <button type="button" className="btn" onClick={handlePickHipScript}>
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={lockedSet.has("allowDesktopHooks") || !settings.allowDesktopHooks}
+                            onClick={handlePickHipScript}
+                          >
                             ...
                           </button>
                         </>
@@ -1447,8 +1484,14 @@ export function SettingsView({
                       id="inp-oc-path"
                       type="text"
                       className="text-input mono"
-                      value={settings.openconnectPath}
-                      onChange={(e) => patch({ openconnectPath: e.target.value })}
+                      value={ocPathDraft}
+                      disabled={lockedSet.has("openconnectPath")}
+                      onChange={(e) => setOcPathDraft(e.target.value)}
+                      onBlur={() => {
+                        if (ocPathDraft !== settings.openconnectPath) {
+                          patch({ openconnectPath: ocPathDraft });
+                        }
+                      }}
                       spellCheck={false}
                     />
                     {envInfo?.openconnectVersion && (
@@ -1525,7 +1568,7 @@ export function SettingsView({
               <div className="about-title-row">
                 <h1 className="about-title">{dict.appName}</h1>
                 <span className="about-version">
-                  v{envInfo?.appVersion || "1.9.5"}
+                  v{envInfo?.appVersion || "1.9.6"}
                 </span>
                 <span className="tag saved">{dict.settings.about.openSourceBadge}</span>
               </div>

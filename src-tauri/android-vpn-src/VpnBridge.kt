@@ -144,7 +144,7 @@ object VpnBridge {
     }
 
     @JvmStatic
-    fun launchSamlAuth(context: Context, loginUrl: String): Boolean {
+    fun launchSamlAuth(context: Context, loginUrl: String, expectedHost: String = ""): Boolean {
         val trimmed = loginUrl.trim()
         if (!trimmed.lowercase().startsWith("https://")) {
             return false
@@ -152,6 +152,7 @@ object VpnBridge {
         return try {
             val intent = Intent(context.applicationContext, SamlAuthActivity::class.java).apply {
                 putExtra(SamlAuthActivity.EXTRA_LOGIN_URL, trimmed)
+                putExtra(SamlAuthActivity.EXTRA_EXPECTED_HOST, expectedHost.trim())
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.applicationContext.startActivity(intent)
@@ -169,9 +170,51 @@ object VpnBridge {
         }
     }
 
+    private val tunnelLock = Any()
+
+    fun deliverTunnelPfd(pfd: android.os.ParcelFileDescriptor?) {
+        val latch = fdLatch
+        if (latch == null || latch.count == 0L) {
+            // Timed-out or abandoned establish(): close PFD immediately to prevent a zombie TUN.
+            try {
+                pfd?.close()
+            } catch (_: Throwable) {
+            }
+            return
+        }
+        if (pfd == null) {
+            deliveredFd.set(-1)
+            latch.countDown()
+            return
+        }
+        val fd = try {
+            pfd.detachFd()
+        } catch (_: Throwable) {
+            -1
+        }
+        val prev = deliveredFd.getAndSet(fd)
+        if (prev >= 0) {
+            try {
+                android.os.ParcelFileDescriptor.adoptFd(prev).close()
+            } catch (_: Throwable) {
+            }
+        }
+        latch.countDown()
+    }
+
     fun deliverTunnelFd(fd: Int) {
+        val latch = fdLatch
+        if (latch == null || latch.count == 0L) {
+            if (fd >= 0) {
+                try {
+                    android.os.ParcelFileDescriptor.adoptFd(fd).close()
+                } catch (_: Throwable) {
+                }
+            }
+            return
+        }
         deliveredFd.set(fd)
-        fdLatch?.countDown()
+        latch.countDown()
     }
 
     @JvmStatic
@@ -281,57 +324,68 @@ object VpnBridge {
         splitAppsCsv: String,
         killSwitch: Boolean
     ): Int {
-        return try {
-            val prepareIntent = VpnService.prepare(context)
-            if (prepareIntent != null) {
-                val act = activityRef?.get()
-                if (act == null) {
-                    Log.e(TAG, "No foreground Activity available to request VPN permission")
-                    return -1
+        return synchronized(tunnelLock) {
+            try {
+                val prepareIntent = VpnService.prepare(context)
+                if (prepareIntent != null) {
+                    val act = activityRef?.get()
+                    if (act == null) {
+                        Log.e(TAG, "No foreground Activity available to request VPN permission")
+                        return@synchronized -1
+                    }
+                    val latch = CountDownLatch(1)
+                    consentGranted.set(false)
+                    consentLatch = latch
+                    act.runOnUiThread {
+                        @Suppress("DEPRECATION")
+                        act.startActivityForResult(prepareIntent, REQ_VPN_PERMISSION)
+                    }
+                    val completed = latch.await(60, TimeUnit.SECONDS)
+                    consentLatch = null
+                    if (!completed || !consentGranted.get()) {
+                        Log.w(TAG, "User denied or timed out Android VPN permission")
+                        return@synchronized -1
+                    }
                 }
+
                 val latch = CountDownLatch(1)
-                consentGranted.set(false)
-                consentLatch = latch
-                act.runOnUiThread {
-                    @Suppress("DEPRECATION")
-                    act.startActivityForResult(prepareIntent, REQ_VPN_PERMISSION)
+                deliveredFd.set(-1)
+                fdLatch = latch
+
+                val svcIntent = Intent(context, GpVpnService::class.java).apply {
+                    action = GpVpnService.ACTION_START
+                    putExtra(GpVpnService.EXTRA_IP, ip)
+                    putExtra(GpVpnService.EXTRA_MTU, mtu)
+                    putExtra(GpVpnService.EXTRA_DNS, dnsCsv)
+                    putExtra(GpVpnService.EXTRA_INCLUDE_ROUTES, includeRoutesCsv)
+                    putExtra(GpVpnService.EXTRA_EXCLUDE_ROUTES, excludeRoutesCsv)
+                    putExtra(GpVpnService.EXTRA_SERVER, serverName)
+                    putExtra(GpVpnService.EXTRA_SPLIT_MODE, splitMode)
+                    putExtra(GpVpnService.EXTRA_SPLIT_APPS, splitAppsCsv)
+                    putExtra(GpVpnService.EXTRA_KILL_SWITCH, killSwitch)
                 }
-                val completed = latch.await(60, TimeUnit.SECONDS)
-                consentLatch = null
-                if (!completed || !consentGranted.get()) {
-                    Log.w(TAG, "User denied or timed out Android VPN permission")
-                    return -1
+                ContextCompat.startForegroundService(context, svcIntent)
+
+                val ok = latch.await(15, TimeUnit.SECONDS)
+                fdLatch = null
+                if (!ok) {
+                    val lateFd = deliveredFd.getAndSet(-1)
+                    if (lateFd >= 0) {
+                        try {
+                            android.os.ParcelFileDescriptor.adoptFd(lateFd).close()
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    stopTunnel(context)
+                    Log.e(TAG, "Timed out waiting for GpVpnService TUN fd")
+                    return@synchronized -1
                 }
+                deliveredFd.getAndSet(-1)
+            } catch (e: Exception) {
+                fdLatch = null
+                Log.e(TAG, "establishTunnel failed", e)
+                -1
             }
-
-            val latch = CountDownLatch(1)
-            deliveredFd.set(-1)
-            fdLatch = latch
-
-            val svcIntent = Intent(context, GpVpnService::class.java).apply {
-                action = GpVpnService.ACTION_START
-                putExtra(GpVpnService.EXTRA_IP, ip)
-                putExtra(GpVpnService.EXTRA_MTU, mtu)
-                putExtra(GpVpnService.EXTRA_DNS, dnsCsv)
-                putExtra(GpVpnService.EXTRA_INCLUDE_ROUTES, includeRoutesCsv)
-                putExtra(GpVpnService.EXTRA_EXCLUDE_ROUTES, excludeRoutesCsv)
-                putExtra(GpVpnService.EXTRA_SERVER, serverName)
-                putExtra(GpVpnService.EXTRA_SPLIT_MODE, splitMode)
-                putExtra(GpVpnService.EXTRA_SPLIT_APPS, splitAppsCsv)
-                putExtra(GpVpnService.EXTRA_KILL_SWITCH, killSwitch)
-            }
-            ContextCompat.startForegroundService(context, svcIntent)
-
-            val ok = latch.await(15, TimeUnit.SECONDS)
-            fdLatch = null
-            if (!ok) {
-                Log.e(TAG, "Timed out waiting for GpVpnService TUN fd")
-                return -1
-            }
-            deliveredFd.get()
-        } catch (e: Exception) {
-            Log.e(TAG, "establishTunnel failed", e)
-            -1
         }
     }
 

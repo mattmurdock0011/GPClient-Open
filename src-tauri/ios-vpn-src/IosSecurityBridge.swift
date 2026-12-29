@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import LocalAuthentication
 import Security
@@ -6,50 +7,77 @@ import Security
 /// the main GPClient Open iOS app and `PacketTunnelProvider` via App Group Keychain Sharing.
 public enum IosSecurityBridge {
     private static let serviceName = "org.gpclientopen.ios.vault"
-    private static let accessGroup = "group.org.gpclientopen.ios"
+    private static let accessGroupSuffix = "group.org.gpclientopen.ios"
+
+    /// Resolves `$(AppIdentifierPrefix)group.org.gpclientopen.ios` from Info.plist at runtime
+    /// so signed iOS devices do not fail with `errSecMissingEntitlement (-34018)`.
+    private static func resolvedAccessGroup() -> String? {
+        if let prefix = Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String,
+           !prefix.isEmpty,
+           !prefix.contains("$(")
+        {
+            return "\(prefix)\(accessGroupSuffix)"
+        }
+        return nil
+    }
+
+    private static func baseQuery(account: String) -> [String: Any] {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: serviceName,
+            kSecAttrAccount as String: account
+        ]
+        if let group = resolvedAccessGroup() {
+            query[kSecAttrAccessGroup as String] = group
+        }
+        return query
+    }
 
     @discardableResult
     public static func saveSecret(account: String, secret: String) -> Bool {
-        guard let data = secret.data(using: .utf8) else { return false }
-        deleteSecret(account: account)
+        guard var data = secret.data(using: .utf8) else { return false }
+        defer {
+            data.resetBytes(in: 0..<data.count)
+        }
 
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: serviceName,
-            kSecAttrAccount as String: account,
-            kSecAttrAccessGroup as String: accessGroup,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-            kSecValueData as String: data
+        let match = baseQuery(account: account)
+        let updateAttrs: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         ]
-        return SecItemAdd(query as CFDictionary, nil) == errSecSuccess
+        let updateStatus = SecItemUpdate(match as CFDictionary, updateAttrs as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return true
+        }
+        if updateStatus != errSecItemNotFound {
+            return false
+        }
+
+        var addQuery = match
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        addQuery[kSecValueData as String] = data
+        return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
     }
 
     public static func loadSecret(account: String) -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: serviceName,
-            kSecAttrAccount as String: account,
-            kSecAttrAccessGroup as String: accessGroup,
-            kSecReturnData as String: kCFBooleanTrue as Any,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
+        var query = baseQuery(account: account)
+        query[kSecReturnData as String] = kCFBooleanTrue as Any
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: AnyObject?
         guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data
+              var data = result as? Data
         else {
             return nil
+        }
+        defer {
+            data.resetBytes(in: 0..<data.count)
         }
         return String(data: data, encoding: .utf8)
     }
 
     @discardableResult
     public static func deleteSecret(account: String) -> Bool {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: serviceName,
-            kSecAttrAccount as String: account,
-            kSecAttrAccessGroup as String: accessGroup
-        ]
+        let query = baseQuery(account: account)
         let status = SecItemDelete(query as CFDictionary)
         return status == errSecSuccess || status == errSecItemNotFound
     }
@@ -57,7 +85,7 @@ public enum IosSecurityBridge {
     public static func isBiometricAvailable() -> Bool {
         let ctx = LAContext()
         var err: NSError?
-        return ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &err)
+        return ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err)
     }
 
     public static func authenticateBiometric(reason: String, completion: @escaping (Bool) -> Void) {
@@ -70,7 +98,7 @@ public enum IosSecurityBridge {
     }
 }
 
-// MARK: - C-ABI Keychain hooks exported to Rust (`storage.rs` / `ios_ffi.rs`)
+// MARK: - C-ABI Keychain & Biometric hooks exported to Rust (`storage.rs` / `ios_ffi.rs`)
 
 @_cdecl("gpclient_swift_keychain_set")
 public func gpclient_swift_keychain_set(
@@ -98,12 +126,39 @@ public func gpclient_swift_keychain_delete(_ accountPtr: UnsafePointer<CChar>?) 
     return IosSecurityBridge.deleteSecret(account: account) ? 0 : -2
 }
 
+@_cdecl("gpclient_swift_biometric_available")
+public func gpclient_swift_biometric_available() -> Int32 {
+    return IosSecurityBridge.isBiometricAvailable() ? 1 : 0
+}
+
+@_cdecl("gpclient_swift_authenticate_biometric")
+public func gpclient_swift_authenticate_biometric(_ reasonPtr: UnsafePointer<CChar>?) -> Int32 {
+    let reason = reasonPtr.map { String(cString: $0) } ?? "Verify your identity."
+    let sem = DispatchSemaphore(value: 0)
+    let lock = NSLock()
+    var granted = false
+    let ctx = LAContext()
+    ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, _ in
+        lock.lock()
+        granted = ok
+        lock.unlock()
+        sem.signal()
+    }
+    if sem.wait(timeout: .now() + .seconds(60)) == .timedOut {
+        ctx.invalidate()
+        return 0
+    }
+    lock.lock()
+    defer { lock.unlock() }
+    return granted ? 1 : 0
+}
+
 @_cdecl("gpclient_swift_free_string")
 public func gpclient_swift_free_string(_ ptr: UnsafeMutablePointer<CChar>?) {
     if let ptr {
         let len = strlen(ptr)
         if len > 0 {
-            memset(ptr, 0, len)
+            _ = memset_s(ptr, len, 0, len)
         }
         free(ptr)
     }

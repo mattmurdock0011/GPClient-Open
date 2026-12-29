@@ -129,16 +129,29 @@ export async function createEncryptedBackupFile(
   return JSON.stringify(envelope, null, 2);
 }
 
+function sanitizeVaultList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((x): x is string => typeof x === "string")
+    .map((x) => x.trim())
+    .filter((x) => x.length > 0 && x.length <= 255)
+    .slice(0, 64);
+}
+
 export async function decryptBackupFile(
   rawText: string,
   passphrase: string
 ): Promise<SaveProfileInput[]> {
-  let envelope: Partial<EncryptedVaultEnvelope>;
+  let rawParsed: unknown;
   try {
-    envelope = JSON.parse(rawText) as Partial<EncryptedVaultEnvelope>;
+    rawParsed = JSON.parse(rawText);
   } catch {
     throw new Error("INVALID_FILE");
   }
+  if (!rawParsed || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
+    throw new Error("INVALID_FILE");
+  }
+  const envelope = rawParsed as Partial<EncryptedVaultEnvelope>;
 
   if (
     envelope.format !== "gpclient-backup" ||
@@ -151,13 +164,18 @@ export async function decryptBackupFile(
     throw new Error("INVALID_FILE");
   }
 
-  const iter =
-    typeof envelope.iter === "number" &&
-    Number.isSafeInteger(envelope.iter) &&
-    envelope.iter >= 50_000 &&
-    envelope.iter <= 1_000_000
-      ? envelope.iter
-      : 600_000;
+  let iter = 600_000;
+  if (envelope.iter !== undefined) {
+    if (
+      typeof envelope.iter !== "number" ||
+      !Number.isSafeInteger(envelope.iter) ||
+      envelope.iter < 50_000 ||
+      envelope.iter > 1_000_000
+    ) {
+      throw new Error("INVALID_FILE");
+    }
+    iter = envelope.iter;
+  }
 
   let saltBytes: Uint8Array<ArrayBuffer>;
   let ivBytes: Uint8Array<ArrayBuffer>;
@@ -169,7 +187,7 @@ export async function decryptBackupFile(
   } catch {
     throw new Error("INVALID_FILE");
   }
-  if (saltBytes.length < 16 || ivBytes.length !== 12 || ctBytes.length < 16) {
+  if (saltBytes.length < 16 || saltBytes.length > 64 || ivBytes.length !== 12 || ctBytes.length < 16) {
     throw new Error("INVALID_FILE");
   }
 
@@ -185,17 +203,26 @@ export async function decryptBackupFile(
     throw new Error("WRONG_PASSPHRASE");
   }
 
-  const payload = JSON.parse(new TextDecoder().decode(plainBytes)) as Partial<DecryptedBackupPayload>;
+  let decodedPayload: unknown;
+  try {
+    decodedPayload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(plainBytes));
+  } catch {
+    throw new Error("INVALID_FILE");
+  }
+  if (!decodedPayload || typeof decodedPayload !== "object" || Array.isArray(decodedPayload)) {
+    throw new Error("INVALID_FILE");
+  }
+  const payload = decodedPayload as Partial<DecryptedBackupPayload>;
   if (!Array.isArray(payload.profiles)) {
     throw new Error("INVALID_FILE");
   }
 
   return payload.profiles
-    .filter((p) => p && typeof p.server === "string" && p.server.trim().length > 0)
+    .filter((p): p is BackupProfileItem => Boolean(p && typeof p === "object" && typeof p.server === "string" && p.server.trim().length > 0))
     .slice(0, 256)
     .map((p) => ({
       id: null,
-      name: (p.name && p.name.trim()) || p.server.trim(),
+      name: (typeof p.name === "string" && p.name.trim()) || p.server.trim(),
       server: p.server.trim(),
       protocol: VALID_PROTOCOLS.includes(p.protocol) ? p.protocol : "gp",
       useDirectGateway: Boolean(p.useDirectGateway),
@@ -205,14 +232,8 @@ export async function decryptBackupFile(
       environment: typeof p.environment === "string" ? p.environment.trim().toLowerCase() : "",
       serverCertPin: typeof p.serverCertPin === "string" ? p.serverCertPin : "",
       notes: typeof p.notes === "string" ? p.notes : "",
-      customIncludeRoutes: Array.isArray(p.customIncludeRoutes)
-        ? p.customIncludeRoutes.filter((x): x is string => typeof x === "string")
-        : [],
-      customExcludeRoutes: Array.isArray(p.customExcludeRoutes)
-        ? p.customExcludeRoutes.filter((x): x is string => typeof x === "string")
-        : [],
-      customDns: Array.isArray(p.customDns)
-        ? p.customDns.filter((x): x is string => typeof x === "string")
-        : [],
+      customIncludeRoutes: sanitizeVaultList(p.customIncludeRoutes),
+      customExcludeRoutes: sanitizeVaultList(p.customExcludeRoutes),
+      customDns: sanitizeVaultList(p.customDns),
     }));
 }

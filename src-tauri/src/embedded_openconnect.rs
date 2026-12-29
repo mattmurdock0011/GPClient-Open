@@ -113,11 +113,14 @@ pub fn parse_gpoc_archive(raw: &[u8]) -> Result<Vec<BundleEntry<'_>>, String> {
             raw[offset + 3],
         ]) as usize;
         offset += 4;
-        if offset + data_len > raw.len() {
+        let end = offset
+            .checked_add(data_len)
+            .ok_or_else(|| format!("Length overflow for {name}."))?;
+        if end > raw.len() {
             return Err(format!("Truncated payload for {name}."));
         }
-        let data = &raw[offset..offset + data_len];
-        offset += data_len;
+        let data = &raw[offset..end];
+        offset = end;
 
         entries.push(BundleEntry { name, data });
     }
@@ -430,12 +433,14 @@ pub fn ensure_embedded_openconnect() -> Result<PathBuf, String> {
     Err(last_err)
 }
 
-/// Returns the already-extracted embedded `vpnc-script-win.js` path if present.
+/// Returns the already-extracted embedded `vpnc-script-win.js` path only if the runtime
+/// directory passes authoritative SHA-256 verification (prevents tampered script execution).
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub fn existing_embedded_vpnc_script() -> Option<String> {
+    let authoritative = AUTHORITATIVE_MANIFEST.as_ref().ok()?;
     for dir in candidate_runtime_dirs() {
         let script = dir.join("vpnc-script-win.js");
-        if script.is_file() {
+        if script.is_file() && verify_dir_against_authoritative(&dir, authoritative) {
             return Some(script.to_string_lossy().to_string());
         }
     }

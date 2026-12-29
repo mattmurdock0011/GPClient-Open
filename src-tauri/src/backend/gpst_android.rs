@@ -24,7 +24,7 @@ use crate::backend::cstp_proto::{
     self, CstpAuthStep, CstpTunnelConfig, CSTP_MAGIC, CSTP_PKT_DATA, CSTP_PKT_DISCONNECT,
     CSTP_PKT_DPD_REQ, CSTP_PKT_DPD_RESP, CSTP_PKT_KEEPALIVE,
 };
-use crate::backend::esp_proto::{EspParams, EspSession};
+use crate::backend::esp_proto::EspSession;
 use crate::backend::f5_proto::{self, F5LoginOutcome};
 use crate::backend::fortinet_proto::{
     self, FortiAuthStep, LCP_CONF_ACK, LCP_CONF_NAK, LCP_CONF_REJ, LCP_CONF_REQ, LCP_ECHO_REPLY,
@@ -241,7 +241,7 @@ impl AndroidVpnBackend {
 
     fn fail_with(&self, message: String) {
         let (cancelled, snap) = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             let cancelled = rt.stop_flag.load(Ordering::SeqCst);
             rt.active = false;
             rt.sms_tx = None;
@@ -257,6 +257,13 @@ impl AndroidVpnBackend {
             rt.status.rx_bps = 0;
             rt.status.tx_bps = 0;
             rt.status.latency_ms = None;
+            rt.status.gateway_ip.clear();
+            rt.status.mtu = None;
+            rt.status.dns_servers.clear();
+            rt.status.include_routes.clear();
+            rt.status.exclude_routes.clear();
+            rt.status.session_expires_at = None;
+            rt.status.session_expires_at_epoch_ms = None;
             if cancelled {
                 rt.status.state = VpnState::Disconnected;
                 rt.status.message = "".to_string();
@@ -318,22 +325,23 @@ impl AndroidVpnBackend {
     }
 
     fn wait_for_sms(&self, prompt: &str) -> Option<String> {
-        let auto_totp = {
-            let rt = self.runtime.lock().unwrap();
+        // Release runtime mutex before reading KeyStore-backed TOTP secret from disk/JNI.
+        let pid_opt = {
+            let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             let recent = rt
                 .last_auto_totp_at
                 .map(|t| t.elapsed() < Duration::from_secs(25))
                 .unwrap_or(false);
             if !recent {
-                rt.status
-                    .active_profile_id
-                    .as_deref()
-                    .and_then(|pid| self.storage.get_totp_secret(pid))
-                    .and_then(|sec| crate::totp::generate_totp_now(&sec).ok())
+                rt.status.active_profile_id.clone()
             } else {
                 None
             }
         };
+        let auto_totp = pid_opt
+            .as_deref()
+            .and_then(|pid| self.storage.get_totp_secret(pid).map(Zeroizing::new))
+            .and_then(|sec| crate::totp::generate_totp_now(&sec).ok());
         if let Some(code) = auto_totp {
             self.runtime.lock().unwrap().last_auto_totp_at = Some(Instant::now());
             self.emit_log(
@@ -811,8 +819,21 @@ impl AndroidVpnBackend {
                             let _ = self.storage.set_portal_cookie(&profile.id, c);
                         }
 
-                    let chosen = if settings.gateway_selection == "manual" && policy.gateways.len() > 1 {
-                        match self.wait_for_gateway(&policy.gateways, "Select a GlobalProtect gateway to connect.") {
+                    let safe_gateways: Vec<GatewayOption> = policy
+                        .gateways
+                        .iter()
+                        .filter(|g| crate::models::is_safe_gateway_host(&g.host))
+                        .cloned()
+                        .collect();
+                    if safe_gateways.is_empty() {
+                        self.fail_with(
+                            "Portal did not return any valid gateway hostnames.".to_string(),
+                        );
+                        return;
+                    }
+
+                    let chosen = if settings.gateway_selection == "manual" && safe_gateways.len() > 1 {
+                        match self.wait_for_gateway(&safe_gateways, "Select a GlobalProtect gateway to connect.") {
                             Some(g) => g,
                             None => {
                                 self.fail_with("Connection cancelled.".to_string());
@@ -820,14 +841,21 @@ impl AndroidVpnBackend {
                             }
                         }
                     } else {
-                        pick_fastest_gateway(&policy.gateways, proxy_opt.is_some())
+                        pick_fastest_gateway(&safe_gateways, proxy_opt.is_some())
                     };
 
-                    let gw_pin_opt = if extract_bare_host_android(&chosen.host)
-                        .eq_ignore_ascii_case(&extract_bare_host_android(&profile.server))
-                    {
+                    let same_host = extract_bare_host_android(&chosen.host)
+                        .eq_ignore_ascii_case(&extract_bare_host_android(&profile.server));
+                    let gw_pin_opt = if same_host {
                         pin_opt
                     } else {
+                        if pin_opt.is_some() && settings.ignore_cert_errors {
+                            self.fail_with(
+                                "Gateway host differs from pinned portal host while Ignore Certificate Errors is enabled; refusing unpinned downgrade."
+                                    .to_string(),
+                            );
+                            return;
+                        }
                         None
                     };
                     let gw_client = match gp_auth::build_http_client_pinned_with_proxy(
@@ -994,12 +1022,14 @@ impl AndroidVpnBackend {
             && (576..=1500).contains(&custom_mtu) {
                 tunnel_cfg.mtu = custom_mtu;
             }
+        let proxy_active = !settings.proxy_url.trim().is_empty();
         apply_profile_custom_network(
             &mut tunnel_cfg.include_routes,
             &mut tunnel_cfg.exclude_routes,
             &mut tunnel_cfg.dns_servers,
             &profile,
             settings.allow_lan && !settings.android_kill_switch,
+            proxy_active,
         );
 
         self.emit_log(
@@ -1086,7 +1116,8 @@ impl AndroidVpnBackend {
             rt.status.include_routes = tunnel_cfg.include_routes.clone();
             rt.status.exclude_routes = tunnel_cfg.exclude_routes.clone();
             if let Some(secs) = tunnel_cfg.session_lifetime_secs {
-                let exp_ms = Utc::now().timestamp_millis() + (secs as i64) * 1000;
+                let clamped = secs.min(365 * 86_400) as i64;
+                let exp_ms = Utc::now().timestamp_millis().saturating_add(clamped.saturating_mul(1000));
                 rt.status.session_expires_at_epoch_ms = Some(exp_ms);
                 if let Some(dt) = chrono::DateTime::from_timestamp_millis(exp_ms) {
                     rt.status.session_expires_at =
@@ -1178,6 +1209,12 @@ impl AndroidVpnBackend {
         let mut esp_blocked = force_tcp || has_proxy;
         let mut total_rx: u64 = 0;
         let mut total_tx: u64 = 0;
+        // Persist a single EspSession (monotonic out_seq + anti-replay window) across roaming
+        // retries for the lifetime of the SA so pre-roam packets cannot be replayed.
+        let mut persistent_esp: Option<EspSession> = cfg
+            .ipsec
+            .as_ref()
+            .and_then(|ipsec| EspSession::new(ipsec.clone()).ok());
         let latency_atomic =
             spawn_android_latency_probe(gateway.host.clone(), has_proxy, stop_flag.clone());
 
@@ -1185,11 +1222,11 @@ impl AndroidVpnBackend {
             ROAM_REQUESTED.store(false, Ordering::SeqCst);
 
             let outcome = if !esp_blocked {
-                if let Some(ipsec) = cfg.ipsec.as_ref() {
+                if let Some(esp_session) = persistent_esp.as_mut() {
                     match self.run_esp_udp_once(
                         gateway,
                         cfg,
-                        ipsec,
+                        esp_session,
                         tun_fd,
                         stop_flag.clone(),
                         attempt > 0,
@@ -1323,7 +1360,7 @@ impl AndroidVpnBackend {
         &self,
         gateway: &GatewayOption,
         cfg: &GatewayTunnelConfig,
-        ipsec: &EspParams,
+        esp: &mut EspSession,
         tun_fd: i32,
         stop_flag: Arc<AtomicBool>,
         is_reconnect: bool,
@@ -1331,18 +1368,18 @@ impl AndroidVpnBackend {
         total_tx: &mut u64,
         latency_atomic: &Arc<AtomicI32>,
     ) -> Result<GpstExitReason, String> {
-        let bare_host = ipsec
+        let udp_port = esp.params().udp_port;
+        let host_src = esp
+            .params()
             .gw_address
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or(gateway.host.as_str())
-            .trim()
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .trim_end_matches('/');
-        let host_only = bare_host.rsplit_once(':').map(|(h, _)| h).unwrap_or(bare_host);
+            .unwrap_or(gateway.host.as_str());
+        let Some((host_only, _)) = crate::models::parse_host_port(host_src, udp_port) else {
+            return Ok(GpstExitReason::EspFallbackToTls);
+        };
 
-        let Ok(mut addrs) = (host_only, ipsec.udp_port).to_socket_addrs() else {
+        let Ok(mut addrs) = (host_only.as_str(), udp_port).to_socket_addrs() else {
             return Ok(GpstExitReason::EspFallbackToTls);
         };
         let Some(addr) = addrs.next() else {
@@ -1358,11 +1395,6 @@ impl AndroidVpnBackend {
         }
         let _ = udp.set_read_timeout(Some(Duration::from_millis(150)));
         let _ = udp.set_write_timeout(Some(Duration::from_secs(5)));
-
-        let mut esp = match EspSession::new(ipsec.clone()) {
-            Ok(s) => s,
-            Err(_) => return Ok(GpstExitReason::EspFallbackToTls),
-        };
 
         // Send initial ESP probe and verify gateway replies within 2.5s (otherwise fall back to TLS)
         let probe_pkt = match esp.build_keepalive_packet() {
@@ -1407,7 +1439,7 @@ impl AndroidVpnBackend {
             if is_reconnect {
                 format!("[GPClient Open] Android ESP (UDP) tunnel restored on new network ({})", cfg.ip_address)
             } else {
-                format!("[GPClient Open] Android ESP (UDP/{}) tunnel active ({})", ipsec.udp_port, cfg.ip_address)
+                format!("[GPClient Open] Android ESP (UDP/{udp_port}) tunnel active ({})", cfg.ip_address)
             },
         );
         self.emit_state(snap);
@@ -1424,26 +1456,27 @@ impl AndroidVpnBackend {
                 return Ok(GpstExitReason::RoamReconnect);
             }
 
-            loop {
+            let mut burst = 0usize;
+            while burst < 48 && !stop_flag.load(Ordering::SeqCst) {
                 let n = unsafe {
                     libc::read(tun_fd, tun_buf.as_mut_ptr() as *mut libc::c_void, tun_buf.len())
                 };
                 if n > 0 {
+                    burst += 1;
                     let pkt_len = n as usize;
-                    if pkt_len >= 20 && (tun_buf[0] >> 4) == 4
-                        && let Ok(wire) = esp.encrypt_ipv4(&tun_buf[..pkt_len]) {
-                            let _ = udp.send(&wire);
-                            *total_tx = total_tx.saturating_add(pkt_len as u64);
-                        }
+                    if pkt_len >= 20 && (tun_buf[0] >> 4) == 4 {
+                        let wire = esp.encrypt_ipv4(&tun_buf[..pkt_len])?;
+                        let _ = udp.send(&wire);
+                        *total_tx = total_tx.saturating_add(pkt_len as u64);
+                    }
                 } else {
                     break;
                 }
             }
 
             if last_dpd.elapsed() >= Duration::from_secs(15) {
-                if let Ok(ka) = esp.build_keepalive_packet() {
-                    let _ = udp.send(&ka);
-                }
+                let ka = esp.build_keepalive_packet()?;
+                let _ = udp.send(&ka);
                 last_dpd = Instant::now();
             }
 
@@ -1938,6 +1971,7 @@ X-CSTP-Address-Type: IPv4\r\n\r\n",
             &mut cstp_cfg.dns_servers,
             &profile,
             settings.allow_lan && !settings.android_kill_switch,
+            !settings.proxy_url.trim().is_empty(),
         );
 
         let tun_fd = match jni_establish_vpn_tunnel(
@@ -2144,11 +2178,20 @@ X-CSTP-Address-Type: IPv4\r\n\r\n",
             if p.is_empty() { None } else { Some(p) }
         };
         let identity = GpClientIdentity::from_settings(&settings);
-        let client = match gp_auth::build_http_client_pinned_with_proxy(
-            &identity,
+        let forti_tls_cfg = match gp_auth::build_android_rustls_config_pinned(
             settings.ignore_cert_errors,
             pin_opt,
-            Some(settings.proxy_url.as_str()),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                self.fail_with(e);
+                return;
+            }
+        };
+        let client = match build_android_no_redirect_http_client(
+            forti_tls_cfg,
+            &identity.user_agent,
+            &settings.proxy_url,
         ) {
             Ok(c) => c,
             Err(e) => {
@@ -2299,6 +2342,7 @@ X-CSTP-Address-Type: IPv4\r\n\r\n",
             &mut forti_cfg.dns_servers,
             &profile,
             settings.allow_lan && !settings.android_kill_switch,
+            !settings.proxy_url.trim().is_empty(),
         );
 
         let (host_only, port) = match host_port.rsplit_once(':') {
@@ -2340,11 +2384,10 @@ X-CSTP-Address-Type: IPv4\r\n\r\n",
         };
         let mut tls = StreamOwned::new(conn, tcp);
 
-        let clean_host = gp_auth::sanitize_http_header_token(host_only);
         let clean_svpn = Zeroizing::new(gp_auth::sanitize_http_header_token(&svpn_cookie));
         let ppp_req = Zeroizing::new(format!(
-            "GET /remote/fortisslvpn_ppp HTTP/1.1\r\n\
-Host: {clean_host}\r\n\
+            "GET /remote/sslvpn-tunnel HTTP/1.1\r\n\
+Host: sslvpn\r\n\
 Cookie: SVPNCOOKIE={}\r\n\
 User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
             clean_svpn.as_str()
@@ -2444,8 +2487,12 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
             }
         }
 
-        if assigned_ip == Ipv4Addr::UNSPECIFIED {
-            self.fail_with("FortiGate IPCP did not assign a VPN IPv4 address.".to_string());
+        if stop_flag.load(Ordering::SeqCst) {
+            self.fail_with("Connection cancelled.".to_string());
+            return;
+        }
+        if !lcp_up || !ipcp_up || assigned_ip == Ipv4Addr::UNSPECIFIED {
+            self.fail_with("FortiGate PPP/IPCP negotiation failed or timed out.".to_string());
             return;
         }
         let ip_str = assigned_ip.to_string();
@@ -2937,7 +2984,7 @@ Cookie: {}\r\n\r\n",
                     if read_exact_interruptible(&mut tls, &mut ift_hdr[1..], &stop_flag).is_err() {
                         break;
                     }
-                    let Some((_, msg_type, plen, _)) = pulse_proto::decode_ift_header(&ift_hdr) else {
+                    let Some((vendor_id, msg_type, plen, _)) = pulse_proto::decode_ift_header(&ift_hdr) else {
                         break;
                     };
                     if plen > 0
@@ -2945,7 +2992,7 @@ Cookie: {}\r\n\r\n",
                     {
                         break;
                     }
-                    if msg_type == IFT_TYPE_CONFIG || plen > 0 {
+                    if vendor_id == IFT_VENDOR_JUNIPER && msg_type == IFT_TYPE_CONFIG && plen > 0 {
                         let parsed = pulse_proto::parse_pulse_config_payload(&ift_buf[..plen]);
                         if !parsed.ip_address.is_empty() {
                             pulse_cfg = parsed;
@@ -2976,6 +3023,7 @@ Cookie: {}\r\n\r\n",
             &mut pulse_cfg.dns_servers,
             &profile,
             settings.allow_lan && !settings.android_kill_switch,
+            !settings.proxy_url.trim().is_empty(),
         );
 
         let tun_fd = match jni_establish_vpn_tunnel(
@@ -3093,7 +3141,7 @@ Cookie: {}\r\n\r\n",
                         }
                         break;
                     }
-                    let Some((_, msg_type, plen, _)) = pulse_proto::decode_ift_header(&ift_hdr) else {
+                    let Some((vendor_id, msg_type, plen, _)) = pulse_proto::decode_ift_header(&ift_hdr) else {
                         err_msg = Some("Pulse IF-T framing desynced.".to_string());
                         break;
                     };
@@ -3104,7 +3152,11 @@ Cookie: {}\r\n\r\n",
                             }
                             break;
                         }
-                        if msg_type == IFT_TYPE_IP_PACKET && (ift_buf[0] >> 4) == 4 {
+                        if vendor_id == IFT_VENDOR_JUNIPER
+                            && msg_type == IFT_TYPE_IP_PACKET
+                            && plen >= 20
+                            && (ift_buf[0] >> 4) == 4
+                        {
                             total_rx = total_rx.saturating_add(plen as u64);
                             unsafe {
                                 libc::write(tun_fd, ift_buf.as_ptr() as *const libc::c_void, plen);
@@ -3461,6 +3513,7 @@ Cookie: {}\r\n\r\n",
             &mut nc_cfg.dns_servers,
             &profile,
             settings.allow_lan && !settings.android_kill_switch,
+            !settings.proxy_url.trim().is_empty(),
         );
 
         let tun_fd = match jni_establish_vpn_tunnel(
@@ -3871,6 +3924,7 @@ Cookie: {}\r\n\r\n",
             &mut f5_prof.dns_servers,
             &profile,
             settings.allow_lan && !settings.android_kill_switch,
+            !settings.proxy_url.trim().is_empty(),
         );
 
         let proxy_opt = {
@@ -4029,8 +4083,12 @@ Cookie: {}\r\n\r\n",
             }
         }
 
-        if assigned_ip == Ipv4Addr::UNSPECIFIED {
-            self.fail_with("F5 BIG-IP IPCP did not assign a VPN IPv4 address.".to_string());
+        if stop_flag.load(Ordering::SeqCst) {
+            self.fail_with("Connection cancelled.".to_string());
+            return;
+        }
+        if !lcp_up || !ipcp_up || assigned_ip == Ipv4Addr::UNSPECIFIED {
+            self.fail_with("F5 BIG-IP PPP/IPCP negotiation failed or timed out.".to_string());
             return;
         }
         let ip_str = assigned_ip.to_string();
@@ -4443,6 +4501,7 @@ Cookie: {}\r\n\r\n",
             &mut arr_cfg.dns_servers,
             &profile,
             settings.allow_lan && !settings.android_kill_switch,
+            !settings.proxy_url.trim().is_empty(),
         );
 
         let proxy_opt = {
@@ -4789,7 +4848,10 @@ impl VpnBackend for Arc<AndroidVpnBackend> {
             return Err("SAML session cookie cannot be empty.".to_string());
         }
         let (tx_opt, snap) = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if rt.status.state != VpnState::WaitingForSaml {
+                return Ok(());
+            }
             rt.status.state = VpnState::Connecting;
             rt.status.message = "Verifying SAML session...".to_string();
             rt.status.pending_saml_url = None;
@@ -4804,9 +4866,11 @@ impl VpnBackend for Arc<AndroidVpnBackend> {
 
     fn cancel_saml(&self) {
         let (tx_opt, snap_opt) = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(tx) = rt.saml_tx.take() {
-                rt.active = false;
+                // Signal stop_flag so the woken worker exits cleanly as Disconnected (not Error)
+                // and cannot overwrite a newly started session.
+                rt.stop_flag.store(true, Ordering::SeqCst);
                 rt.status.state = VpnState::Disconnected;
                 rt.status.pending_saml_url = None;
                 rt.status.message = "SAML / SSO login was cancelled.".to_string();
@@ -4830,7 +4894,10 @@ impl VpnBackend for Arc<AndroidVpnBackend> {
             return Err("Gateway name cannot be empty.".to_string());
         }
         let (tx_opt, snap) = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if rt.status.state != VpnState::WaitingForGatewaySelection {
+                return Ok(());
+            }
             rt.status.state = VpnState::Connecting;
             rt.status.message = format!("Connecting to gateway {trimmed}...");
             rt.status.pending_gateways.clear();
@@ -4939,18 +5006,7 @@ fn read_exact_interruptible<R: Read>(
 }
 
 fn extract_bare_host_android(server: &str) -> String {
-    let bare = server
-        .trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_end_matches('/');
-    bare.split('/')
-        .next()
-        .unwrap_or(bare)
-        .rsplit_once(':')
-        .map(|(h, _)| h)
-        .unwrap_or(bare)
-        .to_string()
+    crate::models::extract_bare_host_common(server)
 }
 
 fn pick_fastest_gateway(gateways: &[GatewayOption], skip_direct_probe: bool) -> GatewayOption {
@@ -4968,10 +5024,11 @@ fn pick_fastest_gateway(gateways: &[GatewayOption], skip_direct_probe: bool) -> 
     let mut best = candidates[0];
     let mut best_rtt = Duration::from_secs(10);
     for gw in candidates {
-        if let Some(addr) = (gw.host.as_str(), 443)
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut it| it.next())
+        if let Some((host, port)) = crate::models::parse_host_port(&gw.host, 443)
+            && let Some(addr) = (host.as_str(), port)
+                .to_socket_addrs()
+                .ok()
+                .and_then(|mut it| it.next())
         {
             let start = Instant::now();
             if TcpStream::connect_timeout(&addr, Duration::from_millis(650)).is_ok() {
@@ -5002,9 +5059,12 @@ fn normalize_valid_cidr(raw: &str) -> Option<String> {
     Some(format!("{ip}/{prefix}"))
 }
 
-fn resolve_route_entry_android(raw: &str) -> Vec<String> {
+fn resolve_route_entry_android(raw: &str, skip_local_dns: bool) -> Vec<String> {
     if let Some(cidr) = normalize_valid_cidr(raw) {
         return vec![cidr];
+    }
+    if skip_local_dns {
+        return Vec::new();
     }
     let mut trimmed = raw.trim();
     let lower_prefix = trimmed.to_ascii_lowercase();
@@ -5056,10 +5116,11 @@ fn apply_profile_custom_network(
     dns_servers: &mut Vec<String>,
     profile: &VpnProfile,
     allow_lan: bool,
+    proxy_active: bool,
 ) {
     let mut custom_inc: Vec<String> = Vec::new();
     for raw in &profile.custom_include_routes {
-        for cidr in resolve_route_entry_android(raw) {
+        for cidr in resolve_route_entry_android(raw, proxy_active) {
             if !custom_inc.contains(&cidr) {
                 custom_inc.push(cidr);
             }
@@ -5070,7 +5131,7 @@ fn apply_profile_custom_network(
     }
 
     for raw in &profile.custom_exclude_routes {
-        for exc in resolve_route_entry_android(raw) {
+        for exc in resolve_route_entry_android(raw, proxy_active) {
             if !exclude_routes.contains(&exc) {
                 exclude_routes.push(exc);
             }
@@ -5588,7 +5649,7 @@ pub fn jni_update_tile_state(state_code: i32, subtitle: &str) {
 }
 
 /// Launches the embedded FLAG_SECURE Android SAML WebView Activity (`SamlAuthActivity`).
-pub fn jni_launch_saml_auth(login_url: &str) -> bool {
+pub fn jni_launch_saml_auth(login_url: &str, expected_host: &str) -> bool {
     if !login_url.trim().to_ascii_lowercase().starts_with("https://") {
         return false;
     }
@@ -5603,17 +5664,25 @@ pub fn jni_launch_saml_auth(login_url: &str) -> bool {
     let launched = (|| -> Option<bool> {
         let cls = jni_load_bridge_class(&mut env, &context_obj, "org.gpclientopen.desktop.VpnBridge")?;
         let j_url = env.new_string(login_url.trim()).ok()?;
+        let j_host = env.new_string(expected_host.trim()).ok()?;
         env.call_static_method(
             cls,
             "launchSamlAuth",
-            "(Landroid/content/Context;Ljava/lang/String;)Z",
-            &[JValue::Object(&context_obj), JValue::Object(&j_url)],
+            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Z",
+            &[
+                JValue::Object(&context_obj),
+                JValue::Object(&j_url),
+                JValue::Object(&j_host),
+            ],
         )
         .ok()?
         .z()
         .ok()
     })()
-    .unwrap_or(false);
+    .unwrap_or_else(|| {
+        let _ = env.exception_clear();
+        false
+    });
     let _ = &context_obj;
     launched
 }
@@ -5626,37 +5695,44 @@ pub extern "system" fn Java_org_gpclientopen_desktop_VpnBridge_nativeOnSamlCallb
     payload: JString<'_>,
     username: JString<'_>,
 ) {
-    let raw = env
-        .get_string(&payload)
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let user_raw = env
-        .get_string(&username)
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-
-    let (cookie, parsed_user) = if trimmed.to_ascii_lowercase().starts_with("globalprotectcallback:") {
-        if let Some((u, c)) = gp_auth::parse_saml_callback_url(trimmed) {
-            (c, u)
-        } else {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let raw = Zeroizing::new(
+            env.get_string(&payload)
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        );
+        let user_raw = env
+            .get_string(&username)
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
             return;
         }
-    } else {
-        let u = if user_raw.trim().is_empty() {
-            None
-        } else {
-            Some(user_raw.trim().to_string())
-        };
-        (trimmed.to_string(), u)
-    };
 
-    let handle_opt = SMS_OTP_APP_HANDLE.lock().unwrap().clone();
-    if let Some(app_handle) = handle_opt
-        && let Some(st) = app_handle.try_state::<crate::commands::AppState>() {
+        let (cookie, parsed_user) =
+            if trimmed.to_ascii_lowercase().starts_with("globalprotectcallback:") {
+                if let Some((u, c)) = gp_auth::parse_saml_callback_url(trimmed) {
+                    (Zeroizing::new(c), u)
+                } else {
+                    return;
+                }
+            } else {
+                let u = if user_raw.trim().is_empty() {
+                    None
+                } else {
+                    Some(user_raw.trim().to_string())
+                };
+                (Zeroizing::new(trimmed.to_string()), u)
+            };
+
+        let handle_opt = SMS_OTP_APP_HANDLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(app_handle) = handle_opt
+            && let Some(st) = app_handle.try_state::<crate::commands::AppState>()
+        {
             st.backend.emit_external_log(
                 "INFO",
                 "[GPClient Open] Captured SAML SSO session token from embedded Android WebView."
@@ -5664,6 +5740,7 @@ pub extern "system" fn Java_org_gpclientopen_desktop_VpnBridge_nativeOnSamlCallb
             );
             let _ = st.backend.submit_saml(&cookie, parsed_user.as_deref());
         }
+    }));
 }
 
 /// JNI callback invoked by `SamlAuthActivity.onDestroy()` when the user cancels SSO without completing it.
@@ -5672,12 +5749,17 @@ pub extern "system" fn Java_org_gpclientopen_desktop_VpnBridge_nativeOnSamlCance
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) {
-    let handle_opt = SMS_OTP_APP_HANDLE.lock().unwrap().clone();
-    if let Some(app_handle) = handle_opt
-        && let Some(st) = app_handle.try_state::<crate::commands::AppState>()
-    {
-        st.backend.cancel_saml();
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let handle_opt = SMS_OTP_APP_HANDLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(app_handle) = handle_opt
+            && let Some(st) = app_handle.try_state::<crate::commands::AppState>()
+        {
+            st.backend.cancel_saml();
+        }
+    }));
 }
 
 /// Called from Android Notification "Disconnect" button, Quick Settings Tile, or VpnService.onRevoke().
@@ -5686,11 +5768,17 @@ pub extern "system" fn Java_org_gpclientopen_desktop_VpnBridge_nativeRequestDisc
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) {
-    let handle_opt = SMS_OTP_APP_HANDLE.lock().unwrap().clone();
-    if let Some(app_handle) = handle_opt
-        && let Some(st) = app_handle.try_state::<crate::commands::AppState>() {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let handle_opt = SMS_OTP_APP_HANDLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(app_handle) = handle_opt
+            && let Some(st) = app_handle.try_state::<crate::commands::AppState>()
+        {
             let _ = st.backend.disconnect();
         }
+    }));
 }
 
 /// Called when the user taps the Android Quick Settings Tile while disconnected.
@@ -5699,10 +5787,15 @@ pub extern "system" fn Java_org_gpclientopen_desktop_VpnBridge_nativeRequestQuic
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) {
-    let handle_opt = SMS_OTP_APP_HANDLE.lock().unwrap().clone();
-    if let Some(app_handle) = handle_opt {
-        let _ = app_handle.emit("vpn://quick-connect", true);
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let handle_opt = SMS_OTP_APP_HANDLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(app_handle) = handle_opt {
+            let _ = app_handle.emit("vpn://quick-connect", true);
+        }
+    }));
 }
 
 /// Called by Android ConnectivityManager.NetworkCallback on Wi-Fi <-> Cellular transitions.
@@ -5713,30 +5806,39 @@ pub extern "system" fn Java_org_gpclientopen_desktop_VpnBridge_nativeOnNetworkCh
     is_available: jni::sys::jboolean,
     transport: JString<'_>,
 ) {
-    let online = is_available != 0;
-    NETWORK_ONLINE.store(online, Ordering::SeqCst);
-    let transport_name = env
-        .get_string(&transport)
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "Network".to_string());
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let online = is_available != 0;
+        NETWORK_ONLINE.store(online, Ordering::SeqCst);
+        let transport_name = env
+            .get_string(&transport)
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "Network".to_string());
 
-    let handle_opt = SMS_OTP_APP_HANDLE.lock().unwrap().clone();
-    if online {
-        ROAM_REQUESTED.store(true, Ordering::SeqCst);
-        if let Some(app_handle) = handle_opt
-            && let Some(st) = app_handle.try_state::<crate::commands::AppState>() {
+        let handle_opt = SMS_OTP_APP_HANDLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if online {
+            ROAM_REQUESTED.store(true, Ordering::SeqCst);
+            if let Some(app_handle) = handle_opt
+                && let Some(st) = app_handle.try_state::<crate::commands::AppState>()
+            {
                 st.backend.emit_external_log(
                     "INFO",
-                    format!("[GPClient Open] Physical network changed ({transport_name}); recovering tunnel..."),
+                    format!(
+                        "[GPClient Open] Physical network changed ({transport_name}); recovering tunnel..."
+                    ),
                 );
             }
-    } else if let Some(app_handle) = handle_opt
-        && let Some(st) = app_handle.try_state::<crate::commands::AppState>() {
+        } else if let Some(app_handle) = handle_opt
+            && let Some(st) = app_handle.try_state::<crate::commands::AppState>()
+        {
             st.backend.emit_external_log(
                 "WARN",
                 "[GPClient Open] Network lost; waiting for connectivity...".to_string(),
             );
         }
+    }));
 }
 
 /// Starts Google Play Services SMS User Consent listener via `SmsConsentBridge.startListening(Context)`.
@@ -5830,35 +5932,39 @@ pub extern "system" fn Java_org_gpclientopen_desktop_SmsConsentBridge_nativeOnSm
     _class: JClass<'_>,
     message: JString<'_>,
 ) {
-    SMS_CONSENT_ACTIVE.store(false, Ordering::SeqCst);
-    let Ok(sms_text) = env.get_string(&message).map(|s| s.to_string_lossy().into_owned()) else {
-        return;
-    };
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        SMS_CONSENT_ACTIVE.store(false, Ordering::SeqCst);
+        let Ok(sms_text) = env.get_string(&message).map(|s| s.to_string_lossy().into_owned()) else {
+            return;
+        };
 
-    let handle_opt = SMS_OTP_APP_HANDLE.lock().unwrap().clone();
-    let Some(app_handle) = handle_opt else {
-        return;
-    };
+        let handle_opt = SMS_OTP_APP_HANDLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(app_handle) = handle_opt else {
+            return;
+        };
 
-    match gp_auth::extract_otp_from_sms(&sms_text) {
-        Some(code) => {
-            if let Some(st) = app_handle.try_state::<crate::commands::AppState>() {
-                st.backend.emit_external_log(
-                    "INFO",
-                    "[GPClient Open] SMS OTP captured and pre-filled."
-                        .to_string(),
-                );
+        match gp_auth::extract_otp_from_sms(&sms_text) {
+            Some(code) => {
+                if let Some(st) = app_handle.try_state::<crate::commands::AppState>() {
+                    st.backend.emit_external_log(
+                        "INFO",
+                        "[GPClient Open] SMS OTP captured and pre-filled.".to_string(),
+                    );
+                }
+                let _ = app_handle.emit("vpn://sms-otp", code);
             }
-            let _ = app_handle.emit("vpn://sms-otp", code);
-        }
-        None => {
-            if let Some(st) = app_handle.try_state::<crate::commands::AppState>() {
-                st.backend.emit_external_log(
-                    "WARN",
-                    "[GPClient Open] Could not parse OTP code from approved SMS; please enter it manually."
-                        .to_string(),
-                );
+            None => {
+                if let Some(st) = app_handle.try_state::<crate::commands::AppState>() {
+                    st.backend.emit_external_log(
+                        "WARN",
+                        "[GPClient Open] Could not parse OTP code from approved SMS; please enter it manually."
+                            .to_string(),
+                    );
+                }
             }
         }
-    }
+    }));
 }

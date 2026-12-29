@@ -22,7 +22,13 @@ static SCRUB_COOKIE_HEADER_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 });
 static SCRUB_SECRET_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(authcookie|portal-userauthcookie|portal-prelogonuserauthcookie|prelogin-cookie|SVPNCOOKIE|DSID|MRHSession|AN_global_var_cookie|an_session|webvpn|inputStr|password|passcode|credential|secret)\s*([=:])\s*([^\s&;\r\n]+)",
+        r#"(?i)([\"']?(?:authcookie|portal-userauthcookie|portal-prelogonuserauthcookie|prelogin-cookie|persistent-cookie|SVPNCOOKIE|DSID|MRHSession|AN_global_var_cookie|an_session|webvpn|inputStr|password|passwd|passcode|credential|secret|token|ekey|akey)[\"']?)\s*([=:])\s*([\"']?)([^\s&;\"'\r\n]+)"#,
+    )
+    .unwrap()
+});
+static SCRUB_XML_SECRET_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?is)<(portal-userauthcookie|portal-prelogonuserauthcookie|prelogin-cookie|authcookie|ekey|akey|passwd|password|inputStr)>([^<]+)</(portal-userauthcookie|portal-prelogonuserauthcookie|prelogin-cookie|authcookie|ekey|akey|passwd|password|inputStr)>",
     )
     .unwrap()
 });
@@ -37,13 +43,14 @@ pub fn run_network_diagnostics(
     proxy_url: Option<&str>,
 ) -> NetworkDiagnosticsResult {
     let checked_at = Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string();
-    let gateway_host = extract_bare_host(active_server);
+    let (gateway_host, gateway_port) = crate::models::parse_host_port(active_server, 443)
+        .unwrap_or_else(|| (String::new(), 443));
 
     let (dns_resolve_ok, gateway_tcp_ms) = if !gateway_host.is_empty() {
         let start = Instant::now();
         match gp_auth::connect_tcp_stream(
             &gateway_host,
-            443,
+            gateway_port,
             proxy_url,
             Duration::from_millis(2000),
         ) {
@@ -100,21 +107,6 @@ fn probe_public_ip(identity: &GpClientIdentity, url: &str, proxy_url: Option<&st
         return None;
     }
     Some(trimmed.to_string())
-}
-
-fn extract_bare_host(server: &str) -> String {
-    let bare = server
-        .trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_end_matches('/');
-    bare.split('/')
-        .next()
-        .unwrap_or(bare)
-        .rsplit_once(':')
-        .map(|(h, _)| h)
-        .unwrap_or(bare)
-        .to_string()
 }
 
 fn detect_system_dns_servers() -> Vec<String> {
@@ -196,9 +188,10 @@ pub fn scrub_sensitive_line(line: &str) -> String {
     let pass0 = SCRUB_AUTH_HEADER_REGEX.replace_all(line, "$1: [REDACTED]");
     let pass1 = SCRUB_BEARER_TOKEN_REGEX.replace_all(&pass0, "$1 [REDACTED]");
     let pass2 = SCRUB_COOKIE_HEADER_REGEX.replace_all(&pass1, "$1: [REDACTED]");
-    let pass3 = SCRUB_SECRET_REGEX.replace_all(&pass2, "$1$2[REDACTED]");
+    let pass3 = SCRUB_SECRET_REGEX.replace_all(&pass2, "$1$2$3[REDACTED]");
+    let pass4 = SCRUB_XML_SECRET_REGEX.replace_all(&pass3, "<$1>[REDACTED]</$3>");
     SCRUB_URL_CREDS_REGEX
-        .replace_all(&pass3, "$1[REDACTED]@")
+        .replace_all(&pass4, "$1[REDACTED]@")
         .into_owned()
 }
 

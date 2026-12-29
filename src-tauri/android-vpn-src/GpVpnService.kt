@@ -151,10 +151,13 @@ class GpVpnService : VpnService() {
                     // Strict leak protection: route all IPv4 and sink all IPv6 inside TUN (no bypass/excludes)
                     builder.addRoute("0.0.0.0", 0)
                 } else {
-                    if (includes.isEmpty()) {
-                        builder.addRoute("0.0.0.0", 0)
-                    } else {
-                        for (cidr in includes) {
+                    val baseIncludes = if (includes.isEmpty()) listOf("0.0.0.0/0") else includes
+                    val excludes = excludeCsv.split(",")
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() && !it.contains(":") }
+
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        for (cidr in baseIncludes) {
                             parseCidr(cidr)?.let { (addr, prefix) ->
                                 try {
                                     builder.addRoute(addr, prefix)
@@ -163,21 +166,26 @@ class GpVpnService : VpnService() {
                                 }
                             }
                         }
-                    }
-
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        excludeCsv.split(",")
-                            .map { it.trim() }
-                            .filter { it.isNotEmpty() && !it.contains(":") }
-                            .forEach { cidr ->
-                                parseCidr(cidr)?.let { (addr, prefix) ->
-                                    try {
-                                        builder.excludeRoute(IpPrefix(InetAddress.getByName(addr), prefix))
-                                    } catch (e: Exception) {
-                                        Log.w(TAG, "Skipped exclude route $cidr: ${e.message}")
-                                    }
+                        for (cidr in excludes) {
+                            parseCidr(cidr)?.let { (addr, prefix) ->
+                                try {
+                                    builder.excludeRoute(IpPrefix(InetAddress.getByName(addr), prefix))
+                                } catch (e: Exception) {
+                                    Log.w(TAG, "Skipped exclude route $cidr: ${e.message}")
                                 }
                             }
+                        }
+                    } else {
+                        // Android 8-12 (API 26-32) lacks VpnService.Builder.excludeRoute:
+                        // perform exact IPv4 CIDR subtraction so split-exclude and Allow LAN work.
+                        val effectiveRoutes = subtractIpv4Cidrs(baseIncludes, excludes)
+                        for ((addr, prefix) in effectiveRoutes) {
+                            try {
+                                builder.addRoute(addr, prefix)
+                            } catch (e: Exception) {
+                                Log.w(TAG, "Skipped subtracted route $addr/$prefix: ${e.message}")
+                            }
+                        }
                     }
                 }
 
@@ -192,14 +200,14 @@ class GpVpnService : VpnService() {
                     }
                 }
 
+                registerNetworkMonitor()
                 val pfd = builder.establish()
                 if (pfd != null) {
-                    registerNetworkMonitor()
-                    val detachedFd = pfd.detachFd()
-                    VpnBridge.deliverTunnelFd(detachedFd)
+                    VpnBridge.deliverTunnelPfd(pfd)
                 } else {
                     Log.e(TAG, "VpnService.Builder.establish() returned null")
-                    VpnBridge.deliverTunnelFd(-1)
+                    unregisterNetworkMonitor()
+                    VpnBridge.deliverTunnelPfd(null)
                     stopVpnForeground()
                 }
             } catch (e: Exception) {
@@ -232,7 +240,9 @@ class GpVpnService : VpnService() {
         unregisterNetworkMonitor()
         try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-            lastNetworkHandle = cm.activeNetwork?.networkHandle ?: 0L
+            val activeNetworks = LinkedHashSet<Long>()
+            var initialReported = false
+            val lock = Any()
 
             val req = NetworkRequest.Builder()
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -242,9 +252,20 @@ class GpVpnService : VpnService() {
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     val handle = network.networkHandle
-                    val prev = lastNetworkHandle
-                    lastNetworkHandle = handle
-                    if (prev != 0L && prev != handle) {
+                    val shouldRoam = synchronized(lock) {
+                        val wasEmpty = activeNetworks.isEmpty()
+                        activeNetworks.add(handle)
+                        if (!initialReported) {
+                            initialReported = true
+                            lastNetworkHandle = handle
+                            false
+                        } else {
+                            val changed = wasEmpty || (lastNetworkHandle != 0L && lastNetworkHandle != handle)
+                            lastNetworkHandle = handle
+                            changed
+                        }
+                    }
+                    if (shouldRoam) {
                         val caps = cm.getNetworkCapabilities(network)
                         val transport = when {
                             caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> "Wi-Fi"
@@ -257,7 +278,19 @@ class GpVpnService : VpnService() {
                 }
 
                 override fun onLost(network: Network) {
-                    if (network.networkHandle == lastNetworkHandle) {
+                    val nowOffline = synchronized(lock) {
+                        activeNetworks.remove(network.networkHandle)
+                        if (activeNetworks.isEmpty()) {
+                            lastNetworkHandle = 0L
+                            true
+                        } else {
+                            if (network.networkHandle == lastNetworkHandle) {
+                                lastNetworkHandle = activeNetworks.last()
+                            }
+                            false
+                        }
+                    }
+                    if (nowOffline) {
                         VpnBridge.notifyNetworkChanged(false, "none")
                     }
                 }
@@ -329,6 +362,22 @@ class GpVpnService : VpnService() {
         val pendingDisconnect = PendingIntent.getService(this, 1, disconnectIntent, piFlags)
         val isTr = Locale.getDefault().language.equals("tr", ignoreCase = true)
         val disconnectLabel = if (isTr) "Bağlantıyı Kes" else "Disconnect"
+        val statusPublic = if (isTr) "VPN Bağlı" else "VPN Active"
+        val publicNotification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("GPClient Open")
+            .setContentText(statusPublic)
+            .setSmallIcon(R.drawable.ic_qs_vpn)
+            .setOngoing(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .build()
+
+        val disconnectAction = NotificationCompat.Action.Builder(
+            0,
+            disconnectLabel,
+            pendingDisconnect
+        )
+            .setAuthenticationRequired(true)
+            .build()
 
         val text = if (ip.isNotEmpty()) "$server ($ip)" else server
         return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -337,9 +386,69 @@ class GpVpnService : VpnService() {
             .setSmallIcon(R.drawable.ic_qs_vpn)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicNotification)
             .setContentIntent(pendingOpen)
-            .addAction(0, disconnectLabel, pendingDisconnect)
+            .addAction(disconnectAction)
             .build()
+    }
+
+    private fun subtractIpv4Cidrs(includes: List<String>, excludes: List<String>): List<Pair<String, Int>> {
+        var ranges = includes.mapNotNull { cidrToRange(it) }
+        val exclRanges = excludes.mapNotNull { cidrToRange(it) }
+        for ((exStart, exEnd) in exclRanges) {
+            val next = ArrayList<Pair<Long, Long>>(ranges.size)
+            for ((s, e) in ranges) {
+                if (exEnd < s || exStart > e) {
+                    next.add(Pair(s, e))
+                } else {
+                    if (s < exStart) next.add(Pair(s, exStart - 1L))
+                    if (exEnd < e) next.add(Pair(exEnd + 1L, e))
+                }
+            }
+            ranges = next
+        }
+        val out = ArrayList<Pair<String, Int>>()
+        for ((start, end) in ranges) {
+            var cur = start
+            while (cur <= end) {
+                val maxSizeByAlign = if (cur == 0L) (1L shl 32) else (cur and -cur)
+                val remaining = end - cur + 1L
+                var size = 1L
+                while ((size shl 1) <= maxSizeByAlign && (size shl 1) <= remaining) {
+                    size = size shl 1
+                }
+                val prefix = 32 - java.lang.Long.numberOfTrailingZeros(size)
+                out.add(Pair(longToIpv4(cur), prefix))
+                cur += size
+            }
+        }
+        return out
+    }
+
+    private fun cidrToRange(cidr: String): Pair<Long, Long>? {
+        val (addr, prefix) = parseCidr(cidr) ?: return null
+        val ipLong = ipv4ToLong(addr) ?: return null
+        val mask = if (prefix == 0) 0L else ((0xFFFF_FFFFL shl (32 - prefix)) and 0xFFFF_FFFFL)
+        val start = ipLong and mask
+        val size = 1L shl (32 - prefix)
+        return Pair(start, (start + size - 1L).coerceAtMost(0xFFFF_FFFFL))
+    }
+
+    private fun ipv4ToLong(ip: String): Long? {
+        val parts = ip.split(".")
+        if (parts.size != 4) return null
+        var acc = 0L
+        for (p in parts) {
+            val n = p.toIntOrNull() ?: return null
+            if (n !in 0..255) return null
+            acc = (acc shl 8) or n.toLong()
+        }
+        return acc
+    }
+
+    private fun longToIpv4(v: Long): String {
+        return "${(v shr 24) and 0xFF}.${(v shr 16) and 0xFF}.${(v shr 8) and 0xFF}.${v and 0xFF}"
     }
 
     private fun parseCidr(cidr: String): Pair<String, Int>? {

@@ -251,17 +251,48 @@ export function ConnectView({
   };
 
   useEffect(() => {
+    // Prevent cross-profile one-time password leakage when switching selected profiles
+    setOneTimePassword("");
+    setShowQuickPassword(false);
+  }, [selectedProfile?.id]);
+
+  useEffect(() => {
+    if (envFilter !== "all" && !availableEnvs.includes(envFilter)) {
+      setEnvFilter("all");
+    }
+  }, [envFilter, availableEnvs]);
+
+  useEffect(() => {
+    if (status.state === "connected" || status.state === "error") {
+      setOneTimePassword("");
+      setShowQuickPassword(false);
+    }
+    if (status.state !== "waiting_for_saml") {
+      setSamlCookie("");
+    }
     if (status.state === "waiting_for_sms") {
       setSmsCode("");
       setSmsAutoFilled(false);
-      window.setTimeout(() => smsInputRef.current?.focus(), 60);
+      const timer = window.setTimeout(() => smsInputRef.current?.focus(), 60);
+      return () => window.clearTimeout(timer);
+    } else {
+      setSmsCode("");
+      setSmsAutoFilled(false);
     }
+  }, [status.state]);
+
+  const pendingGatewaysKey = status.pendingGateways
+    .map((g) => `${g.name}|${g.host}`)
+    .join(",");
+
+  useEffect(() => {
     if (status.state === "waiting_for_gateway_selection" && status.pendingGateways.length > 0) {
       setSelectedGateway(status.pendingGateways[0].name);
       setGatewayLatencies({});
       void probePendingGateways(status.pendingGateways);
     }
-  }, [status.state, status.pendingGateways]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [status.state, pendingGatewaysKey]);
 
   useEffect(() => {
     if (status.state !== "waiting_for_sms" || !receivedSmsOtp?.code) return;
@@ -649,7 +680,8 @@ export function ConnectView({
           >
             <input
               id="saml-cookie-input"
-              type="text"
+              type="password"
+              autoComplete="off"
               aria-label={dict.connect.samlTitle}
               className="text-input mono"
               style={{ flex: "1 1 220px" }}
@@ -706,7 +738,12 @@ export function ConnectView({
               }}
               placeholder={dict.connect.smsCodePlaceholder}
             />
-            <button ref={smsSubmitBtnRef} type="submit" className="btn btn-primary btn-lg">
+            <button
+              ref={smsSubmitBtnRef}
+              type="submit"
+              className="btn btn-primary btn-lg"
+              disabled={!smsCode.trim()}
+            >
               {dict.connect.smsSubmit}
             </button>
           </form>
@@ -786,14 +823,16 @@ export function ConnectView({
               {dict.connect.certFingerprint}: {status.pendingCertPin}
             </div>
           )}
-          <label className="checkbox-row">
-            <input
-              type="checkbox"
-              checked={saveCertPin}
-              onChange={(e) => setSaveCertPin(e.target.checked)}
-            />
-            <span className="setting-desc">{dict.connect.certSavePin}</span>
-          </label>
+          {!selectedProfile?.managed && (
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={saveCertPin}
+                onChange={(e) => setSaveCertPin(e.target.checked)}
+              />
+              <span className="setting-desc">{dict.connect.certSavePin}</span>
+            </label>
+          )}
           <div className="setting-control">
             <button
               type="button"

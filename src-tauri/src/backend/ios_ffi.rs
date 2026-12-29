@@ -101,13 +101,28 @@ mod ios_runtime {
         fn gpclient_swift_keychain_set(account: *const c_char, secret: *const c_char) -> i32;
         fn gpclient_swift_keychain_get(account: *const c_char) -> *mut c_char;
         fn gpclient_swift_keychain_delete(account: *const c_char) -> i32;
+        fn gpclient_swift_biometric_available() -> i32;
+        fn gpclient_swift_authenticate_biometric(reason: *const c_char) -> i32;
         fn gpclient_swift_free_string(ptr: *mut c_char);
+    }
+
+    pub fn ios_is_biometric_available() -> bool {
+        unsafe { gpclient_swift_biometric_available() == 1 }
+    }
+
+    pub fn ios_authenticate_biometric(reason: &str) -> Result<bool, String> {
+        let c_reason = CString::new(reason)
+            .map_err(|_| "Invalid NUL byte in biometric prompt".to_string())?;
+        let rc = unsafe { gpclient_swift_authenticate_biometric(c_reason.as_ptr()) };
+        Ok(rc == 1)
     }
 
     pub fn ios_keychain_set(account: &str, secret: &str) -> Result<(), String> {
         let c_acc = CString::new(account).map_err(|_| "Invalid NUL byte in keychain account".to_string())?;
         let c_sec = CString::new(secret).map_err(|_| "Invalid NUL byte in keychain secret".to_string())?;
         let rc = unsafe { gpclient_swift_keychain_set(c_acc.as_ptr(), c_sec.as_ptr()) };
+        let mut raw_sec = c_sec.into_bytes_with_nul();
+        zeroize::Zeroize::zeroize(&mut raw_sec);
         if rc == 0 {
             Ok(())
         } else {
@@ -134,6 +149,16 @@ mod ios_runtime {
         } else {
             Err(format!("iOS Keychain delete failed (code {rc})."))
         }
+    }
+
+    fn strip_proxy_credentials(raw: &str) -> String {
+        let trimmed = raw.trim();
+        if let Some((scheme, rest)) = trimmed.split_once("://")
+            && let Some((_, host_part)) = rest.rsplit_once('@')
+        {
+            return format!("{scheme}://{host_part}");
+        }
+        trimmed.to_string()
     }
 
     pub struct IosVpnBackend {
@@ -179,15 +204,24 @@ mod ios_runtime {
                 level: level.to_string(),
                 message: scrubbed.clone(),
             };
-            self.logs.lock().unwrap().push(entry.clone());
+            {
+                let mut logs = self.logs.lock().unwrap();
+                logs.push(entry.clone());
+                if logs.len() > 600 {
+                    let drain_count = logs.len() - 500;
+                    logs.drain(0..drain_count);
+                }
+            }
             self.storage.append_log_line(level, &scrubbed);
-            if let Some(cb) = self.on_log.lock().unwrap().as_ref() {
+            let cb = self.on_log.lock().unwrap().clone();
+            if let Some(cb) = cb {
                 cb(entry);
             }
         }
 
         fn emit_state(&self, snap: VpnStatusSnapshot) {
-            if let Some(cb) = self.on_state.lock().unwrap().as_ref() {
+            let cb = self.on_state.lock().unwrap().clone();
+            if let Some(cb) = cb {
                 cb(snap);
             }
         }
@@ -205,9 +239,13 @@ mod ios_runtime {
         fn connect(
             &self,
             profile: &VpnProfile,
-            _password: String,
+            mut password: String,
             settings: &AppSettings,
         ) -> Result<(), String> {
+            use zeroize::Zeroize;
+            // Zeroize ephemeral password immediately; iOS Network Extension loads secrets from App Group Keychain.
+            password.zeroize();
+
             let req = IosTunnelStartRequest {
                 profile_id: profile.id.clone(),
                 profile_name: profile.name.clone(),
@@ -218,7 +256,8 @@ mod ios_runtime {
                 use_direct_gateway: profile.use_direct_gateway,
                 server_cert_pin: profile.server_cert_pin.clone(),
                 ignore_cert_errors: settings.ignore_cert_errors,
-                proxy_url: settings.proxy_url.clone(),
+                // Never persist proxy user:pass credentials in NETunnelProviderProtocol.providerConfiguration.
+                proxy_url: strip_proxy_credentials(&settings.proxy_url),
                 mtu: settings.mtu,
                 allow_lan: settings.allow_lan,
                 kill_switch: settings.android_kill_switch,
@@ -226,9 +265,13 @@ mod ios_runtime {
                 custom_exclude_routes: profile.custom_exclude_routes.clone(),
                 custom_dns: profile.custom_dns.clone(),
             };
-            let json = serialize_ios_start_request(&req)?;
-            let c_json = CString::new(json).map_err(|_| "Invalid NUL byte in tunnel request".to_string())?;
+            let mut json = serialize_ios_start_request(&req)?;
+            let c_json = CString::new(json.as_str())
+                .map_err(|_| "Invalid NUL byte in tunnel request".to_string())?;
+            json.zeroize();
             let rc = unsafe { gpclient_swift_start_tunnel(c_json.as_ptr()) };
+            let mut raw_json = c_json.into_bytes_with_nul();
+            raw_json.zeroize();
             if rc != 0 {
                 return Err(format!("iOS Network Extension failed to start (code {rc})."));
             }
@@ -248,6 +291,8 @@ mod ios_runtime {
         fn submit_sms(&self, code: &str) -> Result<(), String> {
             let c_code = CString::new(code.trim()).map_err(|_| "Invalid OTP code".to_string())?;
             let rc = unsafe { gpclient_swift_submit_otp(c_code.as_ptr()) };
+            let mut raw_code = c_code.into_bytes_with_nul();
+            zeroize::Zeroize::zeroize(&mut raw_code);
             if rc != 0 {
                 return Err(format!("Failed to forward OTP to iOS PacketTunnelProvider (code {rc})."));
             }
@@ -267,15 +312,20 @@ mod ios_runtime {
         }
 
         fn disconnect(&self) -> Result<(), String> {
-            let _ = unsafe { gpclient_swift_stop_tunnel() };
+            let rc = unsafe { gpclient_swift_stop_tunnel() };
             let snap = {
                 let mut st = self.status.lock().unwrap();
-                st.state = VpnState::Disconnected;
-                st.message = "Disconnected.".to_string();
-                st.assigned_ip.clear();
+                *st = VpnStatusSnapshot {
+                    state: VpnState::Disconnected,
+                    message: "Disconnected.".to_string(),
+                    ..VpnStatusSnapshot::default()
+                };
                 st.clone()
             };
             self.emit_state(snap);
+            if rc != 0 {
+                return Err(format!("iOS Network Extension stop failed (code {rc})."));
+            }
             Ok(())
         }
     }

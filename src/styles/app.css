@@ -2154,9 +2154,10 @@ dialog.app-dialog.cmd-palette-dialog {
 
   .dialog-footer {
     padding-bottom: 16px;
+    flex-wrap: wrap;
   }
 
   .dialog-footer .btn {
-    flex: 1 1 0;
+    flex: 1 1 auto;
   }
 }

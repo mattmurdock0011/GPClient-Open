@@ -303,6 +303,7 @@ export function CommandPalette({
           role="combobox"
           aria-expanded={open}
           aria-controls="command-palette-list"
+          aria-activedescendant={filtered[activeIndex] ? `cmd-opt-${filtered[activeIndex].id}` : undefined}
           aria-label={t.placeholder}
           className="cmd-palette-input"
           value={query}
@@ -353,6 +354,8 @@ export function CommandPalette({
                   <div className="cmd-palette-group-label">{groupLabels[item.group]}</div>
                 )}
                 <button
+                  id={`cmd-opt-${item.id}`}
+                  ref={isActive ? (el) => el?.scrollIntoView({ block: "nearest" }) : undefined}
                   type="button"
                   role="option"
                   aria-selected={isActive}

@@ -77,7 +77,7 @@ export function BackupDialog({
       let passwordsById: Record<string, string | null> = {};
       if (includePasswords) {
         const idsWithPasswords = profiles
-          .filter((p) => p.hasSavedPassword)
+          .filter((p) => p.hasSavedPassword && !p.managed)
           .map((p) => p.id);
         if (idsWithPasswords.length > 0) {
           // Rust enforces biometric verification ONCE for the entire batch on Android.
@@ -154,17 +154,19 @@ export function BackupDialog({
     }
     setBusy(true);
     try {
-      const restored = await decryptBackupFile(importFileText, passphrase);
+      let restored: SaveProfileInput[];
+      try {
+        restored = await decryptBackupFile(importFileText, passphrase);
+      } catch (decErr) {
+        const code = decErr instanceof Error ? decErr.message : String(decErr);
+        setError(code === "WRONG_PASSPHRASE" ? t.errWrongPassphrase : t.errInvalidFile);
+        return;
+      }
       const count = await onRestoreProfiles(restored);
       setPassphrase("");
       setStatusMsg(t.importDone.replace("{count}", String(count)));
     } catch (err) {
-      const code = err instanceof Error ? err.message : String(err);
-      if (code === "WRONG_PASSPHRASE") {
-        setError(t.errWrongPassphrase);
-      } else {
-        setError(t.errInvalidFile);
-      }
+      setError(String(err));
     } finally {
       setBusy(false);
     }

@@ -280,7 +280,10 @@ pub fn parse_pulse_config_payload(payload: &[u8]) -> PulseTunnelConfig {
             let attr_type = u16::from_be_bytes([payload[pos], payload[pos + 1]]);
             let raw_len = u32::from_be_bytes([0, payload[pos + 3], payload[pos + 4], payload[pos + 5]]) as usize;
             pos += 6;
-            if raw_len == 0 || pos + raw_len > payload.len() {
+            if raw_len == 0 {
+                continue;
+            }
+            if pos + raw_len > payload.len() {
                 break;
             }
             let val = &payload[pos..pos + raw_len];
@@ -335,7 +338,11 @@ fn normalize_route_token(raw: &str) -> Option<String> {
         }
         p
     } else if let Ok(mask_ip) = mask_part.parse::<Ipv4Addr>() {
-        u32::from(mask_ip).count_ones() as u8
+        let m = u32::from(mask_ip);
+        if m != 0 && m.leading_ones() + m.trailing_zeros() != 32 {
+            return None;
+        }
+        m.leading_ones() as u8
     } else {
         return None;
     };

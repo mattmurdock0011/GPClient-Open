@@ -170,10 +170,20 @@ pub fn run() {
                     #[cfg(desktop)]
                     if snapshot.state == VpnState::WaitingForSaml {
                         if let Some(url_str) = snapshot.pending_saml_url.clone() {
-                            open_desktop_saml_window(handle_state.clone(), url_str);
+                            let expected_host = snapshot.active_server.clone();
+                            let proxy_url = handle_state
+                                .try_state::<AppState>()
+                                .map(|st| st.store.lock().unwrap().settings.proxy_url.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                            open_desktop_saml_window(
+                                handle_state.clone(),
+                                url_str,
+                                expected_host,
+                                proxy_url,
+                            );
                         }
-                    } else if let Some(saml_win) = handle_state.get_webview_window("gp-saml-login") {
-                        let _ = saml_win.close();
+                    } else {
+                        close_all_desktop_saml_windows(&handle_state);
                     }
 
                     #[cfg(target_os = "android")]
@@ -192,9 +202,19 @@ pub fn run() {
 
                         if snapshot.state == VpnState::WaitingForSaml {
                             if !saml_activity_launched.swap(true, std::sync::atomic::Ordering::SeqCst)
-                                && let Some(url_str) = snapshot.pending_saml_url.as_deref() {
-                                    let _ = backend::gpst_android::jni_launch_saml_auth(url_str);
+                                && let Some(url_str) = snapshot.pending_saml_url.as_deref()
+                            {
+                                let launched = backend::gpst_android::jni_launch_saml_auth(
+                                    url_str,
+                                    &snapshot.active_server,
+                                );
+                                if !launched {
+                                    saml_activity_launched.store(false, std::sync::atomic::Ordering::SeqCst);
+                                    if let Some(st) = handle_state.try_state::<AppState>() {
+                                        st.backend.cancel_saml();
+                                    }
                                 }
+                            }
                         } else {
                             saml_activity_launched.store(false, std::sync::atomic::Ordering::SeqCst);
                         }
@@ -956,50 +976,99 @@ pub fn toggle_active_vpn_from_shortcut(app: &tauri::AppHandle) {
 }
 
 #[cfg(desktop)]
-fn open_desktop_saml_window(app: tauri::AppHandle, url_str: String) {
-    if let Some(existing) = app.get_webview_window("gp-saml-login") {
-        let _ = existing.unminimize();
-        let _ = existing.show();
-        let _ = existing.set_focus();
-        return;
+static SAML_WIN_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+#[cfg(desktop)]
+static ACTIVE_SAML_WIN_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(desktop)]
+fn close_all_desktop_saml_windows(app: &tauri::AppHandle) {
+    let active_gen = ACTIVE_SAML_WIN_GEN.swap(0, std::sync::atomic::Ordering::SeqCst);
+    for (label, win) in app.webview_windows() {
+        if label.starts_with("gp-saml-login") {
+            let _ = win.close();
+        }
     }
+    let _ = active_gen;
+}
+
+#[cfg(desktop)]
+fn open_desktop_saml_window(
+    app: tauri::AppHandle,
+    url_str: String,
+    expected_host: String,
+    proxy_url: Option<String>,
+) {
     let Ok(parsed_url) = tauri::Url::parse(&url_str) else {
         return;
     };
     if parsed_url.scheme() != "https" {
         return;
     }
+    // Use a unique window label per SAML challenge so closing the Portal SSO window
+    // asynchronously never cancels a subsequent Gateway SSO window.
+    let saml_gen = SAML_WIN_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let prev_gen = ACTIVE_SAML_WIN_GEN.swap(saml_gen, std::sync::atomic::Ordering::SeqCst);
+    if prev_gen != 0 {
+        let prev_label = format!("gp-saml-login-{prev_gen}");
+        if let Some(prev_win) = app.get_webview_window(&prev_label) {
+            let _ = prev_win.close();
+        }
+    }
+    let label = format!("gp-saml-login-{saml_gen}");
     let app_for_nav = app.clone();
     let app_for_close = app.clone();
-    if let Ok(win) = tauri::WebviewWindowBuilder::new(
+    let label_for_nav = label.clone();
+    let expected_host_for_nav = expected_host;
+
+    let mut builder = tauri::WebviewWindowBuilder::new(
         &app,
-        "gp-saml-login",
+        &label,
         tauri::WebviewUrl::External(parsed_url),
     )
     .title("GPClient Open — SSO / SAML")
     .inner_size(520.0, 680.0)
     .center()
     .incognito(true)
-    .on_navigation(move |nav_url| {
-        if let Some((user, cookie)) = backend::gp_auth::parse_saml_callback_url(nav_url.as_str()) {
-            if let Some(st) = app_for_nav.try_state::<AppState>() {
-                let _ = st.backend.submit_saml(&cookie, user.as_deref());
+    .content_protected(true);
+
+    if let Some(raw_proxy) = proxy_url.as_deref()
+        && let Ok(Some(valid_proxy)) = backend::gp_auth::validate_proxy_url(raw_proxy)
+        && let Ok(proxy_parsed) = tauri::Url::parse(&valid_proxy)
+    {
+        builder = builder.proxy_url(proxy_parsed);
+    }
+
+    if let Ok(win) = builder
+        .on_navigation(move |nav_url| {
+            if let Some((user, cookie)) = backend::gp_auth::parse_saml_callback_url_for_host(
+                nav_url.as_str(),
+                if expected_host_for_nav.trim().is_empty() {
+                    None
+                } else {
+                    Some(expected_host_for_nav.as_str())
+                },
+            ) {
+                if let Some(st) = app_for_nav.try_state::<AppState>() {
+                    let _ = st.backend.submit_saml(&cookie, user.as_deref());
+                }
+                if let Some(w) = app_for_nav.get_webview_window(&label_for_nav) {
+                    let _ = w.close();
+                }
+                return false;
             }
-            if let Some(w) = app_for_nav.get_webview_window("gp-saml-login") {
-                let _ = w.close();
-            }
-            return false;
-        }
-        // Strictly restrict SSO WebView navigation to HTTPS URLs (block http://, file://, javascript:, etc.)
-        nav_url.scheme() == "https"
-    })
-    .build()
+            // Strictly restrict SSO WebView navigation to HTTPS URLs (block http://, file://, javascript:, etc.)
+            nav_url.scheme() == "https"
+        })
+        .build()
     {
         win.on_window_event(move |event| {
             if let WindowEvent::Destroyed = event
-                && let Some(st) = app_for_close.try_state::<AppState>()
+                && ACTIVE_SAML_WIN_GEN.load(std::sync::atomic::Ordering::SeqCst) == saml_gen
             {
-                st.backend.cancel_saml();
+                ACTIVE_SAML_WIN_GEN.store(0, std::sync::atomic::Ordering::SeqCst);
+                if let Some(st) = app_for_close.try_state::<AppState>() {
+                    st.backend.cancel_saml();
+                }
             }
         });
     }

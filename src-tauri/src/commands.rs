@@ -190,16 +190,12 @@ pub async fn probe_gateways_latency(
             .map(|gw| {
                 let proxy_clone = proxy_url.clone();
                 std::thread::spawn(move || {
-                    let bare = gw
-                        .host
-                        .trim()
-                        .trim_start_matches("https://")
-                        .trim_start_matches("http://")
-                        .trim_end_matches('/');
-                    let host_port = bare.split('/').next().unwrap_or(bare);
-                    let (host_only, port) = match host_port.rsplit_once(':') {
-                        Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(443)),
-                        None => (host_port.to_string(), 443),
+                    let Some((host_only, port)) = crate::models::parse_host_port(&gw.host, 443) else {
+                        return GatewayLatencyResult {
+                            name: gw.name,
+                            host: gw.host,
+                            latency_ms: None,
+                        };
                     };
                     let start = Instant::now();
                     let latency_ms = gp_auth::connect_tcp_stream(
@@ -321,17 +317,25 @@ pub fn connect_vpn(
     profile_id: String,
     one_time_password: Option<String>,
 ) -> Result<(), String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let resolved_oc_path = {
+        let cur_path = state.store.lock().unwrap().settings.openconnect_path.clone();
+        let locked_oc = crate::managed_policy::load_managed_policy(state.storage.config_dir())
+            .and_then(|p| p.locked_settings.openconnect_path)
+            .is_some();
+        if !locked_oc && crate::models::probe_openconnect_binary(&cur_path).is_none() {
+            crate::models::discover_and_probe_openconnect(Some(&cur_path)).map(|(p, _)| p)
+        } else {
+            None
+        }
+    };
     let (profile, settings) = {
         let mut store = state.store.lock().unwrap();
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if let Some(resolved) = resolved_oc_path
+            && resolved != store.settings.openconnect_path
         {
-            let cur_path = store.settings.openconnect_path.clone();
-            if crate::models::probe_openconnect_binary(&cur_path).is_none()
-                && let Some((resolved, _)) =
-                    crate::models::discover_and_probe_openconnect(Some(&cur_path))
-                    && resolved != store.settings.openconnect_path {
-                        store.settings.openconnect_path = resolved;
-                    }
+            store.settings.openconnect_path = resolved;
         }
         store.active_profile_id = Some(profile_id.clone());
         let p = store
@@ -412,6 +416,12 @@ pub fn respond_cert_approval(
     save_pin: bool,
     pin: Option<String>,
 ) -> Result<(), String> {
+    if accept && crate::managed_policy::is_cert_errors_locked_false(state.storage.config_dir()) {
+        let _ = state.backend.respond_cert(false);
+        return Err(
+            "Enterprise policy prohibits accepting untrusted server certificates.".to_string(),
+        );
+    }
     if accept && save_pin
         && let Some(pin_val) = pin
             .map(|s| s.trim().to_string())
@@ -487,7 +497,19 @@ pub async fn get_profile_password_for_export(
     state: State<'_, AppState>,
     profile_id: String,
 ) -> Result<Option<String>, String> {
-    let require_biometric = state.store.lock().unwrap().settings.biometric_lock;
+    let (require_biometric, is_managed) = {
+        let store = state.store.lock().unwrap();
+        let managed = store
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .map(|p| p.managed)
+            .unwrap_or(false);
+        (store.settings.biometric_lock, managed)
+    };
+    if is_managed {
+        return Err("Credentials for enterprise-managed profiles cannot be exported.".to_string());
+    }
     #[cfg(target_os = "android")]
     if require_biometric {
         let ok = tauri::async_runtime::spawn_blocking(|| {
@@ -502,19 +524,41 @@ pub async fn get_profile_password_for_export(
             return Err("Biometric verification required before exporting credentials.".to_string());
         }
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "ios")]
+    if require_biometric {
+        let ok = tauri::async_runtime::spawn_blocking(|| {
+            crate::backend::ios_ffi::ios_authenticate_biometric(
+                "Verify your identity to export saved credentials.",
+            )
+        })
+        .await
+        .map_err(|e| format!("Biometric verification failed: {e}"))??;
+        if !ok {
+            return Err("Biometric verification required before exporting credentials.".to_string());
+        }
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let _ = require_biometric;
 
     Ok(state.storage.get_password(&profile_id))
 }
 
-/// Batch export helper that prompts for Android biometric verification ONCE for an entire backup.
+/// Batch export helper that prompts for biometric verification ONCE for an entire backup.
 #[tauri::command]
 pub async fn get_profile_passwords_for_export(
     state: State<'_, AppState>,
     profile_ids: Vec<String>,
 ) -> Result<std::collections::HashMap<String, Option<String>>, String> {
-    let require_biometric = state.store.lock().unwrap().settings.biometric_lock;
+    let (require_biometric, managed_ids) = {
+        let store = state.store.lock().unwrap();
+        let managed: std::collections::HashSet<String> = store
+            .profiles
+            .iter()
+            .filter(|p| p.managed)
+            .map(|p| p.id.clone())
+            .collect();
+        (store.settings.biometric_lock, managed)
+    };
     #[cfg(target_os = "android")]
     if require_biometric && !profile_ids.is_empty() {
         let ok = tauri::async_runtime::spawn_blocking(|| {
@@ -529,11 +573,28 @@ pub async fn get_profile_passwords_for_export(
             return Err("Biometric verification required before exporting credentials.".to_string());
         }
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "ios")]
+    if require_biometric && !profile_ids.is_empty() {
+        let ok = tauri::async_runtime::spawn_blocking(|| {
+            crate::backend::ios_ffi::ios_authenticate_biometric(
+                "Verify your identity to export saved credentials.",
+            )
+        })
+        .await
+        .map_err(|e| format!("Biometric verification failed: {e}"))??;
+        if !ok {
+            return Err("Biometric verification required before exporting credentials.".to_string());
+        }
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let _ = require_biometric;
 
-    let mut out = std::collections::HashMap::with_capacity(profile_ids.len());
-    for id in profile_ids.into_iter().take(128) {
+    let mut out = std::collections::HashMap::with_capacity(profile_ids.len().min(256));
+    for id in profile_ids.into_iter().take(256) {
+        if managed_ids.contains(&id) {
+            out.insert(id, None);
+            continue;
+        }
         let pw = state.storage.get_password(&id);
         out.insert(id, pw);
     }
@@ -558,7 +619,11 @@ pub fn check_biometric_available() -> bool {
     {
         crate::backend::gpst_android::jni_is_biometric_available()
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "ios")]
+    {
+        crate::backend::ios_ffi::ios_is_biometric_available()
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         false
     }
@@ -574,7 +639,16 @@ pub async fn authenticate_biometric(title: String, subtitle: String) -> Result<b
         .await
         .map_err(|e| format!("Biometric authentication failed: {e}"))
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "ios")]
+    {
+        let _ = title;
+        tauri::async_runtime::spawn_blocking(move || {
+            crate::backend::ios_ffi::ios_authenticate_biometric(&subtitle)
+        })
+        .await
+        .map_err(|e| format!("Biometric authentication failed: {e}"))?
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let _ = (title, subtitle);
         Ok(true)
@@ -827,8 +901,14 @@ pub async fn download_and_launch_update(
         });
         let mut client_builder = reqwest::blocking::Client::builder()
             .user_agent(&ua)
-            .timeout(std::time::Duration::from_secs(60))
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(300))
             .redirect(redirect_policy);
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            client_builder = client_builder
+                .tls_backend_preconfigured(gp_auth::build_android_rustls_config_pinned(false, None)?);
+        }
         if let Some(raw_proxy) = proxy_url.as_deref()
             && let Some(valid_proxy) = gp_auth::validate_proxy_url(raw_proxy)?
         {
@@ -883,7 +963,15 @@ pub async fn download_and_launch_update(
         if total > MAX_UPDATE_BYTES {
             return Err("Update package exceeds the 256 MB maximum size limit.".to_string());
         }
-        // Use a private per-user updates folder with a unique UUID subdirectory (never shared %TEMP%)
+        // Use an admin-only protected directory on elevated Windows (eliminates %LOCALAPPDATA%
+        // Medium->High TOCTOU installer hijacking), or a private 0700 UUID folder on Unix.
+        #[cfg(windows)]
+        let run_dir = if crate::models::windows_is_elevated() {
+            crate::models::windows_secure_admin_dir("updates")?.join(uuid::Uuid::new_v4().to_string())
+        } else {
+            updates_base_dir.join(uuid::Uuid::new_v4().to_string())
+        };
+        #[cfg(not(windows))]
         let run_dir = updates_base_dir.join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
         #[cfg(unix)]
@@ -893,11 +981,14 @@ pub async fn download_and_launch_update(
             let _ = std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700));
         }
         let dest = run_dir.join(&safe_name);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&dest)
-            .map_err(|e| e.to_string())?;
+        let mut open_opts = std::fs::OpenOptions::new();
+        open_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.mode(0o600);
+        }
+        let mut file = open_opts.open(&dest).map_err(|e| e.to_string())?;
 
         let mut buf = [0u8; 32768];
         let mut downloaded: u64 = 0;
@@ -1035,8 +1126,13 @@ pub fn launch_openconnect_setup(
         }
         let updated_store = {
             let mut store = state.store.lock().unwrap();
-            store.settings.openconnect_path = exe_str;
-            let _ = state.storage.save_store(&store);
+            let locked_oc = crate::managed_policy::load_managed_policy(state.storage.config_dir())
+                .and_then(|p| p.locked_settings.openconnect_path)
+                .is_some();
+            if !locked_oc {
+                store.settings.openconnect_path = exe_str;
+                let _ = state.storage.save_store(&store);
+            }
             store.clone()
         };
         let _ = app.emit("vpn://store", updated_store);
@@ -1046,42 +1142,7 @@ pub fn launch_openconnect_setup(
     #[cfg(all(windows, not(target_arch = "x86_64")))]
     {
         let _ = (app, state);
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        let choco_root = std::env::var("ChocolateyInstall")
-            .unwrap_or_else(|_| r"C:\ProgramData\chocolatey".to_string());
-        let choco_candidates = [
-            format!(r"{choco_root}\bin\choco.exe"),
-            r"C:\ProgramData\chocolatey\bin\choco.exe".to_string(),
-        ];
-        let choco_exe = choco_candidates
-            .into_iter()
-            .find(|p| Path::new(p).is_file())
-            .or_else(|| {
-                Command::new(crate::models::windows_system32_exe("where.exe"))
-                    .arg("choco")
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output()
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .and_then(|o| {
-                        String::from_utf8_lossy(&o.stdout)
-                            .lines()
-                            .map(str::trim)
-                            .find(|l| !l.is_empty())
-                            .map(str::to_string)
-                    })
-            });
-
-        if let Some(choco_bin) = choco_exe {
-            Command::new(&choco_bin)
-                .args(["install", "openconnect", "-y"])
-                .spawn()
-                .map_err(|e| format!("Failed to launch Chocolatey installer: {e}"))?;
-            return Ok("choco".to_string());
-        }
-
+        // Never execute Chocolatey/PATH binaries automatically under an elevated process.
         return Ok("winget install openconnect".to_string());
     }
 
@@ -1153,12 +1214,19 @@ fn sync_and_build_env_info(
     app: Option<&AppHandle>,
     state: &State<'_, AppState>,
 ) -> EnvironmentInfo {
+    let policy = crate::managed_policy::load_managed_policy(state.storage.config_dir());
+    let locked_settings = crate::managed_policy::locked_setting_keys(policy.as_ref());
+    let locked_oc = policy
+        .as_ref()
+        .and_then(|p| p.locked_settings.openconnect_path.as_ref())
+        .is_some();
+
     let configured = state.store.lock().unwrap().settings.openconnect_path.clone();
     let discovered = crate::models::discover_and_probe_openconnect(Some(&configured));
 
     let (oc_path, available, version) = match discovered {
         Some((resolved_path, ver)) => {
-            let updated_store = {
+            let updated_store = if !locked_oc {
                 let mut store = state.store.lock().unwrap();
                 if store.settings.openconnect_path != resolved_path {
                     store.settings.openconnect_path = resolved_path.clone();
@@ -1167,6 +1235,8 @@ fn sync_and_build_env_info(
                 } else {
                     None
                 }
+            } else {
+                None
             };
             if let (Some(app_handle), Some(next_store)) = (app, updated_store) {
                 let _ = app_handle.emit("vpn://store", next_store);
@@ -1186,10 +1256,13 @@ fn sync_and_build_env_info(
         log_file_path: state.storage.log_file_path().to_string_lossy().to_string(),
         config_file_path: state.storage.config_file_path().to_string_lossy().to_string(),
         backend_kind: state.backend.backend_kind().to_string(),
+        locked_settings,
     }
 }
 
 fn build_env_info(state: &State<'_, AppState>, settings: &AppSettings) -> EnvironmentInfo {
+    let policy = crate::managed_policy::load_managed_policy(state.storage.config_dir());
+    let locked_settings = crate::managed_policy::locked_setting_keys(policy.as_ref());
     let (oc_path, available, version) =
         match crate::models::discover_and_probe_openconnect(Some(&settings.openconnect_path)) {
             Some((resolved, ver)) => (resolved, true, ver),
@@ -1209,5 +1282,6 @@ fn build_env_info(state: &State<'_, AppState>, settings: &AppSettings) -> Enviro
         log_file_path: state.storage.log_file_path().to_string_lossy().to_string(),
         config_file_path: state.storage.config_file_path().to_string_lossy().to_string(),
         backend_kind: state.backend.backend_kind().to_string(),
+        locked_settings,
     }
 }

@@ -792,7 +792,14 @@ impl StorageManager {
                 harden_file_permissions(&rotated);
             }
         let clean = crate::diagnostics::scrub_sensitive_line(message);
-        if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut file) = opts.open(&log_path) {
             harden_file_permissions(&log_path);
             let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
             let _ = writeln!(file, "[{ts}] [{level}] {clean}");
@@ -811,10 +818,14 @@ fn atomic_write_private(path: &std::path::Path, data: &[u8]) -> Result<(), Strin
     let tmp_path = parent.join(format!(".{stem}.tmp.{}", Uuid::new_v4()));
 
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
         harden_file_permissions(&tmp_path);
         file.write_all(data)?;
         file.sync_all()?;
@@ -826,14 +837,22 @@ fn atomic_write_private(path: &std::path::Path, data: &[u8]) -> Result<(), Strin
     }
 
     if let Err(rename_err) = fs::rename(&tmp_path, path) {
-        // On Windows, fs::rename fails if destination exists and is temporarily held; replace cleanly.
+        // On Windows, fs::rename may fail if destination exists; preserve original in a `.bak`
+        // file before swapping so a failed rename never loses user configuration.
         #[cfg(windows)]
         {
             let _ = rename_err;
-            let _ = fs::remove_file(path);
+            let bak_path = parent.join(format!(".{stem}.bak.{}", Uuid::new_v4()));
+            let backed_up = path.exists() && fs::rename(path, &bak_path).is_ok();
             if let Err(retry_err) = fs::rename(&tmp_path, path) {
+                if backed_up {
+                    let _ = fs::rename(&bak_path, path);
+                }
                 let _ = fs::remove_file(&tmp_path);
                 return Err(format!("Failed to replace {}: {retry_err}", path.display()));
+            }
+            if backed_up {
+                let _ = fs::remove_file(&bak_path);
             }
         }
         #[cfg(not(windows))]

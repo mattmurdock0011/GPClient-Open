@@ -30,6 +30,7 @@ GPClient Open uses Android's `VpnService` API strictly to provide its core funct
 - **Biometrics (Android):** Handled solely by Android `BiometricPrompt` to unlock the app or authorize password export. GPClient Open never accesses biometric templates.
 - **Wi-Fi Network Name (SSID):** Read locally only if you configure *Trusted Wi-Fi Automation* rules.
 - **Update Check:** When enabled (*Settings → About*), the app makes a read-only HTTPS GET request to the GitHub Releases API (`api.github.com/repos/mattmurdock0011/GPClient-Open/releases/latest`) to check whether a newer open-source release is available.
+- **Network & DNS / IPv6 Check (User-Initiated):** Only when you explicitly tap *Run Network Check* under *Settings → Diagnostics*, the app sends lightweight HTTPS GET requests to `api4.ipify.org` and `api6.ipify.org` (`?format=text`, through your configured corporate proxy if set) to determine whether your public IPv4/IPv6 address is routed through the VPN.
 
 ### 5. Data Sharing & Third Parties
 GPClient Open shares **zero** personal data with third parties, advertisers, or analytics providers.
@@ -66,6 +67,7 @@ GPClient Open, Android `VpnService` API'sini yalnızca temel VPN istemcisi işle
 - **Biyometrik Kilit:** Yalnızca Android `BiometricPrompt` üzerinden yerel kilit açma/doğrulama için kullanılır; biyometrik veriye erişilmez.
 - **Wi-Fi Adı (SSID):** Yalnızca *Güvenilir Wi-Fi Otomasyonu* kuralı tanımlandığında yerel olarak okunur.
 - **Güncelleme Denetimi:** Açık bırakıldığında yeni sürüm kontrolü için GitHub Releases API'sine (`api.github.com`) salt-okunur GET isteği gönderilir.
+- **Ağ ve DNS / IPv6 Denetimi (Kullanıcı Tetikli):** Yalnızca *Ayarlar → Tanılama* altından *Ağ Denetimini Çalıştır* düğmesine bastığınızda, genel IPv4/IPv6 çıkışınızın VPN üzerinden geçip geçmediğini kontrol etmek için `api4.ipify.org` ve `api6.ipify.org` (`?format=text`, proxy tanımlıysa proxy üzerinden) adreslerine HTTPS GET isteği gönderilir.
 
 ### 5. Veri Paylaşımı ve Silme
 GPClient Open üçüncü taraflarla hiçbir kişisel veri paylaşmaz. Tüm profilleri, şifreleri ve günlükleri uygulama içinden silebilir veya uygulamayı kaldırarak cihazdaki tüm verileri kalıcı olarak temizleyebilirsiniz.

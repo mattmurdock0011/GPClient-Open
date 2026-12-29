@@ -32,6 +32,16 @@ function tokenizeShellCommand(cmd: string): string[] {
   let quote: "'" | '"' | null = null;
   for (let i = 0; i < cmd.length; i++) {
     const ch = cmd[i];
+    if (ch === "\\" && quote !== "'" && i + 1 < cmd.length) {
+      const nxt = cmd[i + 1];
+      if (nxt === "\n" || nxt === "\r") {
+        i += nxt === "\r" && cmd[i + 2] === "\n" ? 2 : 1;
+        continue;
+      }
+      cur += nxt;
+      i++;
+      continue;
+    }
     if (quote) {
       if (ch === quote) {
         quote = null;
@@ -136,17 +146,39 @@ export function parseOpenConnectCliCommand(input: string): ImportedProfileDraft 
       serverCertPin = next.trim();
       i++;
     } else if (tok.startsWith("-")) {
-      // Skip value-bearing single flags like --os win or --mtu 1380
+      // Skip value-bearing flags so paths/proxy URLs never overwrite the VPN server hostname.
       if (
         !tok.includes("=") &&
-        ["--os", "--mtu", "--reconnect-timeout", "--force-dpd", "--local-hostname", "--version-string", "-c", "-k", "--certificate", "--sslkey"].includes(tok) &&
+        [
+          "--os",
+          "--mtu",
+          "--reconnect-timeout",
+          "--force-dpd",
+          "--local-hostname",
+          "--version-string",
+          "--useragent",
+          "--proxy",
+          "-P",
+          "--cafile",
+          "--script",
+          "-s",
+          "--csd-wrapper",
+          "--cookie",
+          "-c",
+          "-k",
+          "--certificate",
+          "--sslkey",
+          "--key-password",
+          "--resolve",
+        ].includes(tok) &&
         next &&
         !next.startsWith("-")
       ) {
         i++;
       }
-    } else if (!tok.includes("=") && (tok.includes(".") || tok.includes(":"))) {
-      server = cleanServerHost(tok);
+    } else if (!tok.includes("=") && !tok.startsWith("/") && (tok.includes(".") || tok.includes(":"))) {
+      const candidate = cleanServerHost(tok);
+      if (candidate) server = candidate;
     }
   }
 

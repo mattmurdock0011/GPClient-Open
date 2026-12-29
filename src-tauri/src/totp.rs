@@ -17,7 +17,7 @@ pub fn normalize_totp_secret(raw: &str) -> Result<String, String> {
         return Err("TOTP secret cannot be empty.".to_string());
     }
 
-    let extracted = if trimmed.to_ascii_lowercase().starts_with("otpauth://") {
+    let mut extracted = if trimmed.to_ascii_lowercase().starts_with("otpauth://") {
         let query = trimmed
             .split_once('?')
             .map(|(_, q)| q)
@@ -46,6 +46,7 @@ pub fn normalize_totp_secret(raw: &str) -> Result<String, String> {
         .filter(|c| !c.is_whitespace() && *c != '-' && *c != '=')
         .map(|c| c.to_ascii_uppercase())
         .collect();
+    extracted.zeroize();
 
     if cleaned.len() < 8 {
         return Err("TOTP Base32 secret is too short (minimum 8 characters).".to_string());

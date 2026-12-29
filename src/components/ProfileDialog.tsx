@@ -99,6 +99,7 @@ export function ProfileDialog({
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const pinFetchSessionRef = useRef<number>(0);
 
   const stopTotpCamera = () => {
     cameraSessionRef.current += 1;
@@ -220,6 +221,13 @@ export function ProfileDialog({
       if (!dlg.open) dlg.showModal();
     } else {
       initializedKeyRef.current = null;
+      pinFetchSessionRef.current += 1;
+      setPassword("");
+      setTotpSecret("");
+      setClientCertPassword("");
+      setLiveTotp(null);
+      setCertInspection(null);
+      setFetchingPin(false);
       if (dlg.open) {
         stopTotpCamera();
         dlg.close();
@@ -263,6 +271,7 @@ export function ProfileDialog({
         return;
       }
       window.setTimeout(() => {
+        if (cameraSessionRef.current !== sessionId || !streamRef.current) return;
         const video = videoRef.current;
         if (!video) return;
         video.srcObject = stream;
@@ -270,7 +279,7 @@ export function ProfileDialog({
         const canvas = document.createElement("canvas");
         const ctx = canvas.getContext("2d", { willReadFrequently: true });
         const tick = () => {
-          if (!streamRef.current || !videoRef.current || !ctx) return;
+          if (cameraSessionRef.current !== sessionId || !streamRef.current || !videoRef.current || !ctx) return;
           if (video.readyState >= video.HAVE_ENOUGH_DATA && video.videoWidth > 0) {
             canvas.width = video.videoWidth;
             canvas.height = video.videoHeight;
@@ -296,6 +305,10 @@ export function ProfileDialog({
 
   const handlePickTotpQrImage = async (file: File | undefined) => {
     if (!file) return;
+    if (file.size > 10 * 1024 * 1024) {
+      setError(dict.profileDialog.totpQrInvalid);
+      return;
+    }
     setError(null);
     setTotpNotice(null);
     try {
@@ -304,13 +317,17 @@ export function ProfileDialog({
         createImageBitmap(file),
       ]);
       try {
+        const maxDim = 1600;
+        const scale = Math.min(1, maxDim / Math.max(bitmap.width || 1, bitmap.height || 1));
+        const w = Math.max(1, Math.round((bitmap.width || 1) * scale));
+        const h = Math.max(1, Math.round((bitmap.height || 1) * scale));
         const canvas = document.createElement("canvas");
-        canvas.width = bitmap.width;
-        canvas.height = bitmap.height;
+        canvas.width = w;
+        canvas.height = h;
         const ctx = canvas.getContext("2d");
         if (!ctx) return;
-        ctx.drawImage(bitmap, 0, 0);
-        const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(bitmap, 0, 0, w, h);
+        const imgData = ctx.getImageData(0, 0, w, h);
         const decoded = jsQR(imgData.data, imgData.width, imgData.height);
         if (!decoded?.data || !applyScannedTotpQr(decoded.data)) {
           setError(dict.profileDialog.totpQrInvalid);
@@ -384,6 +401,9 @@ export function ProfileDialog({
             : null
           : clientCertPassword || null,
       });
+      setPassword("");
+      setTotpSecret("");
+      setClientCertPassword("");
       onClose();
     } catch (err) {
       setError(String(err));
@@ -487,9 +507,13 @@ export function ProfileDialog({
                       const f = e.target.files?.[0];
                       e.target.value = "";
                       if (!f) return;
+                      if (f.size > 5 * 1024 * 1024) {
+                        setError(t.importInvalid);
+                        return;
+                      }
                       try {
                         const text = await f.text();
-                        const drafts = parseCiscoAnyConnectXml(text);
+                        const drafts = parseCiscoAnyConnectXml(text).slice(0, 256);
                         if (drafts.length === 0) {
                           setError(t.importInvalid);
                           return;
@@ -815,16 +839,19 @@ export function ProfileDialog({
                       className="inline-link-btn"
                       disabled={fetchingPin || !server.trim()}
                       onClick={async () => {
+                        const reqId = ++pinFetchSessionRef.current;
                         setFetchingPin(true);
                         setError(null);
                         try {
                           const info = await vpnApi.inspectServerCertificate(server.trim());
+                          if (pinFetchSessionRef.current !== reqId) return;
                           setServerCertPin(info.pinSha256);
                           setCertInspection(info);
                         } catch (err) {
+                          if (pinFetchSessionRef.current !== reqId) return;
                           setError(String(err));
                         } finally {
-                          setFetchingPin(false);
+                          if (pinFetchSessionRef.current === reqId) setFetchingPin(false);
                         }
                       }}
                     >
@@ -994,6 +1021,7 @@ export function ProfileDialog({
                   type="text"
                   className="text-input"
                   value={notes}
+                  disabled={isManaged}
                   onChange={(e) => setNotes(e.target.value)}
                   placeholder={t.notesPlaceholder}
                 />

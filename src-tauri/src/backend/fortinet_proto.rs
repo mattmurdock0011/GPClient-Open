@@ -50,10 +50,11 @@ pub struct FortiTunnelConfig {
 }
 
 /// Parses FortiGate `/remote/logincheck` response body (`ret=1`, `ret=2`, `ret=0`) + `SVPNCOOKIE` header.
+/// Supports FortiGate's standard comma-separated (`ret=1,redir=...`), `&`-separated, and newline-separated formats.
 #[allow(dead_code)]
 pub fn parse_logincheck_response(body: &str, svpn_cookie_hdr: Option<&str>) -> FortiAuthStep {
     let mut fields = std::collections::HashMap::<String, String>::new();
-    for part in body.split('&') {
+    for part in body.split(['&', ',']) {
         for line in part.lines() {
             if let Some((k, v)) = line.split_once('=') {
                 let key = k.trim().to_ascii_lowercase();
@@ -189,9 +190,17 @@ fn parse_forti_addr_attr(node: &roxmltree::Node<'_, '_>) -> Option<String> {
     let ip: Ipv4Addr = ip_str.parse().ok()?;
     let prefix = if let Some(mask_str) = node.attribute("mask") {
         let mask: Ipv4Addr = mask_str.trim().parse().ok()?;
-        u32::from(mask).count_ones() as u8
+        let m = u32::from(mask);
+        if m != 0 && m.leading_ones() + m.trailing_zeros() != 32 {
+            return None;
+        }
+        m.leading_ones() as u8
     } else if let Some(pfx_str) = node.attribute("prefix") {
-        pfx_str.trim().parse::<u8>().ok()?.min(32)
+        let p = pfx_str.trim().parse::<u8>().ok()?;
+        if p > 32 {
+            return None;
+        }
+        p
     } else {
         32
     };
@@ -202,6 +211,9 @@ fn parse_forti_addr_attr(node: &roxmltree::Node<'_, '_>) -> Option<String> {
 /// `[total_len_be16, 0x50, 0x50, ppp_len_be16, proto_be16, payload...]`.
 #[allow(dead_code)]
 pub fn encode_forti_ppp_frame(ppp_protocol: u16, payload: &[u8]) -> Vec<u8> {
+    if payload.len() > 65527 {
+        return Vec::new();
+    }
     let ppp_len = (2 + payload.len()) as u16;
     let total_len = 6 + ppp_len;
     let mut out = Vec::with_capacity(total_len as usize);

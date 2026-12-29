@@ -239,6 +239,7 @@ export interface EnvironmentInfo {
   logFilePath: string;
   configFilePath: string;
   backendKind: string;
+  lockedSettings?: string[];
 }
 
 export interface HipPreviewReport {

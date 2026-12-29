@@ -29,6 +29,7 @@ export function QrShareDialog({
   const [transferPin, setTransferPin] = useState("");
   const [qrDataUrl, setQrDataUrl] = useState("");
   const [uriText, setUriText] = useState("");
+  const [generating, setGenerating] = useState(false);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -38,23 +39,35 @@ export function QrShareDialog({
     if (profile && !dlg.open) {
       setIncludePassword(false);
       setTransferPin(generateTransferPin());
+      setQrDataUrl("");
+      setUriText("");
       setCopied(false);
       setError(null);
       dlg.showModal();
     }
-    if (!profile && dlg.open) {
-      dlg.close();
+    if (!profile) {
+      if (dlg.open) dlg.close();
+      setIncludePassword(false);
+      setTransferPin("");
+      setQrDataUrl("");
+      setUriText("");
+      setGenerating(false);
+      setCopied(false);
+      setError(null);
     }
   }, [profile]);
 
   useEffect(() => {
     if (!profile) return;
     let active = true;
+    setGenerating(true);
+    setQrDataUrl("");
+    setUriText("");
     (async () => {
       try {
         setError(null);
         let pwOpt: { password: string; pin: string } | null = null;
-        if (includePassword && profile.hasSavedPassword) {
+        if (includePassword && profile.hasSavedPassword && !profile.managed) {
           try {
             // Rust enforces Android BiometricPrompt once when biometricLock is enabled.
             const pw = await vpnApi.getProfilePasswordForExport(profile.id);
@@ -86,6 +99,8 @@ export function QrShareDialog({
         setQrDataUrl(dataUrl);
       } catch (err) {
         if (active) setError(String(err));
+      } finally {
+        if (active) setGenerating(false);
       }
     })();
     return () => {
@@ -167,7 +182,7 @@ export function QrShareDialog({
             </div>
           </div>
 
-          {profile.hasSavedPassword && (
+          {profile.hasSavedPassword && !profile.managed && (
             <label className="checkbox-row">
               <input
                 type="checkbox"
@@ -189,7 +204,7 @@ export function QrShareDialog({
             </label>
           )}
 
-          {includePassword && profile.hasSavedPassword && (
+          {includePassword && profile.hasSavedPassword && !profile.managed && (
             <div className="qr-pin-banner" role="status">
               <span className="setting-desc">{t.transferPinLabel}</span>
               <span className="qr-pin-code">{transferPin}</span>
@@ -199,7 +214,7 @@ export function QrShareDialog({
       )}
 
       <div className="dialog-footer">
-        <button type="button" className="btn" onClick={handleCopyUri} disabled={!uriText}>
+        <button type="button" className="btn" onClick={handleCopyUri} disabled={generating || !uriText}>
           {copied ? dict.common.copied : t.copyUriBtn}
         </button>
         <button type="button" className="btn btn-primary" onClick={onClose}>
@@ -350,6 +365,7 @@ export function QrImportDialog({
       };
 
       window.setTimeout(() => {
+        if (cameraSessionRef.current !== sessionId) return;
         const video = videoRef.current;
         if (video && streamRef.current) {
           video.srcObject = streamRef.current;
@@ -367,30 +383,40 @@ export function QrImportDialog({
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
+    if (file.size > 10 * 1024 * 1024) {
+      setError(t.errInvalidQr);
+      return;
+    }
     setError(null);
     const reader = new FileReader();
     reader.onload = () => {
       const img = new Image();
       img.onload = () => {
+        const maxDim = 1600;
+        const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+        const w = Math.max(1, Math.round((img.naturalWidth || 1) * scale));
+        const h = Math.max(1, Math.round((img.naturalHeight || 1) * scale));
         const canvas = canvasRef.current ?? document.createElement("canvas");
-        canvas.width = img.naturalWidth;
-        canvas.height = img.naturalHeight;
+        canvas.width = w;
+        canvas.height = h;
         const ctx = canvas.getContext("2d", { willReadFrequently: true });
         if (!ctx) {
           setError(t.errInvalidQr);
           return;
         }
-        ctx.drawImage(img, 0, 0);
-        const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        void import("jsqr").then(({ default: jsQR }) => {
-          const hit = jsQR(imgData.data, imgData.width, imgData.height);
-          if (hit?.data) {
-            setPasteValue(hit.data);
-            tryDecodeRaw(hit.data);
-          } else {
-            setError(t.errInvalidQr);
-          }
-        });
+        ctx.drawImage(img, 0, 0, w, h);
+        const imgData = ctx.getImageData(0, 0, w, h);
+        void import("jsqr")
+          .then(({ default: jsQR }) => {
+            const hit = jsQR(imgData.data, imgData.width, imgData.height);
+            if (hit?.data) {
+              setPasteValue(hit.data);
+              tryDecodeRaw(hit.data);
+            } else {
+              setError(t.errInvalidQr);
+            }
+          })
+          .catch(() => setError(t.errInvalidQr));
       };
       img.onerror = () => setError(t.errInvalidQr);
       img.src = String(reader.result);
@@ -412,7 +438,11 @@ export function QrImportDialog({
           return;
         }
         try {
-          password = await decryptPasswordWithPin(parsed.encryptedPassword, pin.trim());
+          password = await decryptPasswordWithPin(
+            parsed.encryptedPassword,
+            pin.trim(),
+            parsed.aadContext
+          );
         } catch {
           setError(t.errWrongPin);
           setSaving(false);
@@ -515,7 +545,7 @@ export function QrImportDialog({
               onChange={(e) => {
                 const v = e.target.value;
                 setPasteValue(v);
-                if (v.trim().startsWith("gpclient://") || v.trim().startsWith("{")) {
+                if (v.trim().toLowerCase().startsWith("gpclient://") || v.trim().startsWith("{")) {
                   tryDecodeRaw(v);
                 } else {
                   setParsed(null);

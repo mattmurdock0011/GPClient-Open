@@ -24,30 +24,38 @@ class GpQuickSettingsTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        val state = VpnBridge.getTileState()
-        if (state == VpnBridge.TILE_CONNECTED || state == VpnBridge.TILE_CONNECTING) {
-            VpnBridge.requestDisconnectFromNativeUi()
-            VpnBridge.updateTileState(this, VpnBridge.TILE_DISCONNECTED, "")
-            syncTileUi()
-            return
-        }
+        val action = Runnable {
+            val state = VpnBridge.getTileState()
+            if (state == VpnBridge.TILE_CONNECTED || state == VpnBridge.TILE_CONNECTING) {
+                VpnBridge.requestDisconnectFromNativeUi()
+                VpnBridge.updateTileState(this, VpnBridge.TILE_DISCONNECTED, "")
+                syncTileUi()
+                return@Runnable
+            }
 
-        VpnBridge.armQuickConnectFromTile()
-        val launchIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-            putExtra(EXTRA_QS_CONNECT, true)
+            VpnBridge.armQuickConnectFromTile()
+            val launchIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                putExtra(EXTRA_QS_CONNECT, true)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val pi = PendingIntent.getActivity(
+                    this,
+                    4109,
+                    launchIntent,
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                )
+                startActivityAndCollapse(pi)
+            } else {
+                @Suppress("DEPRECATION")
+                startActivityAndCollapse(launchIntent)
+            }
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val pi = PendingIntent.getActivity(
-                this,
-                4109,
-                launchIntent,
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-            )
-            startActivityAndCollapse(pi)
+        // Prevent terminating corporate VPN / Kill Switch or launching connect from a locked screen.
+        if (isLocked) {
+            unlockAndRun(action)
         } else {
-            @Suppress("DEPRECATION")
-            startActivityAndCollapse(launchIntent)
+            action.run()
         }
     }
 
@@ -55,7 +63,7 @@ class GpQuickSettingsTileService : TileService() {
         val tile = qsTile ?: return
         val isTr = Locale.getDefault().language.equals("tr", ignoreCase = true)
         val state = VpnBridge.getTileState()
-        val sub = VpnBridge.getTileSubtitle()
+        val sub = if (isLocked) "" else VpnBridge.getTileSubtitle()
 
         tile.label = "GPClient Open"
         when (state) {

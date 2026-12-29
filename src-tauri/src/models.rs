@@ -467,6 +467,8 @@ pub struct EnvironmentInfo {
     pub log_file_path: String,
     pub config_file_path: String,
     pub backend_kind: String,
+    #[serde(default)]
+    pub locked_settings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -699,10 +701,378 @@ pub fn windows_system32_exe(relative_name: &str) -> std::path::PathBuf {
         .join(relative_name)
 }
 
+/// Parses a server endpoint (`host`, `host:port`, `[::1]:443`, `https://host:port/path`)
+/// into `(bare_host, port)` safely handling bracketed and bare IPv6 literals.
+pub fn parse_host_port(raw: &str, default_port: u16) -> Option<(String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let without_scheme = if let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("HTTPS://"))
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("HTTP://"))
+    {
+        rest
+    } else if let Some((_, rest)) = trimmed.split_once("://") {
+        rest
+    } else {
+        trimmed
+    };
+    let host_port = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if host_port.is_empty() || host_port.starts_with('-') || host_port.contains('@') {
+        return None;
+    }
+    if let Some(after_open) = host_port.strip_prefix('[') {
+        let (ipv6, rest) = after_open.split_once(']')?;
+        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        let port = if let Some(p_str) = rest.strip_prefix(':') {
+            p_str.parse::<u16>().ok().filter(|p| *p > 0)?
+        } else if rest.is_empty() {
+            default_port
+        } else {
+            return None;
+        };
+        return Some((ipv6.to_string(), port));
+    }
+    if host_port.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Some((host_port.to_string(), default_port));
+    }
+    if let Some((h, p_str)) = host_port.rsplit_once(':') {
+        if h.is_empty() || h.contains(':') || h.starts_with('-') {
+            return None;
+        }
+        let port = p_str.parse::<u16>().ok().filter(|p| *p > 0)?;
+        Some((h.to_string(), port))
+    } else {
+        Some((host_port.to_string(), default_port))
+    }
+}
+
+/// Extracts only the normalized bare host (no scheme, path, query, brackets, or port).
+pub fn extract_bare_host_common(raw: &str) -> String {
+    parse_host_port(raw, 443)
+        .map(|(h, _)| h)
+        .unwrap_or_else(|| raw.trim().to_string())
+}
+
+/// Strictly validates a VPN portal or gateway host string (rejects leading `-`, `@`, `?`, `#`,
+/// whitespace, control chars, and path segments).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn is_safe_gateway_host(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 255 {
+        return false;
+    }
+    if trimmed.starts_with('-')
+        || trimmed.contains(['@', '?', '#', '/', '\\'])
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let Some((host, _port)) = parse_host_port(trimmed, 443) else {
+        return false;
+    };
+    if host.is_empty() || host.starts_with('-') || host.starts_with('.') {
+        return false;
+    }
+    if host.parse::<std::net::Ipv4Addr>().is_ok() || host.parse::<std::net::Ipv6Addr>().is_ok() {
+        return true;
+    }
+    host.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
 /// Resolves a Windows binary directly inside the authoritative Windows root directory (e.g. `explorer.exe`).
 #[cfg(windows)]
 pub fn windows_root_exe(name: &str) -> std::path::PathBuf {
     windows_system_root_dir().join(name)
+}
+
+/// Returns `true` if the current Windows process holds an elevated (Administrator) token.
+#[cfg(windows)]
+pub fn windows_is_elevated() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    if ok == 0 || token.is_null() {
+        return false;
+    }
+    let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut ret_len = 0u32;
+    let info_ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elev as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+    };
+    unsafe { CloseHandle(token) };
+    info_ok != 0 && elev.TokenIsElevated != 0
+}
+
+#[cfg(windows)]
+fn is_sid_admin_or_system(sid: windows_sys::Win32::Security::PSID) -> bool {
+    use windows_sys::Win32::Security::{
+        CreateWellKnownSid, EqualSid, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    };
+    if sid.is_null() {
+        return false;
+    }
+    for wk in [WinLocalSystemSid, WinBuiltinAdministratorsSid] {
+        let mut buf = [0u8; 68];
+        let mut len = buf.len() as u32;
+        if unsafe { CreateWellKnownSid(wk, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut len) } != 0
+            && unsafe { EqualSid(sid, buf.as_mut_ptr().cast()) } != 0
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn is_sid_unprivileged_group(sid: windows_sys::Win32::Security::PSID) -> bool {
+    use windows_sys::Win32::Security::{
+        CreateWellKnownSid, EqualSid, WinAuthenticatedUserSid, WinBuiltinUsersSid,
+        WinInteractiveSid, WinWorldSid,
+    };
+    if sid.is_null() {
+        return false;
+    }
+    for wk in [
+        WinWorldSid,
+        WinAuthenticatedUserSid,
+        WinBuiltinUsersSid,
+        WinInteractiveSid,
+    ] {
+        let mut buf = [0u8; 68];
+        let mut len = buf.len() as u32;
+        if unsafe { CreateWellKnownSid(wk, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut len) } != 0
+            && unsafe { EqualSid(sid, buf.as_mut_ptr().cast()) } != 0
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Verifies on Windows that `path` (and its parent directory when `path` is a file) is NOT a
+/// symlink/reparse point, is owned by `SYSTEM` or `Administrators`, and grants no write/delete/ACL
+/// modification rights to `Users`, `Authenticated Users`, `Interactive`, or `Everyone`.
+#[cfg(windows)]
+fn check_single_windows_path_admin_protected(path: &std::path::Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce,
+        GetSecurityDescriptorDacl, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    };
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+
+    const WRITE_OR_MODIFY_MASK: u32 = 0x4000_0000 // GENERIC_WRITE
+        | 0x1000_0000 // GENERIC_ALL
+        | 0x0001_0000 // DELETE
+        | 0x0004_0000 // WRITE_DAC
+        | 0x0008_0000 // WRITE_OWNER
+        | 0x0000_0002 // FILE_WRITE_DATA / FILE_ADD_FILE
+        | 0x0000_0004 // FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
+        | 0x0000_0010 // FILE_WRITE_EA
+        | 0x0000_0040 // FILE_DELETE_CHILD
+        | 0x0000_0100; // FILE_WRITE_ATTRIBUTES
+
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut owner_sid: PSID = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner_sid,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if status != 0 || sd.is_null() {
+        if !sd.is_null() {
+            unsafe { LocalFree(sd.cast()) };
+        }
+        return false;
+    }
+
+    let mut protected = is_sid_admin_or_system(owner_sid);
+    if protected {
+        let mut dacl_present = 0i32;
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut dacl_defaulted = 0i32;
+        if unsafe { GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted) } == 0
+            || dacl_present == 0
+            || dacl.is_null()
+        {
+            // NULL DACL grants full access to Everyone.
+            protected = false;
+        } else {
+            let ace_count = unsafe { (*dacl).AceCount };
+            for idx in 0..ace_count {
+                let mut ace_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+                if unsafe { GetAce(dacl, idx as u32, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+                    protected = false;
+                    break;
+                }
+                let header = unsafe { &*(ace_ptr as *const ACE_HEADER) };
+                if header.AceType == ACCESS_ALLOWED_ACE_TYPE {
+                    let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
+                    let sid_ptr: PSID = std::ptr::addr_of!(ace.SidStart) as PSID;
+                    // Skip inherit-only ACEs that don't apply to this object itself.
+                    const INHERIT_ONLY_ACE: u8 = 0x08;
+                    if (header.AceFlags & INHERIT_ONLY_ACE) != 0 {
+                        continue;
+                    }
+                    if (ace.Mask & WRITE_OR_MODIFY_MASK) != 0 && is_sid_unprivileged_group(sid_ptr) {
+                        protected = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe { LocalFree(sd.cast()) };
+    protected
+}
+
+#[cfg(windows)]
+pub fn windows_is_admin_protected_path(path: &std::path::Path) -> bool {
+    if !check_single_windows_path_admin_protected(path) {
+        return false;
+    }
+    if path.is_file()
+        && let Some(parent) = path.parent()
+    {
+        return check_single_windows_path_admin_protected(parent);
+    }
+    true
+}
+
+/// Ensures a protected directory under `C:\ProgramData\GPClientOpen\<subdir>` accessible only
+/// to `SYSTEM` and `Administrators` (used for elevated helper scripts & update installers to
+/// eliminate `%LOCALAPPDATA%` Medium->High integrity TOCTOU tampering).
+#[cfg(windows)]
+pub fn windows_secure_admin_dir(subdir: &str) -> Result<std::path::PathBuf, String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        SetNamedSecurityInfoW, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PSECURITY_DESCRIPTOR,
+        PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+
+    if subdir.is_empty()
+        || !subdir
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err("Invalid secure admin directory name.".to_string());
+    }
+
+    let root = windows_program_data_dir().join("GPClientOpen");
+    let target = root.join(subdir);
+
+    // SDDL: protected DACL granting full access solely to LocalSystem (SY) and Administrators (BA).
+    let sddl: Vec<u16> = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+
+    for dir in [&root, &target] {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("Failed to create secure directory {}: {e}", dir.display()))?;
+        if let Ok(meta) = std::fs::symlink_metadata(dir)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!("Refusing to use symlinked directory {}", dir.display()));
+        }
+        // Check existing ownership before touching ACLs so an attacker-owned pre-created dir is rejected.
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let mut sd_size = 0u32;
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                &mut sd_size,
+            )
+        } == 0
+            || sd.is_null()
+        {
+            return Err("Failed to build admin-only security descriptor.".to_string());
+        }
+        let mut dacl_present = 0i32;
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut dacl_defaulted = 0i32;
+        let got_dacl = unsafe {
+            GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+        };
+        if got_dacl == 0 || dacl_present == 0 || dacl.is_null() {
+            unsafe { LocalFree(sd.cast()) };
+            return Err("Failed to extract DACL for admin-only directory.".to_string());
+        }
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+        let rc = unsafe {
+            SetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null_mut(),
+            )
+        };
+        unsafe { LocalFree(sd.cast()) };
+        if rc != 0 {
+            return Err(format!(
+                "Failed to apply admin-only ACL on {} (error {rc}).",
+                dir.display()
+            ));
+        }
+        if !check_single_windows_path_admin_protected(dir) {
+            return Err(format!(
+                "Directory {} failed admin ownership/ACL verification.",
+                dir.display()
+            ));
+        }
+    }
+
+    Ok(target)
 }
 
 #[cfg(windows)]
@@ -844,16 +1214,13 @@ pub fn collect_openconnect_candidates(configured: Option<&str>) -> Vec<String> {
 
     #[cfg(windows)]
     {
+        let elevated = windows_is_elevated();
         // 2. Real installation directories first (preferred over shims because vpnc-script-win.js sits alongside)
         let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
         let pf_w64 = std::env::var("ProgramW6432").unwrap_or_else(|_| pf.clone());
         let pf_x86 =
             std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".to_string());
-        let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
-        let user_profile = std::env::var("USERPROFILE").unwrap_or_default();
         let sys_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
-        let choco_root =
-            std::env::var("ChocolateyInstall").unwrap_or_else(|_| r"C:\ProgramData\chocolatey".to_string());
 
         for base in [
             format!(r"{pf}\OpenConnect\{bin_name}"),
@@ -869,99 +1236,103 @@ pub fn collect_openconnect_candidates(configured: Option<&str>) -> Vec<String> {
             push_unique_candidate(&mut candidates, base);
         }
 
-        if !local_app.is_empty() {
-            push_unique_candidate(&mut candidates, format!(r"{local_app}\Programs\OpenConnect\{bin_name}"));
-            push_unique_candidate(
-                &mut candidates,
-                format!(r"{local_app}\Programs\OpenConnect-GUI\{bin_name}"),
-            );
-        }
+        // Only probe per-user writable locations (LocalAppData/Scoop/WinGet/Choco/HKCU PATH) when
+        // NOT running elevated; elevated sessions strictly require Admin-owned binaries.
+        if !elevated {
+            let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+            let user_profile = std::env::var("USERPROFILE").unwrap_or_default();
+            let choco_root = std::env::var("ChocolateyInstall")
+                .unwrap_or_else(|_| r"C:\ProgramData\chocolatey".to_string());
 
-        if !user_profile.is_empty() {
-            push_unique_candidate(
-                &mut candidates,
-                format!(r"{user_profile}\scoop\apps\openconnect\current\{bin_name}"),
-            );
-        }
+            if !local_app.is_empty() {
+                push_unique_candidate(&mut candidates, format!(r"{local_app}\Programs\OpenConnect\{bin_name}"));
+                push_unique_candidate(
+                    &mut candidates,
+                    format!(r"{local_app}\Programs\OpenConnect-GUI\{bin_name}"),
+                );
+            }
 
-        // Shallow scan of WinGet Packages directory for OpenConnect packages
-        if !local_app.is_empty() {
-            let winget_pkgs = std::path::Path::new(&local_app)
-                .join("Microsoft")
-                .join("WinGet")
-                .join("Packages");
-            if let Ok(entries) = std::fs::read_dir(&winget_pkgs) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                    if !name.contains("openconnect") {
-                        continue;
-                    }
-                    let root = entry.path();
-                    push_unique_candidate(&mut candidates, root.join(bin_name).to_string_lossy().to_string());
-                    if let Ok(sub) = std::fs::read_dir(&root) {
-                        for s in sub.flatten() {
-                            if s.path().is_dir() {
-                                push_unique_candidate(
-                                    &mut candidates,
-                                    s.path().join(bin_name).to_string_lossy().to_string(),
-                                );
+            if !user_profile.is_empty() {
+                push_unique_candidate(
+                    &mut candidates,
+                    format!(r"{user_profile}\scoop\apps\openconnect\current\{bin_name}"),
+                );
+            }
+
+            if !local_app.is_empty() {
+                let winget_pkgs = std::path::Path::new(&local_app)
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Packages");
+                if let Ok(entries) = std::fs::read_dir(&winget_pkgs) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                        if !name.contains("openconnect") {
+                            continue;
+                        }
+                        let root = entry.path();
+                        push_unique_candidate(&mut candidates, root.join(bin_name).to_string_lossy().to_string());
+                        if let Ok(sub) = std::fs::read_dir(&root) {
+                            for s in sub.flatten() {
+                                if s.path().is_dir() {
+                                    push_unique_candidate(
+                                        &mut candidates,
+                                        s.path().join(bin_name).to_string_lossy().to_string(),
+                                    );
+                                }
                             }
                         }
                     }
                 }
             }
-        }
 
-        for msys in [
-            r"C:\msys64\mingw64\bin\openconnect.exe",
-            r"C:\msys64\ucrt64\bin\openconnect.exe",
-            r"C:\msys64\clang64\bin\openconnect.exe",
-            r"C:\msys64\usr\bin\openconnect.exe",
-        ] {
-            push_unique_candidate(&mut candidates, msys.to_string());
-        }
+            for msys in [
+                r"C:\msys64\mingw64\bin\openconnect.exe",
+                r"C:\msys64\ucrt64\bin\openconnect.exe",
+                r"C:\msys64\clang64\bin\openconnect.exe",
+                r"C:\msys64\usr\bin\openconnect.exe",
+            ] {
+                push_unique_candidate(&mut candidates, msys.to_string());
+            }
 
-        // 3. Windows Registry App Paths / OpenConnect install keys
-        for reg_cand in read_windows_registry_openconnect_candidates() {
-            push_unique_candidate(&mut candidates, reg_cand);
-        }
+            for reg_cand in read_windows_registry_openconnect_candidates() {
+                push_unique_candidate(&mut candidates, reg_cand);
+            }
 
-        // 4. Package manager shims (Chocolatey, Scoop, WinGet)
-        push_unique_candidate(&mut candidates, format!(r"{choco_root}\bin\{bin_name}"));
-        push_unique_candidate(&mut candidates, r"C:\ProgramData\chocolatey\bin\openconnect.exe".to_string());
-        if !user_profile.is_empty() {
-            push_unique_candidate(&mut candidates, format!(r"{user_profile}\scoop\shims\{bin_name}"));
-        }
-        if !local_app.is_empty() {
-            push_unique_candidate(
-                &mut candidates,
-                format!(r"{local_app}\Microsoft\WinGet\Links\{bin_name}"),
-            );
-        }
+            push_unique_candidate(&mut candidates, format!(r"{choco_root}\bin\{bin_name}"));
+            push_unique_candidate(&mut candidates, r"C:\ProgramData\chocolatey\bin\openconnect.exe".to_string());
+            if !user_profile.is_empty() {
+                push_unique_candidate(&mut candidates, format!(r"{user_profile}\scoop\shims\{bin_name}"));
+            }
+            if !local_app.is_empty() {
+                push_unique_candidate(
+                    &mut candidates,
+                    format!(r"{local_app}\Microsoft\WinGet\Links\{bin_name}"),
+                );
+            }
 
-        // 5. Fresh Machine + User PATH from Windows Registry (catches installs done while app is running!)
-        for dir in read_windows_registry_path_dirs() {
-            push_unique_candidate(
-                &mut candidates,
-                std::path::Path::new(&dir)
-                    .join(bin_name)
-                    .to_string_lossy()
-                    .to_string(),
-            );
-        }
+            for dir in read_windows_registry_path_dirs() {
+                push_unique_candidate(
+                    &mut candidates,
+                    std::path::Path::new(&dir)
+                        .join(bin_name)
+                        .to_string_lossy()
+                        .to_string(),
+                );
+            }
 
-        // 6. Current process PATH
-        if let Ok(proc_path) = std::env::var("PATH") {
-            for dir in proc_path.split(';') {
-                let clean = dir.trim().trim_matches('"');
-                if !clean.is_empty() {
-                    push_unique_candidate(
-                        &mut candidates,
-                        std::path::Path::new(clean)
-                            .join(bin_name)
-                            .to_string_lossy()
-                            .to_string(),
-                    );
+            if let Ok(proc_path) = std::env::var("PATH") {
+                for dir in proc_path.split(';') {
+                    let clean = dir.trim().trim_matches('"');
+                    if !clean.is_empty() {
+                        push_unique_candidate(
+                            &mut candidates,
+                            std::path::Path::new(clean)
+                                .join(bin_name)
+                                .to_string_lossy()
+                                .to_string(),
+                        );
+                    }
                 }
             }
         }
@@ -1060,9 +1431,18 @@ pub fn probe_openconnect_binary(path: &str) -> Option<String> {
     if has_sep && !std::path::Path::new(trimmed).is_file() {
         return None;
     }
+    #[cfg(windows)]
+    if windows_is_elevated()
+        && !crate::embedded_openconnect::is_embedded_openconnect_path(trimmed)
+        && (!has_sep || !windows_is_admin_protected_path(std::path::Path::new(trimmed)))
+    {
+        return None;
+    }
 
     let mut cmd = std::process::Command::new(trimmed);
-    cmd.arg("--version");
+    cmd.arg("--version")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1070,7 +1450,25 @@ pub fn probe_openconnect_binary(path: &str) -> Option<String> {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let out = cmd.output().ok()?;
+    let mut child = cmd.spawn().ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    let exited = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break true,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    if !exited {
+        return None;
+    }
+    let out = child.wait_with_output().ok()?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     let combined_lower = format!("{stdout}\n{stderr}").to_ascii_lowercase();

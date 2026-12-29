@@ -151,7 +151,10 @@ pub fn parse_oncp_kmp_config(payload: &[u8]) -> NcTunnelConfig {
             let attr = payload[pos + 1];
             let len = u16::from_be_bytes([payload[pos + 2], payload[pos + 3]]) as usize;
             pos += 4;
-            if len == 0 || pos + len > payload.len() {
+            if len == 0 {
+                continue;
+            }
+            if pos + len > payload.len() {
                 break;
             }
             let val = &payload[pos..pos + len];
@@ -274,7 +277,11 @@ fn bytes_to_cidr(val: &[u8]) -> Option<String> {
     }
     let ip = Ipv4Addr::new(val[0], val[1], val[2], val[3]);
     let mask = Ipv4Addr::new(val[4], val[5], val[6], val[7]);
-    let prefix = u32::from(mask).count_ones() as u8;
+    let m = u32::from(mask);
+    if m != 0 && m.leading_ones() + m.trailing_zeros() != 32 {
+        return None;
+    }
+    let prefix = m.leading_ones() as u8;
     Some(format!("{ip}/{prefix}"))
 }
 
@@ -294,7 +301,11 @@ fn normalize_cidr(raw: &str) -> Option<String> {
         }
         p
     } else if let Ok(mask_ip) = mask_part.parse::<Ipv4Addr>() {
-        u32::from(mask_ip).count_ones() as u8
+        let m = u32::from(mask_ip);
+        if m != 0 && m.leading_ones() + m.trailing_zeros() != 32 {
+            return None;
+        }
+        m.leading_ones() as u8
     } else {
         return None;
     };

@@ -7,9 +7,35 @@ public final class IosVpnManager {
     public static let shared = IosVpnManager()
     private static let tunnelBundleId = "org.gpclientopen.desktop.PacketTunnel"
 
+    private let lock = NSLock()
     private var activeManager: NETunnelProviderManager?
 
     private init() {}
+
+    private func resolveManager(completion: @escaping (NETunnelProviderManager?, Error?) -> Void) {
+        lock.lock()
+        let cached = activeManager
+        lock.unlock()
+        if let cached {
+            completion(cached, nil)
+            return
+        }
+        NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, error in
+            if let error {
+                completion(nil, error)
+                return
+            }
+            let found = managers?.first(where: {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == Self.tunnelBundleId
+            })
+            if let found, let self {
+                self.lock.lock()
+                self.activeManager = found
+                self.lock.unlock()
+            }
+            completion(found, nil)
+        }
+    }
 
     public func startTunnel(configJson: String, completion: @escaping (Error?) -> Void) {
         NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, error in
@@ -34,8 +60,11 @@ public final class IosVpnManager {
                 if let srv = obj["server"] as? String, !srv.isEmpty {
                     proto.serverAddress = srv
                 }
-                if let killSwitch = obj["killSwitch"] as? Bool {
-                    proto.includeAllNetworks = killSwitch
+                let killSwitch = (obj["killSwitch"] as? Bool) ?? false
+                let allowLan = (obj["allowLan"] as? Bool) ?? false
+                proto.includeAllNetworks = killSwitch
+                if #available(iOS 14.2, *) {
+                    proto.excludeLocalNetworks = !killSwitch && allowLan
                 }
             }
 
@@ -53,7 +82,9 @@ public final class IosVpnManager {
                         completion(loadErr)
                         return
                     }
+                    self.lock.lock()
                     self.activeManager = manager
+                    self.lock.unlock()
                     do {
                         try manager.connection.startVPNTunnel()
                         completion(nil)
@@ -66,14 +97,18 @@ public final class IosVpnManager {
     }
 
     public func stopTunnel() {
-        activeManager?.connection.stopVPNTunnel()
+        resolveManager { manager, _ in
+            manager?.connection.stopVPNTunnel()
+        }
     }
 
     public func sendOtp(_ code: String) {
-        guard let session = activeManager?.connection as? NETunnelProviderSession,
-              let data = try? JSONSerialization.data(withJSONObject: ["action": "submitOtp", "code": code])
-        else { return }
-        try? session.sendProviderMessage(data) { _ in }
+        resolveManager { manager, _ in
+            guard let session = manager?.connection as? NETunnelProviderSession,
+                  let data = try? JSONSerialization.data(withJSONObject: ["action": "submitOtp", "code": code])
+            else { return }
+            try? session.sendProviderMessage(data) { _ in }
+        }
     }
 }
 
@@ -82,12 +117,19 @@ public func gpclient_swift_start_tunnel(_ configJson: UnsafePointer<CChar>?) -> 
     guard let ptr = configJson else { return -1 }
     let json = String(cString: ptr)
     let sem = DispatchSemaphore(value: 0)
-    var code: Int32 = 0
+    let lock = NSLock()
+    var code: Int32 = -2
     IosVpnManager.shared.startTunnel(configJson: json) { err in
-        if err != nil { code = -2 }
+        lock.lock()
+        code = (err == nil) ? 0 : -2
+        lock.unlock()
         sem.signal()
     }
-    _ = sem.wait(timeout: .now() + .seconds(15))
+    if sem.wait(timeout: .now() + .seconds(20)) == .timedOut {
+        return -3
+    }
+    lock.lock()
+    defer { lock.unlock() }
     return code
 }
 

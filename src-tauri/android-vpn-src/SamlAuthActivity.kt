@@ -32,10 +32,12 @@ import org.json.JSONTokener
 class SamlAuthActivity : Activity() {
     companion object {
         const val EXTRA_LOGIN_URL = "extra_saml_login_url"
+        const val EXTRA_EXPECTED_HOST = "extra_saml_expected_host"
     }
 
     private var webView: WebView? = null
     private var completed = false
+    private var expectedHost: String = ""
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -50,6 +52,7 @@ class SamlAuthActivity : Activity() {
             finish()
             return
         }
+        expectedHost = normalizeHost(intent?.getStringExtra(EXTRA_EXPECTED_HOST).orEmpty())
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -103,30 +106,34 @@ class SamlAuthActivity : Activity() {
                     request: WebResourceRequest?
                 ): Boolean {
                     val target = request?.url?.toString().orEmpty()
-                    return handleUrl(target)
+                    val isMainFrame = request?.isForMainFrame ?: false
+                    return handleUrl(target, isMainFrame)
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     if (completed || view == null) return
+                    val pageHost = normalizeHost(url.orEmpty())
+                    if (expectedHost.isNotEmpty() && !pageHost.equals(expectedHost, ignoreCase = true)) {
+                        return
+                    }
                     val js = """
                         (function() {
                           try {
-                            var h = document.documentElement ? document.documentElement.innerHTML : '';
                             var cookie = '';
-                            var m = h.match(/<prelogin-cookie[^>]*>([^<]+)<\/prelogin-cookie>/i);
-                            if (m && m[1]) cookie = m[1];
+                            var el = document.querySelector('prelogin-cookie');
+                            if (el && el.textContent) cookie = el.textContent.trim();
                             if (!cookie) {
                               var inp = document.querySelector('input[name="prelogin-cookie"]');
-                              if (inp && inp.value) cookie = inp.value;
+                              if (inp && inp.value) cookie = inp.value.trim();
                             }
                             if (!cookie) return '';
                             var user = '';
-                            var um = h.match(/<saml-username[^>]*>([^<]+)<\/saml-username>/i);
-                            if (um && um[1]) user = um[1];
+                            var uel = document.querySelector('saml-username');
+                            if (uel && uel.textContent) user = uel.textContent.trim();
                             if (!user) {
                               var uinp = document.querySelector('input[name="saml-username"]');
-                              if (uinp && uinp.value) user = uinp.value;
+                              if (uinp && uinp.value) user = uinp.value.trim();
                             }
                             return JSON.stringify({ cookie: cookie, user: user });
                           } catch (e) {}
@@ -176,12 +183,40 @@ class SamlAuthActivity : Activity() {
             WindowInsetsCompat.CONSUMED
         }
         ViewCompat.requestApplyInsets(root)
-        wv.loadUrl(loginUrl)
+        // Purge any residual SSO cookies/storage from prior crashes before loading IdP login page.
+        try {
+            val cm = CookieManager.getInstance()
+            WebStorage.getInstance().deleteAllData()
+            cm.removeAllCookies {
+                try {
+                    cm.flush()
+                } catch (_: Throwable) {
+                }
+                if (!isFinishing && !isDestroyed && webView === wv) {
+                    wv.loadUrl(loginUrl)
+                }
+            }
+        } catch (_: Throwable) {
+            wv.loadUrl(loginUrl)
+        }
     }
 
-    private fun handleUrl(url: String): Boolean {
+    private fun normalizeHost(raw: String): String {
+        return try {
+            val candidate = if (raw.contains("://")) raw else "https://$raw"
+            android.net.Uri.parse(candidate).host?.trim()?.lowercase().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    private fun handleUrl(url: String, isMainFrame: Boolean): Boolean {
         val low = url.lowercase()
         if (low.startsWith("globalprotectcallback:")) {
+            if (!isMainFrame) {
+                // Reject subframe callback hijacking
+                return true
+            }
             if (!completed) {
                 completed = true
                 VpnBridge.deliverSamlCallback(url, "")
@@ -194,14 +229,18 @@ class SamlAuthActivity : Activity() {
     }
 
     override fun onDestroy() {
-        if (!completed) {
+        if (!completed && !isChangingConfigurations) {
             completed = true
             VpnBridge.notifySamlCancelled()
         }
         try {
             val cm = CookieManager.getInstance()
-            cm.removeAllCookies(null)
-            cm.flush()
+            cm.removeAllCookies {
+                try {
+                    cm.flush()
+                } catch (_: Throwable) {
+                }
+            }
             WebStorage.getInstance().deleteAllData()
             webView?.apply {
                 stopLoading()

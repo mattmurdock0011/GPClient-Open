@@ -19,6 +19,8 @@ int32_t gpclient_swift_submit_otp(const char *code);
 int32_t gpclient_swift_keychain_set(const char *account, const char *secret);
 char *gpclient_swift_keychain_get(const char *account);
 int32_t gpclient_swift_keychain_delete(const char *account);
+int32_t gpclient_swift_biometric_available(void);
+int32_t gpclient_swift_authenticate_biometric(const char *reason);
 void gpclient_swift_free_string(char *ptr);
 
 #ifdef __cplusplus

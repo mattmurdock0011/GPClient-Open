@@ -907,18 +907,24 @@ Proxy-Connection: Keep-Alive\r\n\r\n"
 
         let mut resp = Vec::with_capacity(512);
         let mut one = [0u8; 1];
+        let mut complete = false;
         while resp.len() < 8192 {
             stream
                 .read_exact(&mut one)
                 .map_err(|e| format!("HTTP proxy CONNECT reply error: {e}"))?;
             resp.push(one[0]);
             if resp.ends_with(b"\r\n\r\n") {
+                complete = true;
                 break;
             }
         }
+        if !complete {
+            return Err("HTTP proxy CONNECT response header exceeded 8 KB limit.".to_string());
+        }
         let resp_str = String::from_utf8_lossy(&resp);
         let first_line = resp_str.lines().next().unwrap_or("");
-        if !first_line.contains(" 200") {
+        let status_code = first_line.split_whitespace().nth(1).unwrap_or("");
+        if status_code != "200" {
             return Err(format!("HTTP proxy rejected CONNECT tunnel: {first_line}"));
         }
         Ok(stream)
@@ -2157,9 +2163,21 @@ fn extract_saml_login_url(method: &str, decoded: &str) -> Option<String> {
     None
 }
 
-/// Parses a `globalprotectcallback:...` URI or SAML completion URL to extract `(username, prelogin_cookie)`.
+/// Parses a `globalprotectcallback:...` URI or same-origin HTTPS SAML completion URL
+/// to extract `(username, prelogin_cookie)`.
 #[allow(dead_code)]
 pub fn parse_saml_callback_url(raw_url: &str) -> Option<(Option<String>, String)> {
+    parse_saml_callback_url_for_host(raw_url, None)
+}
+
+/// Strictly parses a SAML callback URI: `globalprotectcallback:` is always accepted;
+/// query-string callbacks require `https://` AND (when `expected_host` is provided)
+/// a matching host to prevent open-redirect / cross-origin session fixation.
+#[allow(dead_code)]
+pub fn parse_saml_callback_url_for_host(
+    raw_url: &str,
+    expected_host: Option<&str>,
+) -> Option<(Option<String>, String)> {
     let trimmed = raw_url.trim();
     if let Some(rest) = trimmed.strip_prefix("globalprotectcallback:") {
         let payload = decode(rest).map(|c| c.into_owned()).unwrap_or_else(|_| rest.to_string());
@@ -2173,6 +2191,18 @@ pub fn parse_saml_callback_url(raw_url: &str) -> Option<(Option<String>, String)
         }
         if let Some((u, c)) = parse_cookie_from_query(&decoded_text) {
             return Some((u, c));
+        }
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("https://") {
+        return None;
+    }
+    if let Some(exp) = expected_host.map(str::trim).filter(|s| !s.is_empty()) {
+        let (nav_host, _) = crate::models::parse_host_port(trimmed, 443)?;
+        let (exp_bare, _) = crate::models::parse_host_port(exp, 443)?;
+        if !nav_host.eq_ignore_ascii_case(&exp_bare) {
+            return None;
         }
     }
     if let Some((_, query)) = trimmed.split_once('?') {
@@ -2760,8 +2790,9 @@ pub fn parse_sha256sums_for_asset(manifest_text: &str, asset_name: &str) -> Opti
             continue;
         }
         let mut parts = trimmed.split_whitespace();
-        let hash = parts.next()?;
-        let rest = parts.next()?;
+        let (Some(hash), Some(rest)) = (parts.next(), parts.next()) else {
+            continue;
+        };
         if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }

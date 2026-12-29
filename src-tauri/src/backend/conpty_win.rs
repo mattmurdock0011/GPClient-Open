@@ -191,10 +191,11 @@ impl ConPtyProcess {
                 return Err(format!("CreatePseudoConsole failed: 0x{hr:08X}"));
             }
 
-            // Prepare PROC_THREAD_ATTRIBUTE_LIST
+            // Prepare properly pointer-aligned PROC_THREAD_ATTRIBUTE_LIST
             let mut attr_size: usize = 0;
             InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut attr_size);
-            let mut attr_buf = vec![0u8; attr_size];
+            let word_len = attr_size.div_ceil(std::mem::size_of::<usize>()).max(1);
+            let mut attr_buf = vec![0usize; word_len];
             let attr_list = attr_buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
 
             if InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_size) == 0 {

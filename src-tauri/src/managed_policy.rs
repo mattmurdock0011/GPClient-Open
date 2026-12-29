@@ -85,8 +85,11 @@ pub fn managed_policy_candidates(config_dir: &Path) -> Vec<PathBuf> {
 
     #[cfg(windows)]
     {
+        let _ = config_dir;
         // Use authoritative Win32 SHGetKnownFolderPath(FOLDERID_ProgramData) so an unprivileged
         // user cannot shadow GPO/Intune managed policy by overriding %ProgramData%.
+        // Intentionally exclude user-writable %LOCALAPPDATA% on Windows to prevent policy spoofing
+        // and Medium->High integrity escalation via `lockedSettings.openconnectPath`.
         paths.push(
             crate::models::windows_program_data_dir()
                 .join("GPClientOpen")
@@ -96,6 +99,7 @@ pub fn managed_policy_candidates(config_dir: &Path) -> Vec<PathBuf> {
 
     #[cfg(target_os = "macos")]
     {
+        let _ = config_dir;
         paths.push(PathBuf::from(
             "/Library/Application Support/GPClientOpen/managed-profiles.json",
         ));
@@ -103,26 +107,107 @@ pub fn managed_policy_candidates(config_dir: &Path) -> Vec<PathBuf> {
 
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios"))))]
     {
+        let _ = config_dir;
         paths.push(PathBuf::from("/etc/gpclient-open/managed-profiles.json"));
     }
 
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent() {
-            paths.push(parent.join("managed-profiles.json"));
-        }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        paths.push(config_dir.join("managed-profiles.json"));
+    }
 
-    paths.push(config_dir.join("managed-profiles.json"));
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        paths.push(parent.join("managed-profiles.json"));
+    }
+
     paths
+}
+
+fn is_policy_file_trusted(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        if crate::models::windows_is_elevated() {
+            return crate::models::windows_is_admin_protected_path(path);
+        }
+        true
+    }
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return false;
+            }
+            let mode = meta.mode();
+            // Require non-group/world-writable file; owner must be root (0) or current uid.
+            let my_uid = unsafe { libc::getuid() };
+            return (meta.uid() == 0 || meta.uid() == my_uid) && (mode & 0o022) == 0;
+        }
+        false
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = path;
+        true
+    }
 }
 
 pub fn load_managed_policy(config_dir: &Path) -> Option<ManagedPolicy> {
     for candidate in managed_policy_candidates(config_dir) {
+        if !is_policy_file_trusted(&candidate) {
+            continue;
+        }
         if let Ok(raw) = fs::read_to_string(&candidate)
-            && let Ok(policy) = serde_json::from_str::<ManagedPolicy>(&raw) {
-                return Some(policy);
-            }
+            && let Ok(policy) = serde_json::from_str::<ManagedPolicy>(&raw)
+        {
+            return Some(policy);
+        }
     }
     None
+}
+
+/// Returns camelCase keys of settings locked by the active enterprise policy (for UI badges & disabling).
+pub fn locked_setting_keys(policy: Option<&ManagedPolicy>) -> Vec<String> {
+    let Some(policy) = policy else {
+        return Vec::new();
+    };
+    let lock = &policy.locked_settings;
+    let mut keys = Vec::new();
+    if lock.ignore_cert_errors.is_some() {
+        keys.push("ignoreCertErrors".to_string());
+    }
+    if lock.allow_desktop_hooks.is_some() {
+        keys.push("allowDesktopHooks".to_string());
+    }
+    if lock.force_tcp_transport.is_some() {
+        keys.push("forceTcpTransport".to_string());
+    }
+    if lock.hip_enabled.is_some() {
+        keys.push("hipEnabled".to_string());
+    }
+    if lock.hip_generation_mode.is_some() || lock.allow_desktop_hooks == Some(false) {
+        keys.push("hipGenerationMode".to_string());
+    }
+    if lock.openconnect_path.is_some() {
+        keys.push("openconnectPath".to_string());
+    }
+    if lock.proxy_url.is_some() {
+        keys.push("proxyUrl".to_string());
+    }
+    if lock.session_expiry_warn_minutes.is_some() {
+        keys.push("sessionExpiryWarnMinutes".to_string());
+    }
+    keys
+}
+
+/// Returns `true` when enterprise policy explicitly locks `ignoreCertErrors` to `false`.
+pub fn is_cert_errors_locked_false(config_dir: &Path) -> bool {
+    load_managed_policy(config_dir)
+        .and_then(|p| p.locked_settings.ignore_cert_errors)
+        == Some(false)
 }
 
 /// Applies admin-locked settings and upserts managed corporate profiles while preserving user credentials.
@@ -153,7 +238,13 @@ pub fn apply_managed_policy(store: &mut PersistedStore, policy: &ManagedPolicy) 
     }
     if let Some(ref v) = lock.openconnect_path {
         let p = v.trim();
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        #[cfg(windows)]
+        let valid = !p.is_empty()
+            && crate::models::is_valid_openconnect_filename(p)
+            && (!crate::models::windows_is_elevated()
+                || crate::embedded_openconnect::is_embedded_openconnect_path(p)
+                || crate::models::windows_is_admin_protected_path(Path::new(p)));
+        #[cfg(all(not(windows), not(any(target_os = "android", target_os = "ios"))))]
         let valid = !p.is_empty() && crate::models::is_valid_openconnect_filename(p);
         #[cfg(any(target_os = "android", target_os = "ios"))]
         let valid = !p.is_empty();
@@ -177,6 +268,8 @@ pub fn apply_managed_policy(store: &mut PersistedStore, policy: &ManagedPolicy) 
         }
 
         if let Some(existing) = store.profiles.iter_mut().find(|p| p.id == id) {
+            let endpoint_changed =
+                !existing.server.eq_ignore_ascii_case(server) || existing.protocol != spec.protocol;
             existing.name = name.to_string();
             existing.server = server.to_string();
             existing.protocol = spec.protocol.clone();
@@ -188,6 +281,12 @@ pub fn apply_managed_policy(store: &mut PersistedStore, policy: &ManagedPolicy) 
             }
             if !spec.notes.trim().is_empty() {
                 existing.notes = spec.notes.trim().to_string();
+            }
+            // Clear cached gateways whenever the managed endpoint changes or a mandatory cert pin
+            // is configured so tampered config.json `cachedGateways` cannot bypass the pinned portal.
+            if endpoint_changed || !existing.server_cert_pin.is_empty() {
+                existing.cached_gateways.clear();
+                existing.preferred_gateway = None;
             }
             // Authoritatively enforce routes, DNS, client cert, and disallow user-injected hooks on managed profiles
             existing.custom_include_routes = spec.custom_include_routes.clone();

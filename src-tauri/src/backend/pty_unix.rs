@@ -68,7 +68,7 @@ impl UnixPtyProcess {
             running: running.clone(),
         });
 
-        if let Some(mut out) = stdout {
+        let out_handle = stdout.map(|mut out| {
             let cb = on_chunk.clone();
             thread::spawn(move || {
                 let mut buf = [0u8; 4096];
@@ -78,10 +78,10 @@ impl UnixPtyProcess {
                     }
                     cb(String::from_utf8_lossy(&buf[..n]).to_string());
                 }
-            });
-        }
+            })
+        });
 
-        if let Some(mut err) = stderr {
+        let err_handle = stderr.map(|mut err| {
             let cb = on_chunk;
             thread::spawn(move || {
                 let mut buf = [0u8; 4096];
@@ -91,8 +91,8 @@ impl UnixPtyProcess {
                     }
                     cb(String::from_utf8_lossy(&buf[..n]).to_string());
                 }
-            });
-        }
+            })
+        });
 
         let waiter = Arc::clone(&session);
         thread::spawn(move || {
@@ -114,6 +114,12 @@ impl UnixPtyProcess {
                     }
                 }
                 thread::sleep(Duration::from_millis(120));
+            }
+            if let Some(h) = out_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = err_handle {
+                let _ = h.join();
             }
             waiter.running.store(false, Ordering::SeqCst);
             on_exit(exit_code);

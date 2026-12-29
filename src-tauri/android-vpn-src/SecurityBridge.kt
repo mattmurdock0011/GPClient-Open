@@ -2,6 +2,7 @@ package org.gpclientopen.desktop
 
 import android.app.Activity
 import android.content.Context
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -15,6 +16,7 @@ import java.security.KeyStore
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -28,6 +30,8 @@ object SecurityBridge {
     private const val KEY_ALIAS = "gpclient_open_vault_key_v1"
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
     private const val PREFIX_AKS1 = "AKS1:"
+    private const val PREFIX_AKS2 = "AKS2:"
+    private val VAULT_AAD_V2 = "gpclient-open-vault-v2".toByteArray(Charsets.UTF_8)
 
     @Volatile
     private var activityRef: WeakReference<Activity>? = null
@@ -36,21 +40,24 @@ object SecurityBridge {
         activityRef = WeakReference(activity)
     }
 
+    @Synchronized
     private fun getOrCreateHardwareKey(): SecretKey {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val existing = ks.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry
         if (existing != null) return existing.secretKey
 
         val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
-        val spec = KeyGenParameterSpec.Builder(
+        val builder = KeyGenParameterSpec.Builder(
             KEY_ALIAS,
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
         )
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
             .setKeySize(256)
-            .build()
-        keyGen.init(spec)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            builder.setUnlockedDeviceRequired(true)
+        }
+        keyGen.init(builder.build())
         return keyGen.generateKey()
     }
 
@@ -61,12 +68,13 @@ object SecurityBridge {
             val key = getOrCreateHardwareKey()
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, key)
+            cipher.updateAAD(VAULT_AAD_V2)
             val iv = cipher.iv
             val ct = cipher.doFinal(plainBytes)
             val combined = ByteArray(iv.size + ct.size)
             System.arraycopy(iv, 0, combined, 0, iv.size)
             System.arraycopy(ct, 0, combined, iv.size, ct.size)
-            PREFIX_AKS1 + Base64.encodeToString(combined, Base64.NO_WRAP)
+            PREFIX_AKS2 + Base64.encodeToString(combined, Base64.NO_WRAP)
         } catch (e: Throwable) {
             Log.e(TAG, "AndroidKeyStore encryptVault failed", e)
             ""
@@ -77,19 +85,25 @@ object SecurityBridge {
 
     @JvmStatic
     fun decryptVault(stored: String): String {
-        if (!stored.startsWith(PREFIX_AKS1)) {
+        val isV2 = stored.startsWith(PREFIX_AKS2)
+        val isV1 = stored.startsWith(PREFIX_AKS1)
+        if (!isV2 && !isV1) {
             // Backward-compatible transparent migration from pre-v1.1.0 plaintext FBE vault
             return stored
         }
         var plainBytes: ByteArray? = null
         return try {
-            val raw = Base64.decode(stored.removePrefix(PREFIX_AKS1), Base64.NO_WRAP)
+            val prefix = if (isV2) PREFIX_AKS2 else PREFIX_AKS1
+            val raw = Base64.decode(stored.removePrefix(prefix), Base64.NO_WRAP)
             if (raw.size <= 12) return ""
             val iv = raw.copyOfRange(0, 12)
             val ct = raw.copyOfRange(12, raw.size)
             val key = getOrCreateHardwareKey()
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+            if (isV2) {
+                cipher.updateAAD(VAULT_AAD_V2)
+            }
             plainBytes = cipher.doFinal(ct)
             String(plainBytes, Charsets.UTF_8)
         } catch (e: Throwable) {
@@ -100,14 +114,14 @@ object SecurityBridge {
         }
     }
 
+    private fun strongAuthenticators(): Int =
+        BiometricManager.Authenticators.BIOMETRIC_STRONG or
+            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+
     @JvmStatic
     fun isBiometricAvailable(context: Context): Boolean {
         return try {
-            val authenticators =
-                BiometricManager.Authenticators.BIOMETRIC_STRONG or
-                    BiometricManager.Authenticators.BIOMETRIC_WEAK or
-                    BiometricManager.Authenticators.DEVICE_CREDENTIAL
-            BiometricManager.from(context).canAuthenticate(authenticators) ==
+            BiometricManager.from(context).canAuthenticate(strongAuthenticators()) ==
                 BiometricManager.BIOMETRIC_SUCCESS
         } catch (e: Throwable) {
             Log.w(TAG, "isBiometricAvailable warning: ${e.message}")
@@ -122,6 +136,7 @@ object SecurityBridge {
 
         val latch = CountDownLatch(1)
         val granted = AtomicBoolean(false)
+        val promptRef = AtomicReference<BiometricPrompt?>(null)
 
         act.runOnUiThread {
             try {
@@ -138,16 +153,17 @@ object SecurityBridge {
                     }
                 }
                 val prompt = BiometricPrompt(act, executor, callback)
-                val info = BiometricPrompt.PromptInfo.Builder()
+                promptRef.set(prompt)
+                val infoBuilder = BiometricPrompt.PromptInfo.Builder()
                     .setTitle(title.ifBlank { "GPClient Open" })
                     .setSubtitle(subtitle)
-                    .setAllowedAuthenticators(
-                        BiometricManager.Authenticators.BIOMETRIC_STRONG or
-                            BiometricManager.Authenticators.BIOMETRIC_WEAK or
-                            BiometricManager.Authenticators.DEVICE_CREDENTIAL
-                    )
-                    .build()
-                prompt.authenticate(info)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    infoBuilder.setAllowedAuthenticators(strongAuthenticators())
+                } else {
+                    @Suppress("DEPRECATION")
+                    infoBuilder.setDeviceCredentialAllowed(true)
+                }
+                prompt.authenticate(infoBuilder.build())
             } catch (e: Throwable) {
                 Log.e(TAG, "BiometricPrompt failed", e)
                 granted.set(false)
@@ -155,7 +171,16 @@ object SecurityBridge {
             }
         }
 
-        latch.await(60, TimeUnit.SECONDS)
+        val completed = latch.await(60, TimeUnit.SECONDS)
+        if (!completed) {
+            act.runOnUiThread {
+                try {
+                    promptRef.get()?.cancelAuthentication()
+                } catch (_: Throwable) {
+                }
+            }
+            return false
+        }
         return granted.get()
     }
 }

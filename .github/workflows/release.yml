@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.9.5)"
+        description: "Release tag (e.g. v1.9.6)"
         required: true
-        default: "v1.9.5"
+        default: "v1.9.6"
 
 permissions:
   contents: read
@@ -25,6 +25,8 @@ jobs:
       release_id: ${{ steps.create.outputs.release_id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
       - name: Prepare draft GitHub Release
         id: create
@@ -32,18 +34,34 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
+          set -euo pipefail
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "$INPUT_TAG" ]; then
             TAG="$INPUT_TAG"
           else
             TAG="${GITHUB_REF_NAME}"
           fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
+            echo "Invalid release tag format: $TAG" >&2
+            exit 1
+          fi
 
-          SECTION=$(awk -v prefix="## ${TAG}" '
-            { sub(/\r$/, "") }
-            index($0, prefix) == 1 && (length($0) == length(prefix) || substr($0, length(prefix) + 1, 1) == " ") { found=1; next }
-            /^## / && found { exit }
-            found { print }
-          ' CHANGELOG.md)
+          SECTION=$(python3 - "$TAG" <<'PY'
+          import sys
+          tag = sys.argv[1]
+          prefix = f"## {tag}"
+          with open("CHANGELOG.md", "r", encoding="utf-8") as fh:
+              found = False
+              for raw in fh:
+                  line = raw.rstrip("\r\n")
+                  if not found:
+                      if line == prefix or line.startswith(prefix + " "):
+                          found = True
+                      continue
+                  if line.startswith("## "):
+                      break
+                  print(line)
+          PY
+          )
 
           {
             echo "## GPClient Open ${TAG}"
@@ -66,7 +84,8 @@ jobs:
             echo "See [\`CHANGELOG.md\`](https://github.com/mattmurdock0011/GPClient-Open/blob/main/CHANGELOG.md) for full details."
           } > release_notes.md
 
-          RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases" --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1 || true)
+          RELEASE_ID=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" \
+            --jq '.[] | "\(.tag_name)\t\(.id)"' | awk -F'\t' -v t="$TAG" '$1 == t { print $2; exit }' || true)
           if [ -n "$RELEASE_ID" ]; then
             gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
               -f name="GPClient Open ${TAG}" \
@@ -81,8 +100,8 @@ jobs:
               --jq '.id')
           fi
 
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "release_id=${RELEASE_ID}" >> "$GITHUB_OUTPUT"
+          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
+          printf 'release_id=%s\n' "$RELEASE_ID" >> "$GITHUB_OUTPUT"
 
   publish-tauri:
     name: Build (${{ matrix.label }})
@@ -110,6 +129,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -171,12 +192,7 @@ jobs:
           Copy-Item "src-tauri/embedded/THIRD_PARTY_LICENSES.txt" "$stage/THIRD_PARTY_LICENSES.txt"
           $zipName = "GPClient-Open_${ver}_windows-x64-portable.zip"
           Compress-Archive -Path "$stage/*" -DestinationPath $zipName -Force
-          $uploadUrl = (gh api "repos/${env:GITHUB_REPOSITORY}/releases/${env:RELEASE_ID}" --jq '.upload_url') -replace '\{\?name,label\}$', ''
-          curl.exe -fsSL -X POST `
-            -H "Authorization: Bearer ${env:GH_TOKEN}" `
-            -H "Content-Type: application/zip" `
-            --data-binary "@${zipName}" `
-            "${uploadUrl}?name=${zipName}" | Out-Null
+          gh release upload $env:TAG $zipName --clobber
           Write-Host "Uploaded ${zipName}"
 
   android-build:
@@ -187,6 +203,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -226,27 +244,43 @@ jobs:
           npx tauri android init --ci
           node scripts/sync-android-project.mjs
 
-      - name: Configure release signing (if secrets are provided)
+      - name: Configure release signing (required for official release APKs)
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          set -euo pipefail
+          umask 077
           if [ -n "$KEYSTORE_B64" ] && [ -n "$STORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
-            printf '%s' "$KEYSTORE_B64" | tr -d ' \t\r\n' | base64 -d > "$GITHUB_WORKSPACE/src-tauri/gen/android/release.keystore"
-            chmod 600 "$GITHUB_WORKSPACE/src-tauri/gen/android/release.keystore"
-            cat <<EOF > "$GITHUB_WORKSPACE/src-tauri/gen/android/keystore.properties"
-          storeFile=$GITHUB_WORKSPACE/src-tauri/gen/android/release.keystore
-          storePassword=$STORE_PASS
-          keyAlias=$KEY_ALIAS
-          keyPassword=$KEY_PASS
-          EOF
-            chmod 600 "$GITHUB_WORKSPACE/src-tauri/gen/android/keystore.properties"
+            KS_PATH="$GITHUB_WORKSPACE/src-tauri/gen/android/release.keystore"
+            printf '%s' "$KEYSTORE_B64" | tr -d ' \t\r\n' | base64 -d > "$KS_PATH"
+            python3 - "$GITHUB_WORKSPACE/src-tauri/gen/android/keystore.properties" "$KS_PATH" <<'PY'
+          import os, sys
+          def esc(val: str) -> str:
+              out = []
+              for i, ch in enumerate(val):
+                  if ch == "\\": out.append("\\\\")
+                  elif ch == "\n": out.append("\\n")
+                  elif ch == "\r": out.append("\\r")
+                  elif ch == "\t": out.append("\\t")
+                  elif ch in ("=", ":", "#", "!"): out.append("\\" + ch)
+                  elif ch == " " and i == 0: out.append("\\ ")
+                  else: out.append(ch)
+              return "".join(out)
+          prop_path, ks_path = sys.argv[1], sys.argv[2]
+          with open(prop_path, "w", encoding="utf-8") as fh:
+              fh.write(f"storeFile={esc(ks_path)}\n")
+              fh.write(f"storePassword={esc(os.environ['STORE_PASS'])}\n")
+              fh.write(f"keyAlias={esc(os.environ['KEY_ALIAS'])}\n")
+              fh.write(f"keyPassword={esc(os.environ['KEY_PASS'])}\n")
+          PY
+            chmod 600 "$KS_PATH" "$GITHUB_WORKSPACE/src-tauri/gen/android/keystore.properties"
             echo "ANDROID_SIGNED=true" >> "$GITHUB_ENV"
           else
-            echo "ANDROID_SIGNED=false" >> "$GITHUB_ENV"
-            echo "Android signing secrets not configured — building unsigned APK."
+            echo "Android signing secrets are required for official release APKs." >&2
+            exit 1
           fi
 
       - name: Build Android universal ARM APK
@@ -257,15 +291,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.create-release.outputs.tag }}
         run: |
+          set -euo pipefail
           VER="${TAG#v}"
           APK_DIR="src-tauri/gen/android/app/build/outputs/apk/universal/release"
-          if [ "$ANDROID_SIGNED" = "true" ] && [ -f "$APK_DIR/app-universal-release.apk" ]; then
-            SRC="$APK_DIR/app-universal-release.apk"
-            OUT="GPClient-Open_${VER}_android-arm.apk"
-          else
-            SRC=$(ls "$APK_DIR"/*.apk | head -n 1)
-            OUT="GPClient-Open_${VER}_android-arm-unsigned.apk"
+          SRC="$APK_DIR/app-universal-release.apk"
+          if [ ! -f "$SRC" ]; then
+            echo "Signed release APK missing at $SRC" >&2
+            exit 1
           fi
+          OUT="GPClient-Open_${VER}_android-arm.apk"
           cp "$SRC" "$OUT"
           gh release upload "$TAG" "$OUT" --clobber
 
@@ -278,7 +312,7 @@ jobs:
   publish-release:
     name: Publish Release
     needs: [create-release, publish-tauri, android-build]
-    if: ${{ !cancelled() && needs.create-release.result == 'success' }}
+    if: ${{ !cancelled() && needs.create-release.result == 'success' && needs.publish-tauri.result == 'success' && needs.android-build.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -288,6 +322,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
         run: |
+          set -euo pipefail
           ASSETS_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets")
           ASSETS=$(echo "$ASSETS_JSON" | jq 'length')
           echo "Uploaded assets count: ${ASSETS}"
@@ -304,6 +339,10 @@ jobs:
 
           mkdir -p release-checksums
           echo "$ASSETS_JSON" | jq -r '.[] | select(.name != "SHA256SUMS.txt") | "\(.id)\t\(.name)"' | while IFS=$'\t' read -r AID ANAME; do
+            if [[ "$ANAME" == */* || "$ANAME" == -* || "$ANAME" == *".."* ]]; then
+              echo "Unsafe asset name: $ANAME" >&2
+              exit 1
+            fi
             echo "Hashing ${ANAME}..."
             curl -fsSL \
               -H "Authorization: Bearer ${GH_TOKEN}" \
@@ -312,7 +351,7 @@ jobs:
               -o "release-checksums/${ANAME}"
           done
 
-          (cd release-checksums && sha256sum * | sort -k2 > ../SHA256SUMS.txt)
+          (cd release-checksums && sha256sum -- * | sort -k2 > ../SHA256SUMS.txt)
           cat SHA256SUMS.txt
 
           UPLOAD_URL=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --jq '.upload_url' | sed 's/{?name,label}//')

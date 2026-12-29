@@ -465,9 +465,22 @@ export function App() {
     const targetId = status.activeProfileId ?? store?.activeProfileId ?? store?.profiles[0]?.id;
     if (!targetId) return;
     await vpnApi.disconnectVpn();
-    window.setTimeout(() => {
-      void handleConnect(targetId).catch(() => {});
-    }, 900);
+    const deadline = Date.now() + 6000;
+    const waitDisconnect = async () => {
+      while (Date.now() < deadline) {
+        await new Promise((r) => window.setTimeout(r, 250));
+        try {
+          const [, live] = await vpnApi.getInitialState();
+          if (live.state === "disconnected" || live.state === "error") {
+            await handleConnect(targetId);
+            return;
+          }
+        } catch {
+          return;
+        }
+      }
+    };
+    void waitDisconnect();
   };
 
   const handleCheckUpdates = async () => {
@@ -503,11 +516,14 @@ export function App() {
   const handleRestoreProfiles = async (inputs: SaveProfileInput[]): Promise<number> => {
     let added = 0;
     let latest = store;
-    for (const item of inputs) {
-      latest = await vpnApi.saveProfile(item);
-      added += 1;
+    try {
+      for (const item of inputs) {
+        latest = await vpnApi.saveProfile(item);
+        added += 1;
+      }
+    } finally {
+      if (latest) setStore(latest);
     }
-    if (latest) setStore(latest);
     return added;
   };
 
@@ -612,7 +628,7 @@ export function App() {
       {
         id: "settings/about",
         label: dict.nav.about,
-        subtitle: `v${envInfo?.appVersion || "1.9.5"}`,
+        subtitle: `v${envInfo?.appVersion || "1.9.6"}`,
         icon: <IconInfo className="nav-icon" />,
       },
     ];
@@ -965,11 +981,15 @@ export function App() {
           void (async () => {
             await handleSelectProfile(profileId);
             const prof = store.profiles.find((p) => p.id === profileId);
-            if (prof?.hasSavedPassword && (status.state === "disconnected" || status.state === "error")) {
+            if (
+              prof &&
+              (prof.hasSavedPassword || prof.protocol === "gp") &&
+              (status.state === "disconnected" || status.state === "error")
+            ) {
               try {
                 await handleConnect(profileId);
               } catch {
-                // fallback to UI error display
+                // Error state is emitted by backend into ConnectView
               }
             }
           })();
@@ -1023,6 +1043,7 @@ export function App() {
       />
 
       <QrShareDialog
+        key={qrShareProfile?.id ?? "closed"}
         profile={qrShareProfile}
         biometricRequired={biometricAvailable && Boolean(store.settings.biometricLock)}
         dict={dict}

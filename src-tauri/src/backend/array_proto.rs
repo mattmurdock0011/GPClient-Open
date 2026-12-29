@@ -67,12 +67,18 @@ pub fn extract_array_session_cookie(set_cookies: &[String], body: &str) -> Optio
             }
     }
     if let Some(cap) = ARRAY_COOKIE_RE.captures(body)
-        && let Some(val) = cap.get(1) {
-            let s = val.as_str().trim().trim_matches('"').trim_matches('\'');
-            if !s.is_empty() && !s.eq_ignore_ascii_case("deleted") && s != "0" {
-                return Some(s.to_string());
-            }
+        && let Some(val) = cap.get(1)
+    {
+        let s = val.as_str().trim().trim_matches('"').trim_matches('\'');
+        if s.len() >= 12
+            && !s.eq_ignore_ascii_case("deleted")
+            && !s.eq_ignore_ascii_case("null")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Some(s.to_string());
         }
+    }
     None
 }
 
@@ -284,7 +290,11 @@ fn normalize_route(raw: &str) -> Option<String> {
         }
         p
     } else if let Ok(mask_ip) = mask_part.parse::<Ipv4Addr>() {
-        u32::from(mask_ip).count_ones() as u8
+        let m = u32::from(mask_ip);
+        if m != 0 && m.leading_ones() + m.trailing_zeros() != 32 {
+            return None;
+        }
+        m.leading_ones() as u8
     } else {
         return None;
     };
@@ -327,9 +337,6 @@ pub fn encode_array_frame(flags: u16, payload: &[u8]) -> Vec<u8> {
 pub fn decode_array_header(hdr: &[u8; 4]) -> Option<(u16, usize)> {
     let flags = u16::from_be_bytes([hdr[0], hdr[1]]);
     let plen = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
-    if plen > 65535 {
-        return None;
-    }
     Some((flags, plen))
 }
 

@@ -50,6 +50,13 @@ pub struct F5TunnelProfile {
     pub exclude_routes: Vec<String>,
 }
 
+impl Drop for F5TunnelProfile {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.session_id.zeroize();
+    }
+}
+
 /// Extracts `MRHSession=<token>` from HTTP `Set-Cookie` headers.
 pub fn extract_mrh_session(set_cookies: &[String]) -> Option<String> {
     for raw in set_cookies {
@@ -96,7 +103,17 @@ pub fn parse_f5_login_response(
     let loc_lower = location.unwrap_or("").to_ascii_lowercase();
     let lower = body.to_ascii_lowercase();
 
-    if loc_lower.contains("/vdesk/")
+    if loc_lower.contains("hangup.php3")
+        || loc_lower.contains("my.logout.php3")
+        || loc_lower.contains("errorcode=")
+    {
+        return F5LoginOutcome::Error(
+            "F5 BIG-IP rejected authentication or ended the session.".to_string(),
+        );
+    }
+
+    if loc_lower.contains("/vdesk/webtop")
+        || loc_lower.contains("/vdesk/vpn/")
         || loc_lower.contains("webtop")
         || lower.contains("/vdesk/webtop")
         || lower.contains("/vdesk/vpn/")
@@ -194,8 +211,12 @@ pub fn parse_f5_vpn_profile_xml(xml: &str, fallback_session: &str) -> Result<F5T
 
     let mut prof = F5TunnelProfile {
         session_id: fallback_session.to_string(),
+        resource_z: String::new(),
+        ip_address: String::new(),
         mtu: 1380,
-        ..Default::default()
+        dns_servers: Vec::new(),
+        include_routes: Vec::new(),
+        exclude_routes: Vec::new(),
     };
 
     for node in doc.descendants().filter(|n| n.is_element()) {
@@ -261,7 +282,7 @@ fn parse_f5_route_list(raw: &str, dest: &mut Vec<String>) {
                         dest.push(cidr);
                     }
                 i += 1;
-            } else if i + 1 < parts.len() && parts[i + 1].parse::<Ipv4Addr>().is_ok() {
+            } else if i + 1 < parts.len() && is_contiguous_ipv4_mask(parts[i + 1]) {
                 if let Some(cidr) = pair_to_cidr(parts[i], parts[i + 1])
                     && !dest.contains(&cidr) {
                         dest.push(cidr);
@@ -278,6 +299,14 @@ fn parse_f5_route_list(raw: &str, dest: &mut Vec<String>) {
     }
 }
 
+fn is_contiguous_ipv4_mask(raw: &str) -> bool {
+    let Ok(mask_ip) = raw.parse::<Ipv4Addr>() else {
+        return false;
+    };
+    let m = u32::from(mask_ip);
+    m == 0 || m.leading_ones() + m.trailing_zeros() == 32
+}
+
 fn pair_to_cidr(ip_str: &str, mask_part: &str) -> Option<String> {
     let ip: Ipv4Addr = ip_str.parse().ok()?;
     let prefix = if let Ok(p) = mask_part.parse::<u8>() {
@@ -286,7 +315,11 @@ fn pair_to_cidr(ip_str: &str, mask_part: &str) -> Option<String> {
         }
         p
     } else if let Ok(mask_ip) = mask_part.parse::<Ipv4Addr>() {
-        u32::from(mask_ip).count_ones() as u8
+        let m = u32::from(mask_ip);
+        if m != 0 && m.leading_ones() + m.trailing_zeros() != 32 {
+            return None;
+        }
+        m.leading_ones() as u8
     } else {
         return None;
     };

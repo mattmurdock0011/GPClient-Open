@@ -17,8 +17,8 @@ export interface EncryptedPasswordBlob {
   it?: number; // PBKDF2-SHA256 iterations (defaults to 100_000 for legacy QRs)
 }
 
-interface QrPayloadV1 {
-  v: 1;
+interface QrPayloadBase {
+  v: 1 | 2;
   n: string;
   s: string;
   p: VpnProtocol;
@@ -37,6 +37,8 @@ interface QrPayloadV1 {
 export interface ParsedQrProfile {
   profile: Omit<SaveProfileInput, "id" | "password">;
   encryptedPassword: EncryptedPasswordBlob | null;
+  legacyUnboundAad?: boolean;
+  aadContext?: Uint8Array<ArrayBuffer>;
 }
 
 function bytesToBase64Url(bytes: Uint8Array): string {
@@ -106,17 +108,48 @@ async function deriveAesKey(
   );
 }
 
+function buildQrAadBytes(payload: Omit<QrPayloadBase, "enc">, iterations: number): Uint8Array<ArrayBuffer> {
+  const canonical = JSON.stringify({
+    v: payload.v,
+    s: payload.s,
+    p: payload.p,
+    dg: payload.dg,
+    ag: payload.ag ?? "",
+    u: payload.u ?? "",
+    cp: payload.cp ?? "",
+    inc: payload.inc ?? [],
+    exc: payload.exc ?? [],
+    dns: payload.dns ?? [],
+    it: iterations,
+  });
+  const encoded = new TextEncoder().encode(canonical);
+  const out = new Uint8Array(new ArrayBuffer(encoded.length));
+  out.set(encoded);
+  return out;
+}
+
+function sanitizeStringList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((x): x is string => typeof x === "string")
+    .map((x) => x.trim())
+    .filter((x) => x.length > 0 && x.length <= 255)
+    .slice(0, 64);
+}
+
 export async function encryptPasswordWithPin(
   password: string,
-  pin: string
+  pin: string,
+  aad?: Uint8Array<ArrayBuffer>
 ): Promise<EncryptedPasswordBlob> {
   const salt = new Uint8Array(new ArrayBuffer(16));
   const iv = new Uint8Array(new ArrayBuffer(12));
   crypto.getRandomValues(salt);
   crypto.getRandomValues(iv);
   const key = await deriveAesKey(pin, salt, QR_PBKDF2_ITERATIONS);
+  const algo: AesGcmParams = aad ? { name: "AES-GCM", iv, additionalData: aad } : { name: "AES-GCM", iv };
   const cipher = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv },
+    algo,
     key,
     new TextEncoder().encode(password)
   );
@@ -130,23 +163,37 @@ export async function encryptPasswordWithPin(
 
 export async function decryptPasswordWithPin(
   blob: EncryptedPasswordBlob,
-  pin: string
+  pin: string,
+  aad?: Uint8Array<ArrayBuffer>
 ): Promise<string> {
-  const salt = base64UrlToBytes(blob.s);
-  const iv = base64UrlToBytes(blob.iv);
-  const ct = base64UrlToBytes(blob.ct);
-  if (salt.length < 16 || iv.length !== 12 || ct.length < 16) {
+  let salt: Uint8Array<ArrayBuffer>;
+  let iv: Uint8Array<ArrayBuffer>;
+  let ct: Uint8Array<ArrayBuffer>;
+  try {
+    salt = base64UrlToBytes(blob.s);
+    iv = base64UrlToBytes(blob.iv);
+    ct = base64UrlToBytes(blob.ct);
+  } catch {
     throw new Error("INVALID_QR");
   }
-  const iterations =
-    typeof blob.it === "number" &&
-    Number.isSafeInteger(blob.it) &&
-    blob.it >= 50_000 &&
-    blob.it <= 1_000_000
-      ? blob.it
-      : LEGACY_QR_PBKDF2_ITERATIONS;
+  if (salt.length < 16 || salt.length > 64 || iv.length !== 12 || ct.length < 16) {
+    throw new Error("INVALID_QR");
+  }
+  let iterations = LEGACY_QR_PBKDF2_ITERATIONS;
+  if (blob.it !== undefined) {
+    if (
+      typeof blob.it !== "number" ||
+      !Number.isSafeInteger(blob.it) ||
+      blob.it < 50_000 ||
+      blob.it > 1_000_000
+    ) {
+      throw new Error("INVALID_QR");
+    }
+    iterations = blob.it;
+  }
   const key = await deriveAesKey(pin, salt, iterations);
-  const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ct);
+  const algo: AesGcmParams = aad ? { name: "AES-GCM", iv, additionalData: aad } : { name: "AES-GCM", iv };
+  const plain = await crypto.subtle.decrypt(algo, key, ct);
   return new TextDecoder().decode(plain);
 }
 
@@ -154,8 +201,9 @@ export async function encodeProfileToQrUri(
   profile: VpnProfile,
   passwordToEncrypt?: { password: string; pin: string } | null
 ): Promise<string> {
-  const payload: QrPayloadV1 = {
-    v: 1,
+  const hasPassword = Boolean(passwordToEncrypt && passwordToEncrypt.password);
+  const payload: QrPayloadBase = {
+    v: hasPassword ? 2 : 1,
     n: profile.name.trim(),
     s: profile.server.trim(),
     p: profile.protocol,
@@ -166,19 +214,22 @@ export async function encodeProfileToQrUri(
   if (profile.environment?.trim()) payload.env = profile.environment.trim().toLowerCase();
   if (profile.serverCertPin.trim()) payload.cp = profile.serverCertPin.trim();
   if (profile.notes.trim()) payload.nt = profile.notes.trim();
-  if (profile.customIncludeRoutes?.length) payload.inc = profile.customIncludeRoutes;
-  if (profile.customExcludeRoutes?.length) payload.exc = profile.customExcludeRoutes;
-  if (profile.customDns?.length) payload.dns = profile.customDns;
+  if (profile.customIncludeRoutes?.length) payload.inc = sanitizeStringList(profile.customIncludeRoutes);
+  if (profile.customExcludeRoutes?.length) payload.exc = sanitizeStringList(profile.customExcludeRoutes);
+  if (profile.customDns?.length) payload.dns = sanitizeStringList(profile.customDns);
 
-  if (passwordToEncrypt && passwordToEncrypt.password) {
+  if (hasPassword && passwordToEncrypt) {
+    // v2 binds encrypted password to server, protocol, cert pin, routes, and DNS via AES-GCM AAD.
+    const aad = buildQrAadBytes(payload, QR_PBKDF2_ITERATIONS);
     payload.enc = await encryptPasswordWithPin(
       passwordToEncrypt.password,
-      passwordToEncrypt.pin
+      passwordToEncrypt.pin,
+      aad
     );
   }
 
   const encoded = bytesToBase64Url(new TextEncoder().encode(JSON.stringify(payload)));
-  return `gpclient://import?v=1&d=${encoded}`;
+  return `gpclient://import?v=${payload.v}&d=${encoded}`;
 }
 
 export function parseProfileFromQrUri(rawInput: string): ParsedQrProfile {
@@ -197,39 +248,91 @@ export function parseProfileFromQrUri(rawInput: string): ParsedQrProfile {
     const params = new URLSearchParams(trimmed.slice(queryIdx + 1));
     const d = params.get("d");
     if (!d) throw new Error("INVALID_QR");
-    jsonStr = new TextDecoder().decode(base64UrlToBytes(d));
+    try {
+      jsonStr = new TextDecoder("utf-8", { fatal: true }).decode(base64UrlToBytes(d));
+    } catch {
+      throw new Error("INVALID_QR");
+    }
   }
 
-  const data = JSON.parse(jsonStr) as Partial<QrPayloadV1>;
-  if (!data || data.v !== 1 || typeof data.s !== "string" || !data.s.trim()) {
+  let rawData: unknown;
+  try {
+    rawData = JSON.parse(jsonStr);
+  } catch {
+    throw new Error("INVALID_QR");
+  }
+  if (!rawData || typeof rawData !== "object" || Array.isArray(rawData)) {
+    throw new Error("INVALID_QR");
+  }
+  const data = rawData as Partial<QrPayloadBase>;
+  if ((data.v !== 1 && data.v !== 2) || typeof data.s !== "string" || !data.s.trim()) {
     throw new Error("INVALID_QR");
   }
   const protocol: VpnProtocol =
     data.p && VALID_PROTOCOLS.includes(data.p) ? data.p : "gp";
 
-  const encryptedPassword =
+  let encryptedPassword: EncryptedPasswordBlob | null = null;
+  if (
     data.enc &&
+    typeof data.enc === "object" &&
     typeof data.enc.s === "string" &&
     typeof data.enc.iv === "string" &&
     typeof data.enc.ct === "string"
-      ? data.enc
-      : null;
+  ) {
+    encryptedPassword = {
+      s: data.enc.s,
+      iv: data.enc.iv,
+      ct: data.enc.ct,
+      ...(typeof data.enc.it === "number" ? { it: data.enc.it } : {}),
+    };
+  }
+
+  const inc = sanitizeStringList(data.inc);
+  const exc = sanitizeStringList(data.exc);
+  const dns = sanitizeStringList(data.dns);
+  const ag = typeof data.ag === "string" ? data.ag.trim() : "";
+  const u = typeof data.u === "string" ? data.u.trim() : "";
+  const cp = typeof data.cp === "string" ? data.cp.trim() : "";
+  const dg = Boolean(data.dg);
+  const srv = data.s.trim();
+
+  const aadContext =
+    data.v === 2 && encryptedPassword
+      ? buildQrAadBytes(
+          {
+            v: 2,
+            n: typeof data.n === "string" ? data.n.trim() : "",
+            s: srv,
+            p: protocol,
+            dg,
+            ...(ag ? { ag } : {}),
+            ...(u ? { u } : {}),
+            ...(cp ? { cp } : {}),
+            ...(inc.length ? { inc } : {}),
+            ...(exc.length ? { exc } : {}),
+            ...(dns.length ? { dns } : {}),
+          },
+          encryptedPassword.it ?? LEGACY_QR_PBKDF2_ITERATIONS
+        )
+      : undefined;
 
   return {
     profile: {
-      name: (data.n && data.n.trim()) || data.s.trim(),
-      server: data.s.trim(),
+      name: (typeof data.n === "string" && data.n.trim()) || srv,
+      server: srv,
       protocol,
-      useDirectGateway: Boolean(data.dg),
-      authGroup: typeof data.ag === "string" ? data.ag.trim() : "",
-      username: typeof data.u === "string" ? data.u.trim() : "",
+      useDirectGateway: dg,
+      authGroup: ag,
+      username: u,
       environment: typeof data.env === "string" ? data.env.trim().toLowerCase() : "",
-      serverCertPin: typeof data.cp === "string" ? data.cp.trim() : "",
+      serverCertPin: cp,
       notes: typeof data.nt === "string" ? data.nt.trim() : "",
-      customIncludeRoutes: Array.isArray(data.inc) ? data.inc.filter((x): x is string => typeof x === "string") : [],
-      customExcludeRoutes: Array.isArray(data.exc) ? data.exc.filter((x): x is string => typeof x === "string") : [],
-      customDns: Array.isArray(data.dns) ? data.dns.filter((x): x is string => typeof x === "string") : [],
+      customIncludeRoutes: inc,
+      customExcludeRoutes: exc,
+      customDns: dns,
     },
     encryptedPassword,
+    legacyUnboundAad: data.v === 1 && Boolean(encryptedPassword),
+    aadContext,
   };
 }

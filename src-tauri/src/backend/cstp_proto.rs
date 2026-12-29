@@ -204,19 +204,16 @@ pub fn parse_cstp_auth_xml(xml: &str) -> CstpAuthStep {
     }
 }
 
-fn netmask_to_prefix(mask: &str) -> u32 {
+fn netmask_to_prefix(mask: &str) -> Option<u32> {
     if let Ok(p) = mask.trim().parse::<u32>() {
-        return p.min(32);
+        return (p <= 32).then_some(p);
     }
-    let parts: Vec<u8> = mask
-        .trim()
-        .split('.')
-        .filter_map(|s| s.parse::<u8>().ok())
-        .collect();
-    if parts.len() != 4 {
-        return 32;
+    let mask_ip: std::net::Ipv4Addr = mask.trim().parse().ok()?;
+    let m = u32::from(mask_ip);
+    if m != 0 && m.leading_ones() + m.trailing_zeros() != 32 {
+        return None;
     }
-    u32::from_be_bytes([parts[0], parts[1], parts[2], parts[3]]).count_ones()
+    Some(m.leading_ones())
 }
 
 /// Parses `CONNECT /CSCOSSLC/tunnel` HTTP response headers into `CstpTunnelConfig`.
@@ -224,7 +221,8 @@ fn netmask_to_prefix(mask: &str) -> u32 {
 pub fn parse_cstp_connect_headers(raw_headers: &str) -> Result<CstpTunnelConfig, String> {
     let mut lines = raw_headers.lines();
     let status_line = lines.next().unwrap_or("");
-    if !status_line.contains(" 200") {
+    let status_code = status_line.split_whitespace().nth(1).unwrap_or("");
+    if status_code != "200" {
         return Err(format!("AnyConnect CSTP connection rejected: {status_line}"));
     }
 
@@ -241,7 +239,11 @@ pub fn parse_cstp_connect_headers(raw_headers: &str) -> Result<CstpTunnelConfig,
         let key = k.trim().to_ascii_lowercase();
         let val = v.trim();
         match key.as_str() {
-            "x-cstp-address" => ip_address = val.to_string(),
+            "x-cstp-address" => {
+                if let Ok(ip) = val.parse::<std::net::Ipv4Addr>() {
+                    ip_address = ip.to_string();
+                }
+            }
             "x-cstp-mtu" => {
                 if let Ok(m) = val.parse::<u32>()
                     && (576..=1500).contains(&m) {
@@ -249,21 +251,30 @@ pub fn parse_cstp_connect_headers(raw_headers: &str) -> Result<CstpTunnelConfig,
                     }
             }
             "x-cstp-dns" => {
-                if !val.is_empty() && !val.contains(':') && !dns_servers.iter().any(|d| d == val) {
-                    dns_servers.push(val.to_string());
+                if let Ok(ip) = val.parse::<std::net::Ipv4Addr>() {
+                    let s = ip.to_string();
+                    if !dns_servers.iter().any(|d| d == &s) {
+                        dns_servers.push(s);
+                    }
                 }
             }
             "x-cstp-split-include" => {
-                if let Some((net, mask)) = val.split_once('/') {
-                    let cidr = format!("{}/{}", net.trim(), netmask_to_prefix(mask));
+                if let Some((net, mask)) = val.split_once('/')
+                    && let Ok(net_ip) = net.trim().parse::<std::net::Ipv4Addr>()
+                    && let Some(prefix) = netmask_to_prefix(mask)
+                {
+                    let cidr = format!("{net_ip}/{prefix}");
                     if !include_routes.iter().any(|r| r == &cidr) {
                         include_routes.push(cidr);
                     }
                 }
             }
             "x-cstp-split-exclude" => {
-                if let Some((net, mask)) = val.split_once('/') {
-                    let cidr = format!("{}/{}", net.trim(), netmask_to_prefix(mask));
+                if let Some((net, mask)) = val.split_once('/')
+                    && let Ok(net_ip) = net.trim().parse::<std::net::Ipv4Addr>()
+                    && let Some(prefix) = netmask_to_prefix(mask)
+                {
+                    let cidr = format!("{net_ip}/{prefix}");
                     if !exclude_routes.iter().any(|r| r == &cidr) {
                         exclude_routes.push(cidr);
                     }

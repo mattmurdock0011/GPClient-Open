@@ -1,6 +1,6 @@
 [package]
 name = "gpclient-open"
-version = "1.9.5"
+version = "1.9.6"
 description = "Cross-platform OpenConnect & GlobalProtect VPN client built with Rust and Tauri"
 authors = ["GPClient Open Contributors"]
 license = "GPL-3.0-or-later"
@@ -20,14 +20,14 @@ tauri-plugin-dialog = "2.9"
 tauri-plugin-opener = "2.7"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-tokio = { version = "1.55", features = ["full"] }
+tokio = { version = "1.55", features = ["rt-multi-thread", "sync", "time"] }
 uuid = { version = "1.30", features = ["v4"] }
 chrono = { version = "0.4.46", features = ["serde"] }
 dirs = "7.0"
 regex = "1.13"
 roxmltree = "0.21"
 urlencoding = "2.1"
-aes = "0.8"
+aes = { version = "0.8", features = ["zeroize"] }
 cbc = "0.1"
 hmac = "0.12"
 sha1 = "0.10"
@@ -62,7 +62,9 @@ windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_Pipes",
