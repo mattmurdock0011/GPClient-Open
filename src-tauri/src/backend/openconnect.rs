@@ -3857,7 +3857,7 @@ pub struct SplitDnsContext {
 }
 
 /// Parses the post-connect split-DNS metadata emitted by `gpclient_vpnc_wrapper.js`:
-/// `[GPClient Open] Split-DNS context: tun=20 ip=10.44.25.236 dns=10.218.128.140,10.207.128.119`
+/// `[GPClient Open] Split-DNS context: tun=20 ip=10.10.0.42 dns=10.0.0.53,10.0.0.54`
 pub fn parse_split_dns_context_line(line: &str) -> Option<SplitDnsContext> {
     let marker = "[GPClient Open] Split-DNS context:";
     let idx = line.find(marker)?;
@@ -4944,8 +4944,8 @@ mod tests {
 
         // Hostname & URL normalization for split-include (including internal-only hostnames that don't resolve pre-VPN)
         assert_eq!(
-            normalize_route_hostname("https://jira.turkcell.com.tr/secure/Dashboard.jspa").as_deref(),
-            Some("jira.turkcell.com.tr")
+            normalize_route_hostname("https://jira.corp.example/secure/Dashboard.jspa").as_deref(),
+            Some("jira.corp.example")
         );
         assert_eq!(
             normalize_route_hostname("http://git.corp.local:8443/").as_deref(),
@@ -4994,8 +4994,8 @@ mod tests {
                 .args(["//nologo", &tmp_wrap.to_string_lossy()])
                 .env("reason", "connect")
                 .env("TUNIDX", "20")
-                .env("INTERNAL_IP4_ADDRESS", "10.44.25.236")
-                .env("INTERNAL_IP4_DNS", "10.218.128.140 10.207.128.119")
+                .env("INTERNAL_IP4_ADDRESS", "10.10.0.42")
+                .env("INTERNAL_IP4_DNS", "10.0.0.53 10.0.0.54")
                 .output()
                 .expect("run cscript.exe");
             let _ = std::fs::remove_file(&tmp_base);
@@ -5007,7 +5007,7 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
             assert!(
-                stdout.contains("INC=2 DNS= ADDR0=10.218.128.140"),
+                stdout.contains("INC=2 DNS= ADDR0=10.0.0.53"),
                 "unexpected wrapper env passed to base script: {stdout}"
             );
             let parsed_ctx = stdout
@@ -5015,12 +5015,12 @@ mod tests {
                 .find_map(parse_split_dns_context_line)
                 .expect("wrapper must emit parseable Split-DNS context line on reason=connect");
             assert_eq!(parsed_ctx.tun_idx, 20);
-            assert_eq!(parsed_ctx.vpn_ip, Ipv4Addr::new(10, 44, 25, 236));
+            assert_eq!(parsed_ctx.vpn_ip, Ipv4Addr::new(10, 10, 0, 42));
             assert_eq!(
                 parsed_ctx.dns_servers,
                 vec![
-                    Ipv4Addr::new(10, 218, 128, 140),
-                    Ipv4Addr::new(10, 207, 128, 119)
+                    Ipv4Addr::new(10, 0, 0, 53),
+                    Ipv4Addr::new(10, 0, 0, 54)
                 ]
             );
 
@@ -5049,7 +5049,7 @@ mod tests {
                 .env("reason", "pre-init")
                 .env("CISCO_SPLIT_EXC", "1")
                 .env("CISCO_SPLIT_EXC_0_ADDR", "52.112.0.0")
-                .env("INTERNAL_IP4_DNS", "10.218.128.140")
+                .env("INTERNAL_IP4_DNS", "10.0.0.53")
                 .output()
                 .expect("run cscript.exe for allow_lan");
             let _ = std::fs::remove_file(&tmp_base);
@@ -5057,7 +5057,7 @@ mod tests {
             let lan_stdout = String::from_utf8_lossy(&lan_out.stdout);
             assert!(lan_out.status.success(), "cscript allow_lan failed: {lan_stdout}");
             assert!(
-                lan_stdout.contains("EXC=4 DNS=10.218.128.140 EXC1=192.168.0.0"),
+                lan_stdout.contains("EXC=4 DNS=10.0.0.53 EXC1=192.168.0.0"),
                 "unexpected allow_lan wrapper env: {lan_stdout}"
             );
         }
@@ -5090,7 +5090,7 @@ mod tests {
         assert!(apply_openconnect_inspector_line(&mut st, "MTU: 1326"));
         assert!(apply_openconnect_inspector_line(
             &mut st,
-            "Configured 2 DNS servers: 10.218.128.140 10.207.128.119"
+            "Configured 2 DNS servers: 10.0.0.53 10.0.0.54"
         ));
         assert!(apply_openconnect_inspector_line(
             &mut st,
@@ -5107,7 +5107,7 @@ mod tests {
 
         assert_eq!(st.gateway_ip, "203.0.113.42");
         assert_eq!(st.mtu, Some(1326));
-        assert_eq!(st.dns_servers, vec!["10.218.128.140", "10.207.128.119"]);
+        assert_eq!(st.dns_servers, vec!["10.0.0.53", "10.0.0.54"]);
         assert_eq!(st.include_routes, vec!["10.0.0.0/8"]);
         assert_eq!(st.exclude_routes, vec!["192.168.0.0/16"]);
         assert_eq!(
@@ -5211,15 +5211,15 @@ mod tests {
         ));
 
         let (is_dns, dns_msg) = classify_openconnect_connect_error(
-            "getaddrinfo failed for host 'istvpn.rnsmed.com': Bilinen böyle bir ana bilgisayar yok.",
+            "getaddrinfo failed for host 'vpn.corp.example': Bilinen böyle bir ana bilgisayar yok.",
         )
         .expect("should classify getaddrinfo DNS failure");
         assert!(is_dns);
-        assert!(dns_msg.contains("DNS lookup failed for istvpn.rnsmed.com"));
+        assert!(dns_msg.contains("DNS lookup failed for vpn.corp.example"));
         assert!(dns_msg.contains("Bilinen böyle bir ana bilgisayar yok."));
 
         let (is_dns2, https_msg) = classify_openconnect_connect_error(
-            "Failed to open HTTPS connection to istvpn.rnsmed.com",
+            "Failed to open HTTPS connection to vpn.corp.example",
         )
         .expect("should classify HTTPS connect failure");
         assert!(!is_dns2);
@@ -5229,7 +5229,7 @@ mod tests {
             "connected to https on vpn.example.com with ciphersuite (tls1.3)"
         ));
         assert!(!is_openconnect_https_established(
-            "post https://istvpn.rnsmed.com/ssl-vpn/prelogin.esp?tmp=tmp"
+            "post https://vpn.corp.example/ssl-vpn/prelogin.esp?tmp=tmp"
         ));
     }
 
@@ -5237,28 +5237,28 @@ mod tests {
     fn parses_split_dns_context_and_rfc1035_dns_packets() {
         // Parse clean line and line concatenated with cscript copyright banner
         let ctx = parse_split_dns_context_line(
-            "Telif Hakkı (C) Microsoft Corporation.[GPClient Open] Split-DNS context: tun=20 ip=10.44.25.236 dns=10.218.128.140,10.207.128.119",
+            "Telif Hakkı (C) Microsoft Corporation.[GPClient Open] Split-DNS context: tun=20 ip=10.10.0.42 dns=10.0.0.53,10.0.0.54",
         )
         .expect("should parse prefixed Split-DNS context line");
         assert_eq!(ctx.tun_idx, 20);
-        assert_eq!(ctx.vpn_ip, Ipv4Addr::new(10, 44, 25, 236));
+        assert_eq!(ctx.vpn_ip, Ipv4Addr::new(10, 10, 0, 42));
         assert_eq!(
             ctx.dns_servers,
             vec![
-                Ipv4Addr::new(10, 218, 128, 140),
-                Ipv4Addr::new(10, 207, 128, 119),
+                Ipv4Addr::new(10, 0, 0, 53),
+                Ipv4Addr::new(10, 0, 0, 54),
             ]
         );
-        assert!(parse_split_dns_context_line("[GPClient Open] Split-DNS context: tun=20 ip=10.44.25.236 dns=").is_none());
+        assert!(parse_split_dns_context_line("[GPClient Open] Split-DNS context: tun=20 ip=10.10.0.42 dns=").is_none());
 
         // Build standard RFC 1035 A query
-        let query = build_dns_a_query(0x1234, "jira.turkcell.com.tr").expect("valid query");
+        let query = build_dns_a_query(0x1234, "jira.corp.example").expect("valid query");
         assert_eq!(&query[0..6], &[0x12, 0x34, 0x01, 0x00, 0x00, 0x01]);
         assert_eq!(&query[query.len() - 4..], &[0x00, 0x01, 0x00, 0x01]);
         assert!(build_dns_a_query(1, "").is_none());
 
-        // Build synthetic DNS response: Question jira.turkcell.com.tr
-        // Answer 1: CNAME -> jira-int.turkcell.com.tr (using 0xC0 pointer to "turkcell.com.tr" at offset 17)
+        // Build synthetic DNS response: Question jira.corp.example
+        // Answer 1: CNAME -> jira-int.corp.example (using 0xC0 pointer to "corp.example" at offset 17)
         // Answer 2: A -> 10.200.14.25
         // Answer 3: A -> 10.200.14.26
         // Answer 4: A -> 0.0.0.0 (ignored)
@@ -5270,17 +5270,15 @@ mod tests {
         resp.extend_from_slice(&5u16.to_be_bytes()); // ANCOUNT=5
         resp.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT=0
         resp.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT=0
-        // Question at offset 12: 4 "jira" (12..17), 8 "turkcell" (17..26), 3 "com" (26..30), 2 "tr" (30..33), 0 (33)
+        // Question at offset 12: 4 "jira" (12..17), 4 "corp" (17..22), 7 "example" (22..30), 0 (30)
         resp.extend_from_slice(&[4]);
         resp.extend_from_slice(b"jira");
-        let turkcell_offset = resp.len();
-        assert_eq!(turkcell_offset, 17);
-        resp.extend_from_slice(&[8]);
-        resp.extend_from_slice(b"turkcell");
-        resp.extend_from_slice(&[3]);
-        resp.extend_from_slice(b"com");
-        resp.extend_from_slice(&[2]);
-        resp.extend_from_slice(b"tr");
+        let corp_offset = resp.len();
+        assert_eq!(corp_offset, 17);
+        resp.extend_from_slice(&[4]);
+        resp.extend_from_slice(b"corp");
+        resp.extend_from_slice(&[7]);
+        resp.extend_from_slice(b"example");
         resp.push(0);
         resp.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // QTYPE=A, QCLASS=IN
 
@@ -5291,7 +5289,7 @@ mod tests {
         let cname_rdata: Vec<u8> = [
             &[8u8][..],
             b"jira-int",
-            &[0xC0, turkcell_offset as u8],
+            &[0xC0, corp_offset as u8],
         ]
         .concat();
         resp.extend_from_slice(&(cname_rdata.len() as u16).to_be_bytes());
@@ -5320,7 +5318,7 @@ mod tests {
                 Ipv4Addr::new(10, 200, 14, 26),
             ]
         );
-        assert_eq!(parsed.cnames, vec!["jira-int.turkcell.com.tr".to_string()]);
+        assert_eq!(parsed.cnames, vec!["jira-int.corp.example".to_string()]);
 
         // Reject mismatched tx_id and non-zero RCODE (NXDOMAIN)
         assert!(parse_dns_a_response(&resp, 0x9999).is_none());
@@ -5339,16 +5337,16 @@ mod tests {
         // Verify NRPT PowerShell script safely scopes only valid hostnames and flushes DNS cache
         let ps = build_windows_nrpt_apply_script(
             &[
-                "jira.turkcell.com.tr".to_string(),
+                "jira.corp.example".to_string(),
                 "bad;calc.exe".to_string(),
             ],
             &[
-                Ipv4Addr::new(10, 218, 128, 140),
-                Ipv4Addr::new(10, 207, 128, 119),
+                Ipv4Addr::new(10, 0, 0, 53),
+                Ipv4Addr::new(10, 0, 0, 54),
             ],
         );
         assert!(ps.contains("Remove-DnsClientNrptRule"));
-        assert!(ps.contains("Add-DnsClientNrptRule -Namespace 'jira.turkcell.com.tr' -NameServers @('10.218.128.140','10.207.128.119') -Comment 'GPClientOpen'"));
+        assert!(ps.contains("Add-DnsClientNrptRule -Namespace 'jira.corp.example' -NameServers @('10.0.0.53','10.0.0.54') -Comment 'GPClientOpen'"));
         assert!(ps.contains("Clear-DnsClientCache"));
         assert!(!ps.contains("calc.exe"));
     }

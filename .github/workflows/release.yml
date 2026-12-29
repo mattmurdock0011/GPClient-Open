@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.8.1)"
+        description: "Release tag (e.g. v1.9.0)"
         required: true
-        default: "v1.8.1"
+        default: "v1.9.0"
 
 permissions:
   contents: write
@@ -36,19 +36,33 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
           fi
 
-          cat <<'EOF' > release_notes.md
-          ## GPClient Open __TAG__
+          SECTION=$(awk -v prefix="## ${TAG}" '
+            { sub(/\r$/, "") }
+            index($0, prefix) == 1 && (length($0) == length(prefix) || substr($0, length(prefix) + 1, 1) == " ") { found=1; next }
+            /^## / && found { exit }
+            found { print }
+          ' CHANGELOG.md)
 
-          Cross-platform open-source **Desktop & Android** VPN client built with **Rust (Edition 2024) + Tauri v2**.
-
-          ### What's New (Windows ConPTY Encoding & Session Expiry Formatting Fix)
-          - **Windows ConPTY UTF-8 / ANSI (`CP_ACP`) Decoder:** Properly decodes split multi-byte UTF-8 chunks and falls back to Win32 `MultiByteToWideChar(CP_ACP)` for MinGW/MSVCRT ANSI output, eliminating garbled replacement characters (`U+FFFD`) on Turkish, German, French, and Spanish Windows systems.
-          - **Locale-Native Session Expiry Display:** Renders *Session Expires* in *Tunnel Details* cleanly via `Intl.DateTimeFormat` in the active UI language and normalizes malformed MSVCRT timezone labels in live logs.
-          - Includes all **v1.8.0** features (Embedded Android SAML WebView, Live TLS `Fetch Pin` Inspector, Per-Profile mTLS `.p12`, Enterprise `managed-profiles.json`, and Desktop CLI / `gpclient://` automation).
-
-          See [`CHANGELOG.md`](https://github.com/mattmurdock0011/GPClient-Open/blob/main/CHANGELOG.md) for full details.
-          EOF
-          sed -i "s/__TAG__/${TAG}/g" release_notes.md
+          {
+            echo "## GPClient Open ${TAG}"
+            echo ""
+            echo "Cross-platform open-source **Desktop & Android** VPN client built with **Rust (Edition 2024) + Tauri v2**."
+            echo ""
+            if [ -n "$SECTION" ]; then
+              printf '%s\n' "$SECTION"
+            else
+              echo "See [\`CHANGELOG.md\`](https://github.com/mattmurdock0011/GPClient-Open/blob/main/CHANGELOG.md) for full details."
+            fi
+            echo ""
+            echo "### Downloads"
+            echo "- **Windows (x64):** \`.msi\` installer, \`.exe\` NSIS setup & standalone \`windows-x64-portable.zip\` *(OpenConnect + Wintun included)*"
+            echo "- **macOS (Apple Silicon / arm64 & Intel / x64):** \`.dmg\` disk images"
+            echo "- **Linux (x64):** \`.AppImage\`, \`.deb\`, \`.rpm\`"
+            echo "- **Android (arm64 / armv7 universal):** \`.apk\`"
+            echo "- **Checksums:** \`SHA256SUMS.txt\`"
+            echo ""
+            echo "See [\`CHANGELOG.md\`](https://github.com/mattmurdock0011/GPClient-Open/blob/main/CHANGELOG.md) for full details."
+          } > release_notes.md
 
           RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases" --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1 || true)
           if [ -n "$RELEASE_ID" ]; then
@@ -150,6 +164,7 @@ jobs:
           Copy-Item "src-tauri/target/release/gpclient-open.exe" "$stage/GPClient-Open.exe"
           Copy-Item "LICENSE" "$stage/LICENSE"
           Copy-Item "README.md" "$stage/README.md"
+          Copy-Item "src-tauri/embedded/THIRD_PARTY_LICENSES.txt" "$stage/THIRD_PARTY_LICENSES.txt"
           $zipName = "GPClient-Open_${ver}_windows-x64-portable.zip"
           Compress-Archive -Path "$stage/*" -DestinationPath $zipName -Force
           $uploadUrl = (gh api "repos/${env:GITHUB_REPOSITORY}/releases/${env:RELEASE_ID}" --jq '.upload_url') -replace '\{\?name,label\}$', ''
@@ -213,7 +228,7 @@ jobs:
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           if [ -n "$KEYSTORE_B64" ] && [ -n "$STORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
-            echo "$KEYSTORE_B64" | base64 -d > "$GITHUB_WORKSPACE/src-tauri/gen/android/release.keystore"
+            printf '%s' "$KEYSTORE_B64" | tr -d ' \t\r\n' | base64 -d > "$GITHUB_WORKSPACE/src-tauri/gen/android/release.keystore"
             cat <<EOF > "$GITHUB_WORKSPACE/src-tauri/gen/android/keystore.properties"
           storeFile=$GITHUB_WORKSPACE/src-tauri/gen/android/release.keystore
           storePassword=$STORE_PASS

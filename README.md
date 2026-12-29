@@ -47,7 +47,7 @@ All official installers, portable archives, and signed Android APKs are publishe
 
 | Platform | Formats | Notes |
 | --- | --- | --- |
-| **Windows (x64)** | `.exe` (NSIS), `.msi`, **Portable `.zip`** | Includes built-in OpenConnect setup helper & in-app SHA-256 updater |
+| **Windows (x64)** | `.exe` (NSIS), `.msi`, **Portable `.zip`** | Built-in SHA-256-verified OpenConnect + Wintun runtime (zero-setup / offline ready) & in-app SHA-256 updater |
 | **macOS** | Apple Silicon (`arm64`) `.dmg` & Intel (`x64`) `.dmg` | Install OpenConnect via `brew install openconnect` |
 | **Linux (x64)** | `.AppImage`, `.deb`, `.rpm` | Install OpenConnect via `sudo apt install openconnect` |
 | **Android (ARM64 + ARMv7)** | Signed Universal `.apk` (Play Store `.aab` local build) | Rootless `VpnService` engine — zero external binaries required |
@@ -73,7 +73,7 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 
 ### Networking, Routing & Diagnostics
 - **Live Tunnel Inspector & 60s Bandwidth SVG Sparkline:** Expand *Tunnel Details* while connected to inspect real-time Gateway IP, MTU, active VPN DNS servers, pushed Include/Exclude routes, and session expiry alongside a lightweight dual-line `↓/↑` SVG sparkline and `ms` gateway latency readout.
-- **Allow Local LAN Access, Corporate Proxy (`--proxy`) & Hostname/CIDR Split Routes (Desktop + Android):** Keep local printers, NAS, and LAN devices (`192.168.0.0/16`, `172.16.0.0/12`, `169.254.0.0/16`) reachable on full-tunnel VPNs, traverse restricted corporate HTTP/HTTPS/SOCKS5 proxies (`--proxy` with credential scrubbing across Desktop and all 7 Android engines), and define per-profile Include/Exclude routes using IPv4 CIDRs or RFC-1123 hostnames (`jira.company.com`) alongside custom DNS.
+- **Allow Local LAN Access, Corporate Proxy (`--proxy`) & Hostname/CIDR Split Routes with Scoped Split-DNS (Desktop + Android):** Keep local printers, NAS, and LAN devices (`192.168.0.0/16`, `172.16.0.0/12`, `169.254.0.0/16`) reachable on full-tunnel VPNs, traverse restricted corporate HTTP/HTTPS/SOCKS5 proxies (`--proxy` with credential scrubbing across Desktop and all 7 Android engines), and define per-profile Include/Exclude routes using IPv4 CIDRs or RFC-1123 hostnames/URLs (`jira.company.com`) alongside custom DNS — including post-connect pure-Rust RFC 1035 split-DNS resolution, dynamic `/32` routes, and exact-FQDN Windows NRPT rules cleaned up automatically on disconnect.
 - **Session Expiry Monitor & One-Click Refresh:** Tracks gateway session lifetimes (`Session authentication will expire at ...` / `Tunnel timeout`), sends a native Desktop warning before expiration (configurable 5–30 min), and surfaces a live countdown with a one-click **Refresh Session** button inside the VPN status card.
 - **Opt-In Desktop Automation Hooks (Post-Connect / Post-Disconnect):** Optionally mount corporate network shares (`net use`), start SSH tunnels, or clean up resources automatically on connect/disconnect (disabled globally by default, 30s timeout, scrubbed output, never imported via QR codes).
 - **Parallel Gateway Latency Probe (`ms`):** Measures TCP/443 RTT across all portal gateways in parallel inside the manual gateway picker and cached gateway view.
@@ -125,6 +125,7 @@ GPClient-Open/
 │   └── sync-ios-project.mjs           # Reproducible sync of iOS PacketTunnelProvider, Keychain/Face ID & entitlements
 ├── src-tauri/                         # Rust (Edition 2024) + Tauri v2 backend
 │   ├── icons/                         # Windows .ico, macOS .icns, Linux PNGs & Android Adaptive Icon mipmaps
+│   ├── embedded/                      # SHA-256-verified Windows x64 OpenConnect + Wintun bundle & THIRD_PARTY_LICENSES.txt
 │   ├── ios-vpn-src/                   # Tracked iOS Network Extension (PacketTunnelProvider.swift, IosVpnManager, IosSecurityBridge, C header, entitlements)
 │   ├── android-vpn-src/               # Tracked Android Kotlin sources, manifest, ProGuard & vector icons
 │   │   ├── MainActivity.kt            # Edge-to-edge WindowInsetsCompat + Quick Settings intent handler
@@ -150,6 +151,7 @@ GPClient-Open/
 │       │   ├── gpst_android.rs        # All 7 pure-Rust rootless Android VPN engines + JNI VpnService bridge
 │       │   ├── conpty_win.rs          # Native Win32 ConPTY runner (clean Ctrl+C teardown)
 │       │   └── pty_unix.rs            # macOS & Linux process runner (clean SIGINT teardown)
+│       ├── embedded_openconnect.rs    # Self-contained SHA-256-verified Windows x64 OpenConnect + Wintun runtime extractor
 │       ├── totp.rs                    # Pure-Rust RFC 6238 TOTP (HMAC-SHA1 + Base32 / otpauth://)
 │       ├── desktop_os.rs              # Desktop OS autostart, global shortcut, clipboard & native toast notifications
 │       ├── diagnostics.rs             # Network/DNS/IPv6 leak test & sanitized diagnostics report builder
@@ -172,8 +174,8 @@ GPClient-Open/
 
 ### Desktop (Windows, macOS, Linux)
 
-#### 1. Install OpenConnect
-- **Windows:** `choco install openconnect` (or use the built-in **Install OpenConnect** helper in the app)
+#### 1. OpenConnect Runtime
+- **Windows (x64):** **Zero setup required** — official builds bundle a self-contained, SHA-256-verified OpenConnect + Wintun runtime directly inside the app (works offline and on restricted corporate networks; you can still select a custom `openconnect.exe` under *Settings → Diagnostics*).
 - **macOS:** `brew install openconnect`
 - **Linux (Debian/Ubuntu):** `sudo apt install openconnect`
 

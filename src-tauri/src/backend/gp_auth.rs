@@ -98,6 +98,7 @@ pub enum GpHttpOutcome<T> {
     Ready(T),
     MfaChallenge { message: String, input_str: String },
     SamlRequired(SamlChallenge),
+    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     FallbackToOpenConnect(String),
 }
 
@@ -2849,8 +2850,8 @@ thisForm.inputStr.value = "5ef64e83000119ed";"#;
   <mtu>0</mtu>
   <ssl-tunnel-url>/ssl-tunnel-connect.sslvpn</ssl-tunnel-url>
   <dns>
-    <member>10.218.128.140</member>
-    <member>10.207.128.119</member>
+    <member>10.0.0.53</member>
+    <member>10.0.0.54</member>
   </dns>
   <access-routes>
     <member>0.0.0.0/0</member>
@@ -2864,7 +2865,7 @@ thisForm.inputStr.value = "5ef64e83000119ed";"#;
         assert_eq!(cfg.ip_address, "10.44.25.211");
         assert_eq!(cfg.mtu, 1326);
         assert_eq!(cfg.ssl_tunnel_url, "/ssl-tunnel-connect.sslvpn");
-        assert_eq!(cfg.dns_servers, vec!["10.218.128.140", "10.207.128.119"]);
+        assert_eq!(cfg.dns_servers, vec!["10.0.0.53", "10.0.0.54"]);
         assert_eq!(cfg.include_routes, vec!["0.0.0.0/0"]);
         assert_eq!(cfg.exclude_routes, vec!["10.16.1.101/32"]);
     }
