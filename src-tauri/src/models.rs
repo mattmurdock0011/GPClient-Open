@@ -1023,6 +1023,51 @@ pub fn discover_and_probe_openconnect(configured: Option<&str>) -> Option<(Strin
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            // 1. Honor an explicit user-configured file/directory path first if valid.
+            if let Some(raw) = configured {
+                let clean = raw.trim().trim_matches('"');
+                let has_sep = clean.contains('\\') || clean.contains('/') || clean.contains(':');
+                if !clean.is_empty() && has_sep {
+                    let p = std::path::Path::new(clean);
+                    let candidate = if p.is_dir() {
+                        p.join("openconnect.exe").to_string_lossy().to_string()
+                    } else {
+                        clean.to_string()
+                    };
+                    if std::path::Path::new(&candidate).is_file() {
+                        if let Some(version) = probe_openconnect_binary(&candidate) {
+                            let display_ver =
+                                if crate::embedded_openconnect::is_embedded_openconnect_path(
+                                    &candidate,
+                                ) && !version.contains("(Built-in)")
+                                {
+                                    format!("{version} (Built-in)")
+                                } else {
+                                    version
+                                };
+                            return Some((candidate, display_ver));
+                        }
+                    }
+                }
+            }
+
+            // 2. Automatically extract and use GPClient Open's embedded Windows x64 OpenConnect
+            //    runtime so fresh, offline, or restricted-network PCs work with zero external setup.
+            if let Ok(embedded_exe) = crate::embedded_openconnect::ensure_embedded_openconnect() {
+                let exe_str = embedded_exe.to_string_lossy().to_string();
+                if let Some(version) = probe_openconnect_binary(&exe_str) {
+                    let display_ver = if version.contains("(Built-in)") {
+                        version
+                    } else {
+                        format!("{version} (Built-in)")
+                    };
+                    return Some((exe_str, display_ver));
+                }
+            }
+        }
+
         for cand in collect_openconnect_candidates(configured) {
             if !std::path::Path::new(&cand).is_file() {
                 continue;

@@ -1,0 +1,36 @@
+GPClient Open — Embedded Windows OpenConnect Runtime (Third-Party Licenses)
+===========================================================================
+
+GPClient Open is licensed under the GNU General Public License v3.0 or later
+(GPL-3.0-or-later). On Windows x64, GPClient Open embeds a self-contained
+OpenConnect VPN runtime (`openconnect-win64.gpoc`) so users in restricted or
+offline networks can connect without external downloads.
+
+Included third-party components and their licenses:
+
+1. OpenConnect (`openconnect.exe`, `libopenconnect-5.dll`)
+   - Version: v9.12-222-g6d2a883
+   - License: GNU Lesser General Public License v2.1 (LGPL-2.1-only / LGPL-2.1-or-later)
+   - Upstream source: https://gitlab.com/openconnect/openconnect
+
+2. vpnc-scripts (`vpnc-script-win.js`)
+   - License: GNU General Public License v2.0 or later (GPL-2.0-or-later)
+   - Upstream source: https://gitlab.com/openconnect/vpnc-scripts
+
+3. Wintun (`wintun.dll`, signed by WireGuard LLC)
+   - License: GNU General Public License v2.0 (GPL-2.0-only) / Prebuilt Driver EULA
+   - Upstream source: https://www.wintun.net/ / https://git.zx2c4.com/wintun
+
+4. Runtime Libraries (MinGW-w64 / MSYS2 ecosystem):
+   - GnuTLS (`libgnutls-30.dll`) — LGPL-2.1-or-later (https://www.gnutls.org/)
+   - Nettle & Hogweed (`libnettle-8.dll`, `libhogweed-6.dll`) — LGPL-3.0 / GPL-2.0+
+   - GMP (`libgmp-10.dll`) — LGPL-3.0 / GPL-2.0+
+   - p11-kit (`libp11-kit-0.dll`) — BSD-3-Clause
+   - libtasn1 (`libtasn1-6.dll`) — LGPL-2.1-or-later
+   - libxml2 (`libxml2-2.dll`) — MIT
+   - libstoken (`libstoken-1.dll`) — LGPL-2.1-or-later
+   - lz4 (`liblz4.dll`) — BSD-2-Clause
+   - zlib (`zlib1.dll`) — Zlib License
+   - libiconv / gettext (`iconv.dll`, `libintl-8.dll`) — LGPL-2.1-or-later
+   - libffi (`libffi-8.dll`) — MIT
+   - MinGW-w64 GCC & winpthreads runtime (`libgcc_s_seh-1.dll`, `libwinpthread-1.dll`) — GPL-3.0 with GCC Runtime Library Exception / MIT

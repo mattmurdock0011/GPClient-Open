@@ -426,25 +426,48 @@ impl OpenConnectDesktopBackend {
 
     fn maybe_prepare_custom_vpnc_script(
         &self,
+        openconnect_path: &str,
         profile: &VpnProfile,
         settings: &AppSettings,
     ) -> Option<String> {
-        if !settings.allow_lan
-            && profile.custom_include_routes.is_empty()
-            && profile.custom_exclude_routes.is_empty()
-            && profile.custom_dns.is_empty()
-        {
-            return None;
+        let has_custom_rules = settings.allow_lan
+            || !profile.custom_include_routes.is_empty()
+            || !profile.custom_exclude_routes.is_empty()
+            || !profile.custom_dns.is_empty();
+
+        if !has_custom_rules {
+            // On Windows, openconnect.exe compiles in `C:\Program Files\OpenConnect\vpnc-script-win.js`
+            // as its default --script. When running the embedded runtime (or any non-default install)
+            // on a fresh PC, always pass the sibling vpnc-script-win.js explicitly.
+            #[cfg(windows)]
+            {
+                self.runtime.lock().unwrap().used_windows_split_hostnames = false;
+                return resolve_default_vpnc_script(openconnect_path);
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = openconnect_path;
+                return None;
+            }
         }
-        let base_script = resolve_default_vpnc_script(&settings.openconnect_path)?;
-        let content = build_custom_vpnc_wrapper_content(
+
+        let base_script = resolve_default_vpnc_script(openconnect_path)?;
+        let Some(content) = build_custom_vpnc_wrapper_content(
             profile,
             settings.allow_lan,
             &base_script,
             cfg!(windows),
-        )?;
+        ) else {
+            #[cfg(windows)]
+            return Some(base_script);
+            #[cfg(not(windows))]
+            return None;
+        };
         let scripts_dir = self.storage.config_dir().join("scripts");
         if std::fs::create_dir_all(&scripts_dir).is_err() {
+            #[cfg(windows)]
+            return Some(base_script);
+            #[cfg(not(windows))]
             return None;
         }
         let filename = if cfg!(windows) {
@@ -454,6 +477,9 @@ impl OpenConnectDesktopBackend {
         };
         let dest = scripts_dir.join(filename);
         if std::fs::write(&dest, content).is_err() {
+            #[cfg(windows)]
+            return Some(base_script);
+            #[cfg(not(windows))]
             return None;
         }
         #[cfg(windows)]
@@ -681,7 +707,7 @@ impl OpenConnectDesktopBackend {
             }
         };
 
-        let script_override = self.maybe_prepare_custom_vpnc_script(profile, settings);
+        let script_override = self.maybe_prepare_custom_vpnc_script(&oc_path, profile, settings);
         let args = OpenConnectDesktopBackend::build_cli_args_with_script(
             profile,
             settings,
@@ -2473,7 +2499,7 @@ impl OpenConnectDesktopBackend {
             }
         };
 
-        let script_override = self.maybe_prepare_custom_vpnc_script(portal_profile, settings);
+        let script_override = self.maybe_prepare_custom_vpnc_script(&oc_path, portal_profile, settings);
         let args = OpenConnectDesktopBackend::build_cookie_tunnel_args_with_script(
             &gateway.host,
             portal_profile,
@@ -3740,6 +3766,9 @@ fn resolve_default_vpnc_script(openconnect_path: &str) -> Option<String> {
             if sibling.is_file() {
                 return Some(sibling.to_string_lossy().to_string());
             }
+        }
+        if let Some(embedded_script) = crate::embedded_openconnect::existing_embedded_vpnc_script() {
+            return Some(embedded_script);
         }
         let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
         let pf_w64 = std::env::var("ProgramW6432").unwrap_or_else(|_| pf.clone());

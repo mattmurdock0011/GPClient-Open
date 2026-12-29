@@ -1525,6 +1525,7 @@ dependencies = [
  "cbc 0.1.2",
  "chrono",
  "dirs",
+ "flate2",
  "hmac 0.12.1",
  "jni 0.21.1",
  "keyring",

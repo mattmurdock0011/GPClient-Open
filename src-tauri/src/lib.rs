@@ -3,6 +3,7 @@ mod commands;
 #[cfg(desktop)]
 mod desktop_os;
 mod diagnostics;
+mod embedded_openconnect;
 mod managed_policy;
 mod models;
 mod storage;

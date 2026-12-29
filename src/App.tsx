@@ -454,7 +454,10 @@ export function App() {
   const handleLaunchSetup = async () => {
     try {
       const outcome = await vpnApi.launchOpenConnectSetup();
-      if (outcome === "choco") {
+      if (outcome === "builtin") {
+        setSetupHint(null);
+        await handleRefreshEnv();
+      } else if (outcome === "choco") {
         setSetupHint(dict.connect.setupLaunchedChoco);
       } else if (outcome === "browser") {
         setSetupHint(dict.connect.setupLaunchedBrowser);

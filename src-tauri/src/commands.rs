@@ -850,9 +850,34 @@ pub async fn download_and_launch_update(
 }
 
 #[tauri::command]
-pub fn launch_openconnect_setup() -> Result<String, String> {
-    #[cfg(windows)]
+pub fn launch_openconnect_setup(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
     {
+        // Extract and activate the self-contained embedded OpenConnect runtime completely offline
+        // (no external download from infradead.org or Chocolatey required).
+        let exe_path = crate::embedded_openconnect::ensure_embedded_openconnect()?;
+        let exe_str = exe_path.to_string_lossy().to_string();
+        if crate::models::probe_openconnect_binary(&exe_str).is_none() {
+            return Err(format!(
+                "Built-in OpenConnect extracted to {exe_str} but failed verification."
+            ));
+        }
+        let updated_store = {
+            let mut store = state.store.lock().unwrap();
+            store.settings.openconnect_path = exe_str;
+            let _ = state.storage.save_store(&store);
+            store.clone()
+        };
+        let _ = app.emit("vpn://store", updated_store);
+        return Ok("builtin".to_string());
+    }
+
+    #[cfg(all(windows, not(target_arch = "x86_64")))]
+    {
+        let _ = (app, state);
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -895,26 +920,24 @@ pub fn launch_openconnect_setup() -> Result<String, String> {
             return Ok("choco".to_string());
         }
 
-        // Chocolatey yoksa resmi OpenConnect kurulum rehberini tarayıcıda aç
-        let _ = Command::new("cmd.exe")
-            .args(["/C", "start", "", "https://www.infradead.org/openconnect/packages.html"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
-        return Ok("browser".to_string());
+        return Ok("winget install openconnect".to_string());
     }
 
     #[cfg(target_os = "macos")]
     {
+        let _ = (app, state);
         return Ok("brew install openconnect".to_string());
     }
 
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios"))))]
     {
+        let _ = (app, state);
         return Ok("sudo apt install openconnect".to_string());
     }
 
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
+        let _ = (app, state);
         Ok("builtin".to_string())
     }
 }
