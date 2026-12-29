@@ -14,15 +14,15 @@
 ### 2. Data Stored Locally on Your Device
 GPClient Open stores only the configuration you explicitly create on your own device:
 - **VPN Profiles & App Settings:** Server hostnames, usernames (optional), protocol selection, custom split routes/DNS, and UI preferences are saved locally in the application's private data directory.
-- **Passwords & Session Cookies:** Stored encrypted using your operating system's native keystore (**Windows Credential Manager**, **macOS Keychain**, **Linux Secret Service**, or **Android Hardware-Backed `AndroidKeyStore` AES-256-GCM**). Credentials are never sent to any third party — only to the VPN server you choose to connect to.
+- **Passwords & Session Cookies:** Stored encrypted using your operating system's native keystore (**Windows Credential Manager**, **macOS Keychain**, **Linux Secret Service**, or **Android Hardware-Backed `AndroidKeyStore` AES-256-GCM**). Android also excludes all app data from both cloud backups and Android 12+ Device-to-Device (D2D) transfers via `dataExtractionRules`. Credentials are never sent to any third party — only to the VPN server you choose to connect to.
 - **Diagnostic Logs:** Connection logs are stored locally on your device for troubleshooting and are never uploaded automatically. Raw passwords and session cookies are masked from logs.
 
 ### 3. Android `VpnService` Disclosure
 GPClient Open uses Android's `VpnService` API strictly to provide its core functionality as a user-initiated VPN client:
-- Network traffic is encrypted locally in Rust (**UDP ESP RFC 4303**, **GPST TLS**, or **Cisco AnyConnect CSTP**) and routed solely to the VPN gateway configured by the user.
+- Network traffic is encrypted locally in Rust (**GlobalProtect UDP ESP RFC 4303 / GPST TLS**, **Cisco AnyConnect CSTP**, **Fortinet FortiGate PPP-TLS**, **Ivanti / Pulse IF-T/TLS**, **Juniper Network Connect oNCP**, **F5 BIG-IP APM**, or **Array Networks TLS**) and routed solely to the VPN gateway configured by the user.
 - Traffic is never inspected, monetized, logged externally, or redirected through third-party proxies.
 - Optional **Per-App Split Tunneling** queries only launcher applications via `<queries>` on-device to let you choose which apps use or bypass the VPN tunnel; your installed app list never leaves your device.
-- Optional **Kill Switch** locks IPv4 routing into the VPN tunnel and blocks IPv6 traffic leaks while the tunnel is active.
+- Full-tunnel (`0.0.0.0/0`) connections automatically block IPv6 traffic and DNS leaks; optional **Kill Switch** additionally disables split-app/route bypasses while the tunnel is active.
 
 ### 4. Permissions & Optional Features
 - **SMS OTP Auto-Fill (Android):** Uses the Google Play Services **SMS User Consent API**, which does **not** request `READ_SMS` or `RECEIVE_SMS` permissions. Only a single SMS message you explicitly approve in Android's system consent prompt is read in memory to extract the one-time verification code.
@@ -50,15 +50,15 @@ https://github.com/mattmurdock0011/GPClient-Open/issues
 
 ### 2. Cihazınızda Yerel Olarak Saklanan Veriler
 - **VPN Profilleri ve Ayarlar:** Sunucu adresleri, kullanıcı adları (isteğe bağlı), protokol seçimi, özel rota/DNS kuralları ve arayüz tercihleri yalnızca cihazınızdaki uygulama veri klasöründe tutulur.
-- **Şifreler ve Oturum Çerezleri:** İşletim sisteminizin güvenli kasasında (**Windows Credential Manager**, **macOS Keychain**, **Linux Secret Service** veya Android'de donanım destekli **`AndroidKeyStore` AES-256-GCM**) şifreli olarak saklanır. Yalnızca bağlanmayı seçtiğiniz VPN sunucusuna iletilir; başka hiçbir sunucuya gönderilmez.
+- **Şifreler ve Oturum Çerezleri:** İşletim sisteminizin güvenli kasasında (**Windows Credential Manager**, **macOS Keychain**, **Linux Secret Service** veya Android'de donanım destekli **`AndroidKeyStore` AES-256-GCM**) şifreli olarak saklanır. Android'de `dataExtractionRules` ile tüm uygulama verileri hem bulut yedeklemesinden hem de Android 12+ cihazdan cihaza (D2D) aktarımlardan hariç tutulur. Yalnızca bağlanmayı seçtiğiniz VPN sunucusuna iletilir; başka hiçbir sunucuya gönderilmez.
 - **Tanılama Günlükleri:** Bağlantı günlükleri yalnızca cihazınızda tutulur ve hiçbir yere otomatik yüklenmez. Ham şifreler ve oturum çerezleri günlüklerde maskelenir.
 
 ### 3. Android `VpnService` Kullanım Bildirimi
 GPClient Open, Android `VpnService` API'sini yalnızca temel VPN istemcisi işlevini yerine getirmek için kullanır:
-- Ağ trafiği cihaz içinde Rust ile şifrelenir (**UDP ESP RFC 4303**, **GPST TLS** veya **Cisco AnyConnect CSTP**) ve yalnızca kullanıcının tanımladığı VPN gateway sunucusuna iletilir.
+- Ağ trafiği cihaz içinde Rust ile şifrelenir (**GlobalProtect UDP ESP RFC 4303 / GPST TLS**, **Cisco AnyConnect CSTP**, **Fortinet FortiGate PPP-TLS**, **Ivanti / Pulse IF-T/TLS**, **Juniper Network Connect oNCP**, **F5 BIG-IP APM** veya **Array Networks TLS**) ve yalnızca kullanıcının tanımladığı VPN gateway sunucusuna iletilir.
 - Trafik asla üçüncü taraf sunuculara yönlendirilmez, izlenmez veya gelir amaçlı kullanılmaz.
 - İsteğe bağlı **Uygulama Bazlı Bölünmüş Tünel** için yüklü başlatıcı uygulamaları yalnızca cihaz içinde `<queries>` bildirimi ile listelenir; uygulama listeniz cihaz dışına çıkmaz.
-- İsteğe bağlı **Kill Switch** etkinleştirildiğinde tüm IPv4 trafiği tünele kilitlenir ve IPv6 sızıntıları engellenir.
+- Tam-tünel (`0.0.0.0/0`) bağlantılarında IPv6 trafiği ve DNS sızıntıları otomatik engellenir; isteğe bağlı **Kill Switch** ayrıca tüm bölünmüş tünel/uygulama istisnalarını devre dışı bırakır.
 
 ### 4. İzinler ve İsteğe Bağlı Özellikler
 - **SMS OTP Otomatik Doldurma (Android):** `READ_SMS` veya `RECEIVE_SMS` izni gerektirmeyen Google Play Services **SMS User Consent API** kullanılır. Yalnızca Android sistem penceresinde açıkça "İzin Ver" dediğiniz tek bir SMS bellekte okunarak doğrulama kodu kutuya doldurulur.

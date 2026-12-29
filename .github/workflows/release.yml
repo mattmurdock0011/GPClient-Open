@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.9.1)"
+        description: "Release tag (e.g. v1.9.3)"
         required: true
-        default: "v1.9.1"
+        default: "v1.9.3"
 
 permissions:
   contents: read
@@ -235,12 +235,14 @@ jobs:
         run: |
           if [ -n "$KEYSTORE_B64" ] && [ -n "$STORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
             printf '%s' "$KEYSTORE_B64" | tr -d ' \t\r\n' | base64 -d > "$GITHUB_WORKSPACE/src-tauri/gen/android/release.keystore"
+            chmod 600 "$GITHUB_WORKSPACE/src-tauri/gen/android/release.keystore"
             cat <<EOF > "$GITHUB_WORKSPACE/src-tauri/gen/android/keystore.properties"
           storeFile=$GITHUB_WORKSPACE/src-tauri/gen/android/release.keystore
           storePassword=$STORE_PASS
           keyAlias=$KEY_ALIAS
           keyPassword=$KEY_PASS
           EOF
+            chmod 600 "$GITHUB_WORKSPACE/src-tauri/gen/android/keystore.properties"
             echo "ANDROID_SIGNED=true" >> "$GITHUB_ENV"
           else
             echo "ANDROID_SIGNED=false" >> "$GITHUB_ENV"
@@ -266,6 +268,12 @@ jobs:
           fi
           cp "$SRC" "$OUT"
           gh release upload "$TAG" "$OUT" --clobber
+
+      - name: Clean up Android signing material
+        if: always()
+        run: |
+          rm -f "$GITHUB_WORKSPACE/src-tauri/gen/android/release.keystore" \
+                "$GITHUB_WORKSPACE/src-tauri/gen/android/keystore.properties"
 
   publish-release:
     name: Publish Release

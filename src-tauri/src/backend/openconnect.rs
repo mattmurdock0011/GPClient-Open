@@ -2307,7 +2307,7 @@ impl OpenConnectDesktopBackend {
 
             loop {
                 std::thread::sleep(Duration::from_secs(2));
-                let (active_server, auto_wake_enabled, proc_running) = {
+                let (active_server, auto_wake_enabled, proxy_active, proc_running) = {
                     let rt = backend.runtime.lock().unwrap();
                     if rt.status.state != VpnState::Connected || !rt.telemetry_running {
                         break;
@@ -2318,6 +2318,10 @@ impl OpenConnectDesktopBackend {
                             .as_ref()
                             .map(|s| s.auto_reconnect_on_wake)
                             .unwrap_or(true),
+                        rt.active_settings
+                            .as_ref()
+                            .map(|s| !s.proxy_url.trim().is_empty())
+                            .unwrap_or(false),
                         rt.process.as_ref().map(|p| p.is_running()).unwrap_or(false),
                     )
                 };
@@ -2341,29 +2345,32 @@ impl OpenConnectDesktopBackend {
                         ),
                     );
                     if auto_wake_enabled {
-                        // Give NIC / Wi-Fi a short moment to come back up, then check gateway reachability
-                        let host_clean = extract_bare_host(&active_server);
-                        let mut reachable = false;
-                        for _ in 0..4 {
-                            std::thread::sleep(Duration::from_secs(2));
-                            if let Some(rtt) =
-                                probe_tcp_rtt(&host_clean, 443, Duration::from_millis(1500))
-                            {
-                                let ms = rtt.as_millis().max(1) as u32;
-                                let snap_opt = {
-                                    let mut rt = backend.runtime.lock().unwrap();
-                                    if rt.status.state == VpnState::Connected {
-                                        rt.status.latency_ms = Some(ms);
-                                        Some(rt.status.clone())
-                                    } else {
-                                        None
+                        // Give NIC / Wi-Fi a short moment to come back up, then check gateway reachability.
+                        // Never bypass a configured corporate proxy with direct TCP probes.
+                        let mut reachable = proxy_active && proc_running;
+                        if !proxy_active {
+                            let host_clean = extract_bare_host(&active_server);
+                            for _ in 0..4 {
+                                std::thread::sleep(Duration::from_secs(2));
+                                if let Some(rtt) =
+                                    probe_tcp_rtt(&host_clean, 443, Duration::from_millis(1500))
+                                {
+                                    let ms = rtt.as_millis().max(1) as u32;
+                                    let snap_opt = {
+                                        let mut rt = backend.runtime.lock().unwrap();
+                                        if rt.status.state == VpnState::Connected {
+                                            rt.status.latency_ms = Some(ms);
+                                            Some(rt.status.clone())
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some(snap) = snap_opt {
+                                        backend.emit_state(snap);
                                     }
-                                };
-                                if let Some(snap) = snap_opt {
-                                    backend.emit_state(snap);
+                                    reachable = true;
+                                    break;
                                 }
-                                reachable = true;
-                                break;
                             }
                         }
 
@@ -2412,8 +2419,9 @@ impl OpenConnectDesktopBackend {
                 }
 
                 // Live gateway RTT latency probe immediately (tick 0) and every ~10 seconds
+                // (skipped when a corporate proxy is active so we never bypass the proxy directly)
                 let mut updated_latency: Option<Option<u32>> = None;
-                if tick_count == 0 || tick_count % 5 == 0 {
+                if !proxy_active && (tick_count == 0 || tick_count % 5 == 0) {
                     let host_clean = extract_bare_host(&active_server);
                     if !host_clean.is_empty() {
                         let ms = probe_tcp_rtt(&host_clean, 443, Duration::from_millis(1200))
