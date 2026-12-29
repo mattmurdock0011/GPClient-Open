@@ -180,7 +180,7 @@ fn detect_system_dns_servers() -> Vec<String> {
             for line in raw.lines() {
                 let trimmed = line.trim();
                 if let Some(rest) = trimmed.strip_prefix("nameserver") {
-                    let ip = rest.trim().split_whitespace().next().unwrap_or("");
+                    let ip = rest.split_whitespace().next().unwrap_or("");
                     if (ip.parse::<Ipv4Addr>().is_ok() || ip.parse::<Ipv6Addr>().is_ok())
                         && !out.contains(&ip.to_string())
                     {
