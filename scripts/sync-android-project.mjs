@@ -92,8 +92,8 @@ extensions.configure<ApplicationExtension> {
         applicationId = "org.gpclientopen.desktop"
         minSdk = 26
         targetSdk = 35
-        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "10904").toInt()
-        versionName = tauriProperties.getProperty("tauri.android.versionName", "1.9.4")
+        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "10905").toInt()
+        versionName = tauriProperties.getProperty("tauri.android.versionName", "1.9.5")
     }
     signingConfigs {
         if (keystoreProperties.getProperty("storeFile") != null) {

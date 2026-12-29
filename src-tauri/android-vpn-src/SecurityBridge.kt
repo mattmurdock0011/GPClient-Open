@@ -56,12 +56,13 @@ object SecurityBridge {
 
     @JvmStatic
     fun encryptVault(plaintext: String): String {
+        val plainBytes = plaintext.toByteArray(Charsets.UTF_8)
         return try {
             val key = getOrCreateHardwareKey()
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, key)
             val iv = cipher.iv
-            val ct = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+            val ct = cipher.doFinal(plainBytes)
             val combined = ByteArray(iv.size + ct.size)
             System.arraycopy(iv, 0, combined, 0, iv.size)
             System.arraycopy(ct, 0, combined, iv.size, ct.size)
@@ -69,6 +70,8 @@ object SecurityBridge {
         } catch (e: Throwable) {
             Log.e(TAG, "AndroidKeyStore encryptVault failed", e)
             ""
+        } finally {
+            plainBytes.fill(0)
         }
     }
 
@@ -78,6 +81,7 @@ object SecurityBridge {
             // Backward-compatible transparent migration from pre-v1.1.0 plaintext FBE vault
             return stored
         }
+        var plainBytes: ByteArray? = null
         return try {
             val raw = Base64.decode(stored.removePrefix(PREFIX_AKS1), Base64.NO_WRAP)
             if (raw.size <= 12) return ""
@@ -86,10 +90,13 @@ object SecurityBridge {
             val key = getOrCreateHardwareKey()
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
-            String(cipher.doFinal(ct), Charsets.UTF_8)
+            plainBytes = cipher.doFinal(ct)
+            String(plainBytes, Charsets.UTF_8)
         } catch (e: Throwable) {
             Log.e(TAG, "AndroidKeyStore decryptVault failed", e)
             ""
+        } finally {
+            plainBytes?.fill(0)
         }
     }
 

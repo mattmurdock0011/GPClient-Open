@@ -588,7 +588,7 @@ pub fn detect_system_language() -> String {
 
     #[cfg(target_os = "macos")]
     {
-        if let Ok(out) = std::process::Command::new("defaults")
+        if let Ok(out) = std::process::Command::new("/usr/bin/defaults")
             .args(["read", "-g", "AppleLocale"])
             .output()
         {
@@ -634,20 +634,75 @@ fn expand_windows_env_vars(raw: &str) -> String {
     out
 }
 
-/// Resolves a Windows binary inside `%SystemRoot%\System32` (never relying on CWD / PATH lookup).
+/// Resolves the authoritative Windows directory via `GetSystemWindowsDirectoryW`
+/// (unaffected by user-overridable `%SystemRoot%` / `%windir%` process env vars).
+#[cfg(windows)]
+pub fn windows_system_root_dir() -> std::path::PathBuf {
+    use std::sync::LazyLock;
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+
+    static WIN_DIR: LazyLock<std::path::PathBuf> = LazyLock::new(|| {
+        let mut buf = [0u16; 32768];
+        let len = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+        if len > 0 && (len as usize) < buf.len() {
+            let s = String::from_utf16_lossy(&buf[..len as usize]);
+            let p = std::path::PathBuf::from(s.trim());
+            if p.is_dir() {
+                return p;
+            }
+        }
+        std::path::PathBuf::from(r"C:\Windows")
+    });
+    WIN_DIR.clone()
+}
+
+/// Resolves the authoritative machine-wide `ProgramData` directory via `SHGetKnownFolderPath`
+/// (unaffected by user-overridable `%ProgramData%` process env vars, preventing managed-policy shadowing).
+#[cfg(windows)]
+pub fn windows_program_data_dir() -> std::path::PathBuf {
+    use std::sync::LazyLock;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath};
+
+    static PROG_DATA: LazyLock<std::path::PathBuf> = LazyLock::new(|| {
+        let mut ptr: *mut u16 = std::ptr::null_mut();
+        let hr = unsafe {
+            SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, std::ptr::null_mut(), &mut ptr)
+        };
+        if hr == 0 && !ptr.is_null() {
+            let mut len = 0usize;
+            unsafe {
+                while *ptr.add(len) != 0 && len < 32768 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                let path = std::path::PathBuf::from(String::from_utf16_lossy(slice));
+                CoTaskMemFree(ptr as *const core::ffi::c_void);
+                if path.is_dir() {
+                    return path;
+                }
+            }
+        } else if !ptr.is_null() {
+            unsafe { CoTaskMemFree(ptr as *const core::ffi::c_void) };
+        }
+        std::path::PathBuf::from(r"C:\ProgramData")
+    });
+    PROG_DATA.clone()
+}
+
+/// Resolves a Windows binary inside the authoritative `System32` directory
+/// (never relying on CWD, PATH, or spoofable `%SystemRoot%`).
 #[cfg(windows)]
 pub fn windows_system32_exe(relative_name: &str) -> std::path::PathBuf {
-    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-    std::path::PathBuf::from(sys_root)
+    windows_system_root_dir()
         .join("System32")
         .join(relative_name)
 }
 
-/// Resolves a Windows binary directly inside `%SystemRoot%` (e.g. `explorer.exe`).
+/// Resolves a Windows binary directly inside the authoritative Windows root directory (e.g. `explorer.exe`).
 #[cfg(windows)]
 pub fn windows_root_exe(name: &str) -> std::path::PathBuf {
-    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-    std::path::PathBuf::from(sys_root).join(name)
+    windows_system_root_dir().join(name)
 }
 
 #[cfg(windows)]

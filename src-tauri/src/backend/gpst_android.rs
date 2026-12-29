@@ -422,10 +422,6 @@ impl AndroidVpnBackend {
 
         let password = Zeroizing::new(password);
         let username = profile.username.trim().to_string();
-        if username.is_empty() {
-            self.fail_with("Please enter a valid username.".to_string());
-            return;
-        }
 
         let stop_flag = self.runtime.lock().unwrap().stop_flag.clone();
         let pin_opt = {
@@ -436,6 +432,7 @@ impl AndroidVpnBackend {
             let p = settings.proxy_url.trim();
             if p.is_empty() { None } else { Some(p) }
         };
+        let skip_local_dns = proxy_opt.is_some();
         let mut identity = GpClientIdentity::from_settings(&settings);
         let client = match gp_auth::build_http_client_pinned_with_proxy(
             &identity,
@@ -461,6 +458,14 @@ impl AndroidVpnBackend {
                                      gw_identity: &GpClientIdentity,
                                      connect_method: Option<&str>|
          -> Option<Result<String, String>> {
+            if username.is_empty() {
+                return Some(Err("Please enter a valid username.".to_string()));
+            }
+            if password.is_empty() {
+                return Some(Err(
+                    "No saved password for this profile. Please enter your password.".to_string(),
+                ));
+            }
             match gp_auth::gateway_login(
                 http_client,
                 gw,
@@ -472,10 +477,11 @@ impl AndroidVpnBackend {
                 sel_type,
                 connect_method,
                 gw_identity,
+                skip_local_dns,
             ) {
                 Ok(GpHttpOutcome::Ready(cookie)) => Some(Ok(cookie)),
                 Ok(GpHttpOutcome::MfaChallenge { message, input_str }) => {
-                    let otp = self.wait_for_sms(&message)?;
+                    let otp = Zeroizing::new(self.wait_for_sms(&message)?);
                     match gp_auth::gateway_login(
                         http_client,
                         gw,
@@ -487,6 +493,7 @@ impl AndroidVpnBackend {
                         sel_type,
                         connect_method,
                         gw_identity,
+                        skip_local_dns,
                     ) {
                         Ok(GpHttpOutcome::Ready(cookie)) => Some(Ok(cookie)),
                         Ok(GpHttpOutcome::MfaChallenge { .. }) => {
@@ -530,6 +537,7 @@ impl AndroidVpnBackend {
                         self.fail_with("SAML sign-in cancelled.".to_string());
                         return;
                     };
+                    let prelogin_cookie = Zeroizing::new(prelogin_cookie);
                     let eff_user = saml_user.unwrap_or_else(|| username.clone());
                     match gp_auth::gateway_login(
                         &client,
@@ -539,6 +547,7 @@ impl AndroidVpnBackend {
                         sel_type,
                         None,
                         &identity,
+                        skip_local_dns,
                     ) {
                         Ok(GpHttpOutcome::Ready(cookie)) => Ok((gw, cookie, identity.clone())),
                         Ok(_) => Err("SAML gateway authentication did not complete.".to_string()),
@@ -599,44 +608,74 @@ impl AndroidVpnBackend {
                             return;
                         }
                     };
-                    if let Ok(GpHttpOutcome::Ready(_)) = gp_auth::prelogin(&cached_gw_client, &chosen.host, true, &identity) {
-                        if settings.remember_session_cookies
-                            && let Some(saved_cookie) = self.storage.get_portal_cookie(&profile.id) {
-                                if let Ok(GpHttpOutcome::Ready(jnlp_cookie)) = gp_auth::gateway_login(
-                                    &cached_gw_client,
-                                    &chosen,
-                                    &username,
-                                    GatewayLoginAuth::PortalCookie {
-                                        user_auth_cookie: &saved_cookie,
-                                        prelogon_cookie: None,
-                                    },
-                                    sel_type,
-                                    None,
-                                    &identity,
-                                ) {
-                                    self.emit_log(
-                                        "INFO",
-                                        "[GPClient Open] Gateway authenticated with saved session cookie.".to_string(),
-                                    );
-                                    cached_auth = Some(Ok((chosen.clone(), jnlp_cookie, identity.clone())));
-                                } else {
-                                    let _ = self.storage.delete_portal_cookie(&profile.id);
+                    match gp_auth::prelogin(&cached_gw_client, &chosen.host, true, &identity) {
+                        Ok(GpHttpOutcome::Ready(_)) => {
+                            if settings.remember_session_cookies
+                                && let Some(saved_cookie) = self.storage.get_portal_cookie(&profile.id).map(Zeroizing::new) {
+                                    if let Ok(GpHttpOutcome::Ready(jnlp_cookie)) = gp_auth::gateway_login(
+                                        &cached_gw_client,
+                                        &chosen,
+                                        &username,
+                                        GatewayLoginAuth::PortalCookie {
+                                            user_auth_cookie: &saved_cookie,
+                                            prelogon_cookie: None,
+                                        },
+                                        sel_type,
+                                        None,
+                                        &identity,
+                                        skip_local_dns,
+                                    ) {
+                                        self.emit_log(
+                                            "INFO",
+                                            "[GPClient Open] Gateway authenticated with saved session cookie.".to_string(),
+                                        );
+                                        cached_auth = Some(Ok((chosen.clone(), jnlp_cookie, identity.clone())));
+                                    } else {
+                                        let _ = self.storage.delete_portal_cookie(&profile.id);
+                                    }
                                 }
-                            }
 
-                        if cached_auth.is_none() {
-                            cached_auth = match run_gw_password_login(&cached_gw_client, &chosen, &identity, None) {
-                                Some(Ok(cookie)) => Some(Ok((chosen, cookie, identity.clone()))),
-                                Some(Err(e)) => Some(Err(e)),
-                                None => Some(Err("Connection cancelled.".to_string())),
-                            };
+                            if cached_auth.is_none() {
+                                cached_auth = match run_gw_password_login(&cached_gw_client, &chosen, &identity, None) {
+                                    Some(Ok(cookie)) => Some(Ok((chosen, cookie, identity.clone()))),
+                                    Some(Err(e)) => Some(Err(e)),
+                                    None => Some(Err("Connection cancelled.".to_string())),
+                                };
+                            }
                         }
-                    } else {
-                        self.emit_log(
-                            "WARN",
-                            "[GPClient Open] Cached gateway unreachable; refreshing gateway list from Portal...".to_string(),
-                        );
-                        self.emit_gateways_cached(profile.id.clone(), Vec::new(), None);
+                        Ok(GpHttpOutcome::SamlRequired(saml)) => {
+                            if let Some(url) = saml.login_url
+                                && let Some((saml_user, prelogin_cookie)) = self.wait_for_saml(&url)
+                            {
+                                let prelogin_cookie = Zeroizing::new(prelogin_cookie);
+                                let eff_user = saml_user.unwrap_or_else(|| username.clone());
+                                cached_auth = Some(
+                                    match gp_auth::gateway_login(
+                                        &cached_gw_client,
+                                        &chosen,
+                                        &eff_user,
+                                        GatewayLoginAuth::PreloginCookie { cookie: &prelogin_cookie },
+                                        sel_type,
+                                        None,
+                                        &identity,
+                                        skip_local_dns,
+                                    ) {
+                                        Ok(GpHttpOutcome::Ready(cookie)) => Ok((chosen, cookie, identity.clone())),
+                                        Ok(_) => Err("SAML gateway authentication did not complete.".to_string()),
+                                        Err(e) => Err(e),
+                                    },
+                                );
+                            } else {
+                                cached_auth = Some(Err("SAML sign-in cancelled.".to_string()));
+                            }
+                        }
+                        _ => {
+                            self.emit_log(
+                                "WARN",
+                                "[GPClient Open] Cached gateway unreachable; refreshing gateway list from Portal...".to_string(),
+                            );
+                            self.emit_gateways_cached(profile.id.clone(), Vec::new(), None);
+                        }
                     }
                 } else {
                     cached_auth = Some(Err("Connection cancelled.".to_string()));
@@ -675,17 +714,32 @@ impl AndroidVpnBackend {
                         }
                     };
 
+                    let mut effective_user = username.clone();
                     let policy_res = if let Some((saml_user, prelogin_cookie)) = saml_cookie_opt {
-                        let eff_user = saml_user.unwrap_or_else(|| username.clone());
+                        let prelogin_cookie = Zeroizing::new(prelogin_cookie);
+                        if let Some(u) = saml_user.filter(|s| !s.trim().is_empty()) {
+                            effective_user = u;
+                        }
                         gp_auth::portal_getconfig_with_prelogin_cookie(
                             &client,
                             &profile.server,
-                            &eff_user,
+                            &effective_user,
                             &prelogin_cookie,
                             &region,
                             &identity,
                         )
                     } else {
+                        if username.is_empty() {
+                            self.fail_with("Please enter a valid username.".to_string());
+                            return;
+                        }
+                        if password.is_empty() {
+                            self.fail_with(
+                                "No saved password for this profile. Please enter your password."
+                                    .to_string(),
+                            );
+                            return;
+                        }
                         gp_auth::portal_getconfig(
                             &client,
                             &profile.server,
@@ -700,14 +754,14 @@ impl AndroidVpnBackend {
                     let policy = match policy_res {
                         Ok(GpHttpOutcome::Ready(p)) => p,
                         Ok(GpHttpOutcome::MfaChallenge { message, input_str }) => {
-                            let Some(otp) = self.wait_for_sms(&message) else {
+                            let Some(otp) = self.wait_for_sms(&message).map(Zeroizing::new) else {
                                 self.fail_with("Connection cancelled.".to_string());
                                 return;
                             };
                             match gp_auth::portal_getconfig(
                                 &client,
                                 &profile.server,
-                                &username,
+                                &effective_user,
                                 &otp,
                                 &input_str,
                                 &region,
@@ -795,13 +849,27 @@ impl AndroidVpnBackend {
                         Some(chosen.name.clone()),
                     );
 
-                    let _ = gp_auth::prelogin(&gw_client, &chosen.host, true, &identity);
+                    let mut gw_saml_required: Option<gp_auth::SamlChallenge> = None;
+                    match gp_auth::prelogin(&gw_client, &chosen.host, true, &identity) {
+                        Ok(GpHttpOutcome::Ready(_)) | Ok(GpHttpOutcome::MfaChallenge { .. }) => {}
+                        Ok(GpHttpOutcome::SamlRequired(saml)) => {
+                            gw_saml_required = Some(saml);
+                        }
+                        Ok(GpHttpOutcome::FallbackToOpenConnect(r)) => {
+                            self.fail_with(r);
+                            return;
+                        }
+                        Err(e) => {
+                            self.fail_with(e);
+                            return;
+                        }
+                    }
 
                     if has_override {
                         if let Ok(GpHttpOutcome::Ready(jnlp_cookie)) = gp_auth::gateway_login(
                             &gw_client,
                             &chosen,
-                            &username,
+                            &effective_user,
                             GatewayLoginAuth::PortalCookie {
                                 user_auth_cookie: policy.user_auth_cookie.as_deref().unwrap_or(""),
                                 prelogon_cookie: policy.prelogon_user_auth_cookie.as_deref(),
@@ -809,18 +877,65 @@ impl AndroidVpnBackend {
                             sel_type,
                             policy.connect_method.as_deref(),
                             &identity,
+                            skip_local_dns,
                         ) {
                             self.emit_log(
                                 "INFO",
                                 "[GPClient Open] Gateway authenticated via portal override cookie (single OTP)!".to_string(),
                             );
                             Ok((chosen, jnlp_cookie, identity))
+                        } else if let Some(saml) = gw_saml_required {
+                            if let Some(url) = saml.login_url
+                                && let Some((saml_user, prelogin_cookie)) = self.wait_for_saml(&url)
+                            {
+                                let prelogin_cookie = Zeroizing::new(prelogin_cookie);
+                                let eff_user = saml_user.unwrap_or_else(|| effective_user.clone());
+                                match gp_auth::gateway_login(
+                                    &gw_client,
+                                    &chosen,
+                                    &eff_user,
+                                    GatewayLoginAuth::PreloginCookie { cookie: &prelogin_cookie },
+                                    sel_type,
+                                    policy.connect_method.as_deref(),
+                                    &identity,
+                                    skip_local_dns,
+                                ) {
+                                    Ok(GpHttpOutcome::Ready(cookie)) => Ok((chosen, cookie, identity)),
+                                    Ok(_) => Err("Gateway SAML authentication did not complete.".to_string()),
+                                    Err(e) => Err(e),
+                                }
+                            } else {
+                                Err("Gateway SAML sign-in cancelled.".to_string())
+                            }
                         } else {
                             match run_gw_password_login(&gw_client, &chosen, &identity, policy.connect_method.as_deref()) {
                                 Some(Ok(cookie)) => Ok((chosen, cookie, identity)),
                                 Some(Err(e)) => Err(e),
                                 None => Err("Connection cancelled.".to_string()),
                             }
+                        }
+                    } else if let Some(saml) = gw_saml_required {
+                        if let Some(url) = saml.login_url
+                            && let Some((saml_user, prelogin_cookie)) = self.wait_for_saml(&url)
+                        {
+                            let prelogin_cookie = Zeroizing::new(prelogin_cookie);
+                            let eff_user = saml_user.unwrap_or_else(|| effective_user.clone());
+                            match gp_auth::gateway_login(
+                                &gw_client,
+                                &chosen,
+                                &eff_user,
+                                GatewayLoginAuth::PreloginCookie { cookie: &prelogin_cookie },
+                                sel_type,
+                                policy.connect_method.as_deref(),
+                                &identity,
+                                skip_local_dns,
+                            ) {
+                                Ok(GpHttpOutcome::Ready(cookie)) => Ok((chosen, cookie, identity)),
+                                Ok(_) => Err("Gateway SAML authentication did not complete.".to_string()),
+                                Err(e) => Err(e),
+                            }
+                        } else {
+                            Err("Gateway SAML sign-in cancelled.".to_string())
                         }
                     } else {
                         match run_gw_password_login(&gw_client, &chosen, &identity, policy.connect_method.as_deref()) {
@@ -834,7 +949,7 @@ impl AndroidVpnBackend {
         };
 
         let (gateway, jnlp_cookie, final_identity) = match auth_result {
-            Ok(v) => v,
+            Ok((gw, cookie, id)) => (gw, Zeroizing::new(cookie), id),
             Err(e) => {
                 self.fail_with(e);
                 return;
@@ -847,7 +962,9 @@ impl AndroidVpnBackend {
         }
 
         // 2. Fetch Gateway tunnel config (`POST /ssl-vpn/getconfig.esp`)
-        let gw_pin_opt = if gateway.host.eq_ignore_ascii_case(&profile.server) {
+        let gw_pin_opt = if extract_bare_host_android(&gateway.host)
+            .eq_ignore_ascii_case(&extract_bare_host_android(&profile.server))
+        {
             pin_opt
         } else {
             None
@@ -948,9 +1065,11 @@ impl AndroidVpnBackend {
             let mut rt = self.runtime.lock().unwrap();
             rt.tun_fd = tun_fd;
             rt.active_gateway_host = gateway.host.clone();
-            rt.active_jnlp_cookie = jnlp_cookie.clone();
+            rt.active_jnlp_cookie = (*jnlp_cookie).clone();
             rt.active_ignore_cert = settings.ignore_cert_errors;
-            rt.active_cert_pin = if gateway.host.eq_ignore_ascii_case(&profile.server) {
+            rt.active_cert_pin = if extract_bare_host_android(&gateway.host)
+                .eq_ignore_ascii_case(&extract_bare_host_android(&profile.server))
+            {
                 profile.server_cert_pin.trim().to_string()
             } else {
                 String::new()
@@ -1147,7 +1266,10 @@ impl AndroidVpnBackend {
                     if stop_flag.load(Ordering::SeqCst) {
                         return Ok(());
                     }
-                    if err.contains("START_TUNNEL") || err.contains("invalid") {
+                    if err.contains("START_TUNNEL")
+                        || err.contains("session invalid or rejected")
+                        || err.contains("Invalid SNI")
+                    {
                         return Err(err);
                     }
                     attempt += 1;
@@ -1227,7 +1349,8 @@ impl AndroidVpnBackend {
             return Ok(GpstExitReason::EspFallbackToTls);
         };
 
-        let Ok(udp) = UdpSocket::bind("0.0.0.0:0") else {
+        let bind_addr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+        let Ok(udp) = UdpSocket::bind(bind_addr) else {
             return Ok(GpstExitReason::EspFallbackToTls);
         };
         if udp.connect(addr).is_err() {
@@ -1398,12 +1521,12 @@ impl AndroidVpnBackend {
 
         let active_proxy = {
             let p = self.runtime.lock().unwrap().active_proxy_url.clone();
-            if p.is_empty() { None } else { Some(p) }
+            if p.is_empty() { None } else { Some(Zeroizing::new(p)) }
         };
         let tcp = gp_auth::connect_tcp_stream(
             host_only,
             port,
-            active_proxy.as_deref(),
+            active_proxy.as_deref().map(|s| s.as_str()),
             Duration::from_secs(12),
         )?;
         let _ = tcp.set_nodelay(true);
@@ -1424,7 +1547,7 @@ impl AndroidVpnBackend {
             .map_err(|e| format!("Failed to initialize TLS session: {e}"))?;
         let mut tls = StreamOwned::new(conn, tcp);
 
-        let query = gp_auth::extract_tunnel_query_params(jnlp_cookie)?;
+        let query = Zeroizing::new(gp_auth::extract_tunnel_query_params(jnlp_cookie)?);
         let safe_tunnel_path = if cfg.ssl_tunnel_url.starts_with('/')
             && !cfg
                 .ssl_tunnel_url
@@ -1436,13 +1559,16 @@ impl AndroidVpnBackend {
             "/ssl-tunnel-connect.sslvpn"
         };
         let safe_host = gp_auth::sanitize_http_header_token(host_only);
-        let handshake = format!(
-            "GET {safe_tunnel_path}?{query} HTTP/1.1\r\nHost: {safe_host}\r\n\r\n"
-        );
+        let handshake = Zeroizing::new(format!(
+            "GET {safe_tunnel_path}?{} HTTP/1.1\r\nHost: {safe_host}\r\n\r\n",
+            query.as_str()
+        ));
         tls.write_all(handshake.as_bytes())
             .map_err(|e| format!("Failed to send GPST tunnel request: {e}"))?;
         tls.flush()
             .map_err(|e| format!("Failed to flush GPST tunnel request: {e}"))?;
+        drop(handshake);
+        drop(query);
 
         let mut start_buf = [0u8; 12];
         read_exact_interruptible(&mut tls, &mut start_buf, &stop_flag)
@@ -1621,8 +1747,9 @@ impl AndroidVpnBackend {
             .trim_start_matches("https://")
             .trim_start_matches("http://")
             .trim_end_matches('/');
-        let origin = format!("https://{bare}");
-        self.emit_log("INFO", format!("[GPClient Open] Connecting to Cisco AnyConnect: {bare}"));
+        let host_port = bare.split('/').next().unwrap_or(bare);
+        let origin = format!("https://{host_port}");
+        self.emit_log("INFO", format!("[GPClient Open] Connecting to Cisco AnyConnect: {host_port}"));
 
         let init_resp = match client
             .post(&origin)
@@ -1719,14 +1846,14 @@ impl AndroidVpnBackend {
             }
         }
 
-        let Some(webvpn_cookie) = session_token else {
+        let Some(webvpn_cookie) = session_token.map(Zeroizing::new) else {
             self.fail_with("Failed to obtain AnyConnect session token.".to_string());
             return;
         };
 
-        let (host_only, port) = match bare.rsplit_once(':') {
+        let (host_only, port) = match host_port.rsplit_once(':') {
             Some((h, p)) => (h, p.parse::<u16>().unwrap_or(443)),
-            None => (bare, 443),
+            None => (host_port, 443),
         };
         let proxy_opt = {
             let p = settings.proxy_url.trim();
@@ -1765,21 +1892,24 @@ impl AndroidVpnBackend {
 
         let req_mtu = settings.mtu.unwrap_or(1326).clamp(576, 1500);
         let clean_host = gp_auth::sanitize_http_header_token(host_only);
-        let clean_webvpn = gp_auth::sanitize_http_header_token(&webvpn_cookie);
-        let connect_req = format!(
+        let clean_webvpn = Zeroizing::new(gp_auth::sanitize_http_header_token(&webvpn_cookie));
+        let connect_req = Zeroizing::new(format!(
             "CONNECT /CSCOSSLC/tunnel HTTP/1.1\r\n\
 Host: {clean_host}\r\n\
 User-Agent: AnyConnect Android 4.10.07061\r\n\
-Cookie: webvpn={clean_webvpn}\r\n\
+Cookie: webvpn={}\r\n\
 X-CSTP-Version: 1\r\n\
 X-CSTP-Hostname: android\r\n\
 X-CSTP-MTU: {req_mtu}\r\n\
-X-CSTP-Address-Type: IPv4\r\n\r\n"
-        );
+X-CSTP-Address-Type: IPv4\r\n\r\n",
+            clean_webvpn.as_str()
+        ));
         if tls.write_all(connect_req.as_bytes()).is_err() || tls.flush().is_err() {
             self.fail_with("Failed to send AnyConnect CSTP handshake.".to_string());
             return;
         }
+        drop(connect_req);
+        drop(clean_webvpn);
 
         // Read HTTP response headers until \r\n\r\n
         let mut raw_hdrs = Vec::with_capacity(1024);
@@ -1983,16 +2113,11 @@ X-CSTP-Address-Type: IPv4\r\n\r\n"
             self.snapshot_and_record_session(&profile.name, "disconnected");
             let snap = {
                 let mut rt = self.runtime.lock().unwrap();
-                rt.status.state = VpnState::Disconnected;
-                rt.status.message = "".to_string();
-                rt.status.assigned_ip.clear();
-                rt.status.tunnel_protocol.clear();
-                rt.status.connected_at_epoch_ms = None;
-                rt.status.rx_bytes = 0;
-                rt.status.tx_bytes = 0;
-                rt.status.rx_bps = 0;
-                rt.status.tx_bps = 0;
-                rt.status.latency_ms = None;
+                rt.status = VpnStatusSnapshot {
+                    state: VpnState::Disconnected,
+                    message: "".to_string(),
+                    ..VpnStatusSnapshot::default()
+                };
                 rt.status.clone()
             };
             self.emit_state(snap);
@@ -2038,8 +2163,9 @@ X-CSTP-Address-Type: IPv4\r\n\r\n"
             .trim_start_matches("https://")
             .trim_start_matches("http://")
             .trim_end_matches('/');
-        let origin = format!("https://{bare}");
-        self.emit_log("INFO", format!("[GPClient Open] Fortinet FortiGate SSL VPN connecting: {bare}"));
+        let host_port = bare.split('/').next().unwrap_or(bare);
+        let origin = format!("https://{host_port}");
+        self.emit_log("INFO", format!("[GPClient Open] Fortinet FortiGate SSL VPN connecting: {host_port}"));
 
         let login_url = format!("{origin}/remote/logincheck");
         let resp = match client
@@ -2138,10 +2264,11 @@ X-CSTP-Address-Type: IPv4\r\n\r\n"
             }
         };
 
-        let cookie_header = format!("SVPNCOOKIE={svpn_cookie}");
+        let svpn_cookie = Zeroizing::new(svpn_cookie);
+        let cookie_header = Zeroizing::new(format!("SVPNCOOKIE={}", svpn_cookie.as_str()));
         let xml_body = match client
             .get(format!("{origin}/remote/fortisslvpn_xml"))
-            .header(reqwest::header::COOKIE, &cookie_header)
+            .header(reqwest::header::COOKIE, cookie_header.as_str())
             .send()
         {
             Ok(r) => r.text().unwrap_or_default(),
@@ -2174,9 +2301,9 @@ X-CSTP-Address-Type: IPv4\r\n\r\n"
             settings.allow_lan && !settings.android_kill_switch,
         );
 
-        let (host_only, port) = match bare.rsplit_once(':') {
+        let (host_only, port) = match host_port.rsplit_once(':') {
             Some((h, p)) => (h, p.parse::<u16>().unwrap_or(443)),
-            None => (bare, 443),
+            None => (host_port, 443),
         };
         let proxy_opt = {
             let p = settings.proxy_url.trim();
@@ -2214,17 +2341,20 @@ X-CSTP-Address-Type: IPv4\r\n\r\n"
         let mut tls = StreamOwned::new(conn, tcp);
 
         let clean_host = gp_auth::sanitize_http_header_token(host_only);
-        let clean_svpn = gp_auth::sanitize_http_header_token(&svpn_cookie);
-        let ppp_req = format!(
+        let clean_svpn = Zeroizing::new(gp_auth::sanitize_http_header_token(&svpn_cookie));
+        let ppp_req = Zeroizing::new(format!(
             "GET /remote/fortisslvpn_ppp HTTP/1.1\r\n\
 Host: {clean_host}\r\n\
-Cookie: SVPNCOOKIE={clean_svpn}\r\n\
-User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n"
-        );
+Cookie: SVPNCOOKIE={}\r\n\
+User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
+            clean_svpn.as_str()
+        ));
         if tls.write_all(ppp_req.as_bytes()).is_err() || tls.flush().is_err() {
             self.fail_with("FortiGate PPP tunnel handshake send failed.".to_string());
             return;
         }
+        drop(ppp_req);
+        drop(clean_svpn);
 
         // Negotiate LCP + IPCP over Fortinet 0x5050 PPP-over-TLS frames
         let mut assigned_ip = forti_cfg
@@ -2335,7 +2465,7 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n"
             _ => {
                 let _ = client
                     .get(format!("{origin}/remote/logout"))
-                    .header(reqwest::header::COOKIE, &cookie_header)
+                    .header(reqwest::header::COOKIE, cookie_header.as_str())
                     .send();
                 self.fail_with("Android VPN permission denied or TUN interface failed.".to_string());
                 return;
@@ -2500,7 +2630,7 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n"
         let _ = jni_stop_vpn_service();
         let _ = client
             .get(format!("{origin}/remote/logout"))
-            .header(reqwest::header::COOKIE, &cookie_header)
+            .header(reqwest::header::COOKIE, cookie_header.as_str())
             .send();
         {
             let mut rt = self.runtime.lock().unwrap();
@@ -2514,16 +2644,11 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n"
             self.snapshot_and_record_session(&profile.name, "disconnected");
             let snap = {
                 let mut rt = self.runtime.lock().unwrap();
-                rt.status.state = VpnState::Disconnected;
-                rt.status.message = "Disconnected.".to_string();
-                rt.status.assigned_ip.clear();
-                rt.status.tunnel_protocol.clear();
-                rt.status.connected_at_epoch_ms = None;
-                rt.status.rx_bytes = 0;
-                rt.status.tx_bytes = 0;
-                rt.status.rx_bps = 0;
-                rt.status.tx_bps = 0;
-                rt.status.latency_ms = None;
+                rt.status = VpnStatusSnapshot {
+                    state: VpnState::Disconnected,
+                    message: "Disconnected.".to_string(),
+                    ..VpnStatusSnapshot::default()
+                };
                 rt.status.clone()
             };
             self.emit_state(snap);
@@ -2694,7 +2819,8 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n"
             }
         };
 
-        let cookie_header = format!("DSID={dsid}");
+        let dsid = Zeroizing::new(dsid);
+        let cookie_header = Zeroizing::new(format!("DSID={}", dsid.as_str()));
         self.emit_log("INFO", "[GPClient Open] Pulse DSID authenticated; upgrading IF-T/TLS tunnel...".to_string());
 
         let proxy_opt = {
@@ -2739,20 +2865,23 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n"
         let mut tls = StreamOwned::new(conn, tcp);
 
         let clean_host = gp_auth::sanitize_http_header_token(host_port);
-        let clean_cookie = gp_auth::sanitize_http_header_token(&cookie_header);
-        let upgrade_req = format!(
+        let clean_cookie = Zeroizing::new(gp_auth::sanitize_http_header_token(&cookie_header));
+        let upgrade_req = Zeroizing::new(format!(
             "GET / HTTP/1.1\r\n\
 Host: {clean_host}\r\n\
 User-Agent: Pulse-Secure/9.1.15\r\n\
 Content-Type: EAP\r\n\
 Upgrade: IF-T/TLS 1.0\r\n\
 Connection: Upgrade\r\n\
-Cookie: {clean_cookie}\r\n\r\n"
-        );
+Cookie: {}\r\n\r\n",
+            clean_cookie.as_str()
+        ));
         if let Err(e) = tls.write_all(upgrade_req.as_bytes()).and_then(|_| tls.flush()) {
             self.fail_with(format!("Pulse IF-T/TLS upgrade request failed: {e}"));
             return;
         }
+        drop(upgrade_req);
+        drop(clean_cookie);
 
         let mut hdr_bytes = Vec::with_capacity(512);
         let mut one = [0u8; 1];
@@ -2782,12 +2911,13 @@ Cookie: {clean_cookie}\r\n\r\n"
         }
 
         let mut seq_id: u32 = 1;
-        let auth_frame = pulse_proto::build_pulse_dsid_auth_frame(&dsid, seq_id);
+        let auth_frame = Zeroizing::new(pulse_proto::build_pulse_dsid_auth_frame(&dsid, seq_id));
         seq_id = seq_id.wrapping_add(1);
         if let Err(e) = tls.write_all(&auth_frame).and_then(|_| tls.flush()) {
             self.fail_with(format!("Pulse IF-T authentication packet failed: {e}"));
             return;
         }
+        drop(auth_frame);
 
         // Negotiate tunnel IP/routes/DNS from IF-T configuration frames (up to 10s)
         let mut pulse_cfg = pulse_proto::PulseTunnelConfig {
@@ -2863,7 +2993,7 @@ Cookie: {clean_cookie}\r\n\r\n"
             _ => {
                 let _ = client
                     .get(format!("{origin}/dana-na/auth/logout.cgi"))
-                    .header(reqwest::header::COOKIE, &cookie_header)
+                    .header(reqwest::header::COOKIE, cookie_header.as_str())
                     .send();
                 self.fail_with("Android VPN permission denied or TUN interface failed.".to_string());
                 return;
@@ -3012,7 +3142,7 @@ Cookie: {clean_cookie}\r\n\r\n"
         let _ = jni_stop_vpn_service();
         let _ = client
             .get(format!("{origin}/dana-na/auth/logout.cgi"))
-            .header(reqwest::header::COOKIE, &cookie_header)
+            .header(reqwest::header::COOKIE, cookie_header.as_str())
             .send();
         {
             let mut rt = self.runtime.lock().unwrap();
@@ -3200,7 +3330,8 @@ Cookie: {clean_cookie}\r\n\r\n"
             }
         };
 
-        let cookie_header = format!("DSID={dsid}");
+        let dsid = Zeroizing::new(dsid);
+        let cookie_header = Zeroizing::new(format!("DSID={}", dsid.as_str()));
         self.emit_log("INFO", "[GPClient Open] Juniper DSID authenticated; negotiating oNCP TLS tunnel...".to_string());
 
         let proxy_opt = {
@@ -3238,11 +3369,12 @@ Cookie: {clean_cookie}\r\n\r\n"
         };
         let mut tls = StreamOwned::new(conn, tcp);
 
-        let oncp_req = nc_proto::build_oncp_tunnel_request(host_port, &dsid);
+        let oncp_req = Zeroizing::new(nc_proto::build_oncp_tunnel_request(host_port, &dsid));
         if let Err(e) = tls.write_all(oncp_req.as_bytes()).and_then(|_| tls.flush()) {
             self.fail_with(format!("Juniper oNCP request failed: {e}"));
             return;
         }
+        drop(oncp_req);
 
         let mut hdr_bytes = Vec::with_capacity(512);
         let mut one = [0u8; 1];
@@ -3346,7 +3478,7 @@ Cookie: {clean_cookie}\r\n\r\n"
             _ => {
                 let _ = client
                     .get(format!("{origin}/dana-na/auth/logout.cgi"))
-                    .header(reqwest::header::COOKIE, &cookie_header)
+                    .header(reqwest::header::COOKIE, cookie_header.as_str())
                     .send();
                 self.fail_with("Android VPN permission denied or TUN interface failed.".to_string());
                 return;
@@ -3487,7 +3619,7 @@ Cookie: {clean_cookie}\r\n\r\n"
         let _ = jni_stop_vpn_service();
         let _ = client
             .get(format!("{origin}/dana-na/auth/logout.cgi"))
-            .header(reqwest::header::COOKIE, &cookie_header)
+            .header(reqwest::header::COOKIE, cookie_header.as_str())
             .send();
         {
             let mut rt = self.runtime.lock().unwrap();
@@ -3704,10 +3836,11 @@ Cookie: {clean_cookie}\r\n\r\n"
             }
         };
 
-        let cookie_header = format!("MRHSession={mrh_session}");
+        let mrh_session = Zeroizing::new(mrh_session);
+        let cookie_header = Zeroizing::new(format!("MRHSession={}", mrh_session.as_str()));
         let profile_xml = match client
             .get(format!("{origin}/vdesk/vpn/index.php3?outform=xml&client_version=2.0"))
-            .header(reqwest::header::COOKIE, &cookie_header)
+            .header(reqwest::header::COOKIE, cookie_header.as_str())
             .send()
         {
             Ok(r) => r.text().unwrap_or_default(),
@@ -3775,11 +3908,12 @@ Cookie: {clean_cookie}\r\n\r\n"
         };
         let mut tls = StreamOwned::new(conn, tcp);
 
-        let myvpn_req = f5_proto::build_f5_myvpn_request(host_port, &f5_prof.session_id, &f5_prof.resource_z);
+        let myvpn_req = Zeroizing::new(f5_proto::build_f5_myvpn_request(host_port, &f5_prof.session_id, &f5_prof.resource_z));
         if let Err(e) = tls.write_all(myvpn_req.as_bytes()).and_then(|_| tls.flush()) {
             self.fail_with(format!("F5 /myvpn tunnel handshake failed: {e}"));
             return;
         }
+        drop(myvpn_req);
 
         let mut hdr_bytes = Vec::with_capacity(512);
         let mut one = [0u8; 1];
@@ -3916,7 +4050,7 @@ Cookie: {clean_cookie}\r\n\r\n"
             _ => {
                 let _ = client
                     .get(format!("{origin}/vdesk/hangup.php3"))
-                    .header(reqwest::header::COOKIE, &cookie_header)
+                    .header(reqwest::header::COOKIE, cookie_header.as_str())
                     .send();
                 self.fail_with("Android VPN permission denied or TUN interface failed.".to_string());
                 return;
@@ -4087,7 +4221,7 @@ Cookie: {clean_cookie}\r\n\r\n"
         let _ = jni_stop_vpn_service();
         let _ = client
             .get(format!("{origin}/vdesk/hangup.php3"))
-            .header(reqwest::header::COOKIE, &cookie_header)
+            .header(reqwest::header::COOKIE, cookie_header.as_str())
             .send();
         {
             let mut rt = self.runtime.lock().unwrap();
@@ -4274,10 +4408,11 @@ Cookie: {clean_cookie}\r\n\r\n"
             }
         };
 
-        let cookie_header = format!("AN_global_var_cookie={session_cookie}");
+        let session_cookie = Zeroizing::new(session_cookie);
+        let cookie_header = Zeroizing::new(format!("AN_global_var_cookie={}", session_cookie.as_str()));
         let cfg_body = match client
             .get(format!("{origin}/prx/000/http/localhost/addrcfg"))
-            .header(reqwest::header::COOKIE, &cookie_header)
+            .header(reqwest::header::COOKIE, cookie_header.as_str())
             .send()
         {
             Ok(r) => r.text().unwrap_or_default(),
@@ -4345,15 +4480,16 @@ Cookie: {clean_cookie}\r\n\r\n"
         };
         let mut tls = StreamOwned::new(conn, tcp);
 
-        let tun_req = array_proto::build_array_tunnel_request(
+        let tun_req = Zeroizing::new(array_proto::build_array_tunnel_request(
             host_port,
             &arr_cfg.tunnel_path,
             &session_cookie,
-        );
+        ));
         if let Err(e) = tls.write_all(tun_req.as_bytes()).and_then(|_| tls.flush()) {
             self.fail_with(format!("Array VPN tunnel request failed: {e}"));
             return;
         }
+        drop(tun_req);
 
         let mut hdr_bytes = Vec::with_capacity(512);
         let mut one = [0u8; 1];
@@ -4397,7 +4533,7 @@ Cookie: {clean_cookie}\r\n\r\n"
             _ => {
                 let _ = client
                     .get(format!("{origin}/prx/000/http/localhost/logout"))
-                    .header(reqwest::header::COOKIE, &cookie_header)
+                    .header(reqwest::header::COOKIE, cookie_header.as_str())
                     .send();
                 self.fail_with("Android VPN permission denied or TUN interface failed.".to_string());
                 return;
@@ -4548,7 +4684,7 @@ Cookie: {clean_cookie}\r\n\r\n"
         let _ = jni_stop_vpn_service();
         let _ = client
             .get(format!("{origin}/prx/000/http/localhost/logout"))
-            .header(reqwest::header::COOKIE, &cookie_header)
+            .header(reqwest::header::COOKIE, cookie_header.as_str())
             .send();
         {
             let mut rt = self.runtime.lock().unwrap();
@@ -4589,7 +4725,7 @@ impl VpnBackend for Arc<AndroidVpnBackend> {
         password: String,
         settings: &AppSettings,
     ) -> Result<(), String> {
-        if password.is_empty() {
+        if password.is_empty() && profile.protocol != VpnProtocol::Gp {
             return Err("A password is required to connect.".to_string());
         }
 

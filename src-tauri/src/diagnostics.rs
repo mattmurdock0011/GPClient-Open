@@ -154,7 +154,7 @@ fn detect_system_dns_servers() -> Vec<String> {
 
     #[cfg(target_os = "macos")]
     {
-        if let Ok(res) = std::process::Command::new("scutil").arg("--dns").output() {
+        if let Ok(res) = std::process::Command::new("/usr/sbin/scutil").arg("--dns").output() {
             let text = String::from_utf8_lossy(&res.stdout);
             for line in text.lines() {
                 if let Some((_, val)) = line.split_once("nameserver[")

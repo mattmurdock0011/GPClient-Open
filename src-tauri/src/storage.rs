@@ -8,6 +8,7 @@ use chrono::Local;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use keyring::Entry;
 use uuid::Uuid;
+use zeroize::Zeroize;
 
 use crate::models::{
     resolve_openconnect_binary, AppSettings, GatewayOption, PersistedStore, SaveProfileInput,
@@ -125,30 +126,49 @@ impl StorageManager {
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| Uuid::new_v4().to_string());
 
-        if let Some(pwd) = input.password {
-            if store.settings.remember_passwords && !pwd.is_empty() {
-                self.set_password(&id, &pwd)?;
+        if let Some(mut pwd) = input.password {
+            let res = if store.settings.remember_passwords && !pwd.is_empty() {
+                self.set_password(&id, &pwd)
             } else if pwd.is_empty() {
                 let _ = self.delete_password(&id);
-            }
-        }
-
-        if let Some(totp_raw) = input.totp_secret {
-            let trimmed = totp_raw.trim();
-            if trimmed.is_empty() {
-                let _ = self.delete_totp_secret(&id);
+                Ok(())
             } else {
-                let normalized = crate::totp::normalize_totp_secret(trimmed)?;
-                self.set_totp_secret(&id, &normalized)?;
-            }
+                Ok(())
+            };
+            pwd.zeroize();
+            res?;
         }
 
-        if let Some(cert_pw) = input.client_cert_password {
-            if cert_pw.is_empty() {
+        if let Some(mut totp_raw) = input.totp_secret {
+            let res = {
+                let trimmed = totp_raw.trim();
+                if trimmed.is_empty() {
+                    let _ = self.delete_totp_secret(&id);
+                    Ok(())
+                } else {
+                    match crate::totp::normalize_totp_secret(trimmed) {
+                        Ok(mut normalized) => {
+                            let r = self.set_totp_secret(&id, &normalized);
+                            normalized.zeroize();
+                            r
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+            totp_raw.zeroize();
+            res?;
+        }
+
+        if let Some(mut cert_pw) = input.client_cert_password {
+            let res = if cert_pw.is_empty() {
                 let _ = self.delete_client_cert_password(&id);
+                Ok(())
             } else {
-                self.set_client_cert_password(&id, &cert_pw)?;
-            }
+                self.set_client_cert_password(&id, &cert_pw)
+            };
+            cert_pw.zeroize();
+            res?;
         }
 
         let has_saved = self.has_password(&id);
@@ -286,20 +306,26 @@ impl StorageManager {
         };
 
         let mut has_saved_password = false;
-        if let Some(pw) = self.get_password(profile_id)
-            && self.set_password(&new_id, &pw).is_ok() {
+        if let Some(mut pw) = self.get_password(profile_id) {
+            if self.set_password(&new_id, &pw).is_ok() {
                 has_saved_password = true;
             }
+            pw.zeroize();
+        }
         let mut has_totp_secret = false;
-        if let Some(totp) = self.get_totp_secret(profile_id)
-            && self.set_totp_secret(&new_id, &totp).is_ok() {
+        if let Some(mut totp) = self.get_totp_secret(profile_id) {
+            if self.set_totp_secret(&new_id, &totp).is_ok() {
                 has_totp_secret = true;
             }
+            totp.zeroize();
+        }
         let mut has_client_cert_password = false;
-        if let Some(cpw) = self.get_client_cert_password(profile_id)
-            && self.set_client_cert_password(&new_id, &cpw).is_ok() {
+        if let Some(mut cpw) = self.get_client_cert_password(profile_id) {
+            if self.set_client_cert_password(&new_id, &cpw).is_ok() {
                 has_client_cert_password = true;
             }
+            cpw.zeroize();
+        }
 
         let cloned = VpnProfile {
             id: new_id.clone(),
@@ -501,7 +527,7 @@ impl StorageManager {
         if raw.trim().is_empty() {
             return Ok(HashMap::new());
         }
-        let decoded = if raw.starts_with("AKS1:") {
+        let mut decoded = if raw.starts_with("AKS1:") {
             crate::backend::gpst_android::jni_decrypt_vault(&raw)
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| {
@@ -511,8 +537,10 @@ impl StorageManager {
         } else {
             raw
         };
-        serde_json::from_str::<HashMap<String, String>>(&decoded)
-            .map_err(|_| "Mobile credential vault JSON is corrupted; refusing to overwrite.".to_string())
+        let parsed = serde_json::from_str::<HashMap<String, String>>(&decoded)
+            .map_err(|_| "Mobile credential vault JSON is corrupted; refusing to overwrite.".to_string());
+        decoded.zeroize();
+        parsed
     }
 
     #[cfg(target_os = "android")]
@@ -531,13 +559,18 @@ impl StorageManager {
         mutate(&mut map);
         fs::create_dir_all(&self.config_dir).map_err(|e| e.to_string())?;
         harden_dir_permissions(&self.config_dir);
-        let json = serde_json::to_string(&map).map_err(|e| e.to_string())?;
-        let payload = crate::backend::gpst_android::jni_encrypt_vault(&json)
+        let mut json = serde_json::to_string(&map).map_err(|e| e.to_string())?;
+        for v in map.values_mut() {
+            v.zeroize();
+        }
+        let payload_res = crate::backend::gpst_android::jni_encrypt_vault(&json)
             .filter(|s| s.starts_with("AKS1:") && s.len() > 16)
             .ok_or_else(|| {
                 "Hardware AndroidKeyStore encryption failed; refusing to write plaintext credentials."
                     .to_string()
-            })?;
+            });
+        json.zeroize();
+        let payload = payload_res?;
         let path = self.mobile_vault_path();
         atomic_write_private(&path, payload.as_bytes())
     }
@@ -551,10 +584,12 @@ impl StorageManager {
 
     #[cfg(target_os = "android")]
     pub fn get_password(&self, profile_id: &str) -> Option<String> {
-        self.load_mobile_vault_readonly()
-            .get(profile_id)
-            .cloned()
-            .filter(|s| !s.is_empty())
+        let mut map = self.load_mobile_vault_readonly();
+        let val = map.remove(profile_id).filter(|s| !s.is_empty());
+        for v in map.values_mut() {
+            v.zeroize();
+        }
+        val
     }
 
     #[cfg(target_os = "android")]
@@ -579,10 +614,14 @@ impl StorageManager {
 
     #[cfg(target_os = "android")]
     pub fn get_portal_cookie(&self, profile_id: &str) -> Option<String> {
-        self.load_mobile_vault_readonly()
-            .get(&format!("{profile_id}:gp_portal_cookie"))
-            .cloned()
-            .filter(|s| !s.is_empty())
+        let mut map = self.load_mobile_vault_readonly();
+        let val = map
+            .remove(&format!("{profile_id}:gp_portal_cookie"))
+            .filter(|s| !s.is_empty());
+        for v in map.values_mut() {
+            v.zeroize();
+        }
+        val
     }
 
     #[cfg(target_os = "android")]
@@ -603,10 +642,14 @@ impl StorageManager {
 
     #[cfg(target_os = "android")]
     pub fn get_totp_secret(&self, profile_id: &str) -> Option<String> {
-        self.load_mobile_vault_readonly()
-            .get(&format!("{profile_id}:totp_secret"))
-            .cloned()
-            .filter(|s| !s.is_empty())
+        let mut map = self.load_mobile_vault_readonly();
+        let val = map
+            .remove(&format!("{profile_id}:totp_secret"))
+            .filter(|s| !s.is_empty());
+        for v in map.values_mut() {
+            v.zeroize();
+        }
+        val
     }
 
     #[cfg(target_os = "android")]
@@ -632,10 +675,14 @@ impl StorageManager {
 
     #[cfg(target_os = "android")]
     pub fn get_client_cert_password(&self, profile_id: &str) -> Option<String> {
-        self.load_mobile_vault_readonly()
-            .get(&format!("{profile_id}:cert_pass"))
-            .cloned()
-            .filter(|s| !s.is_empty())
+        let mut map = self.load_mobile_vault_readonly();
+        let val = map
+            .remove(&format!("{profile_id}:cert_pass"))
+            .filter(|s| !s.is_empty());
+        for v in map.values_mut() {
+            v.zeroize();
+        }
+        val
     }
 
     #[cfg(target_os = "android")]

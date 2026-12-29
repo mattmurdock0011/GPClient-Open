@@ -220,7 +220,7 @@ export function App() {
             if (!st || cur.state !== "disconnected") return;
             const target =
               st.profiles.find((p) => p.id === st.activeProfileId) ?? st.profiles[0];
-            if (target && target.hasSavedPassword) {
+            if (target && (target.hasSavedPassword || target.protocol === "gp")) {
               window.location.hash = "#/connect";
               void vpnApi.connectVpn(target.id);
             }
@@ -612,7 +612,7 @@ export function App() {
       {
         id: "settings/about",
         label: dict.nav.about,
-        subtitle: `v${envInfo?.appVersion || "1.9.4"}`,
+        subtitle: `v${envInfo?.appVersion || "1.9.5"}`,
         icon: <IconInfo className="nav-icon" />,
       },
     ];

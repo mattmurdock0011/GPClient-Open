@@ -85,6 +85,17 @@ pub struct PortalPolicyResult {
     pub connect_method: Option<String>,
 }
 
+impl Drop for PortalPolicyResult {
+    fn drop(&mut self) {
+        if let Some(ref mut c) = self.user_auth_cookie {
+            c.zeroize();
+        }
+        if let Some(ref mut c) = self.prelogon_user_auth_cookie {
+            c.zeroize();
+        }
+    }
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct SamlChallenge {
@@ -485,7 +496,15 @@ pub fn inspect_server_certificate(
     let mut conn = rustls::ClientConnection::new(tls_cfg, sni)
         .map_err(|e| format!("TLS handshake init failed: {e}"))?;
 
+    let handshake_deadline = std::time::Instant::now() + Duration::from_secs(12);
     while conn.is_handshaking() {
+        let now = std::time::Instant::now();
+        if now >= handshake_deadline {
+            return Err("TLS handshake timed out while inspecting server certificate.".to_string());
+        }
+        let rem = handshake_deadline.saturating_duration_since(now).min(Duration::from_secs(8));
+        let _ = tcp.set_read_timeout(Some(rem));
+        let _ = tcp.set_write_timeout(Some(rem));
         conn.complete_io(&mut tcp)
             .map_err(|e| format!("TLS handshake failed: {e}"))?;
     }
@@ -1398,7 +1417,7 @@ pub fn portal_getconfig_with_prelogin_cookie(
     let (origin, clean_host) = normalize_origin(portal_host);
     let url = format!("{origin}/global-protect/getconfig.esp");
 
-    let form: Vec<(&str, String)> = vec![
+    let mut form: Vec<(&str, String)> = vec![
         ("user", username.to_string()),
         ("passwd", String::new()),
         ("prelogin-cookie", prelogin_cookie.to_string()),
@@ -1421,10 +1440,11 @@ pub fn portal_getconfig_with_prelogin_cookie(
         ("host", clean_host),
     ];
 
-    let resp = client
-        .post(&url)
-        .form(&form)
-        .send()
+    let send_res = client.post(&url).form(&form).send();
+    for (_, v) in &mut form {
+        v.zeroize();
+    }
+    let resp = send_res
         .map_err(|e| format_reqwest_error("Portal SAML session request failed", portal_host, &e))?;
     let status = resp.status();
     let body = resp.text().unwrap_or_default();
@@ -1456,7 +1476,7 @@ pub fn portal_getconfig(
     let (origin, clean_host) = normalize_origin(portal_host);
     let url = format!("{origin}/global-protect/getconfig.esp");
 
-    let form: Vec<(&str, String)> = vec![
+    let mut form: Vec<(&str, String)> = vec![
         ("user", username.to_string()),
         ("passwd", secret.to_string()),
         ("prelogin-cookie", String::new()),
@@ -1481,10 +1501,11 @@ pub fn portal_getconfig(
         ("swg-nonce", "0".to_string()),
     ];
 
-    let resp = client
-        .post(&url)
-        .form(&form)
-        .send()
+    let send_res = client.post(&url).form(&form).send();
+    for (_, v) in &mut form {
+        v.zeroize();
+    }
+    let resp = send_res
         .map_err(|e| format_reqwest_error("Portal getconfig request failed", portal_host, &e))?;
 
     let status = resp.status();
@@ -1535,6 +1556,7 @@ pub enum GatewayLoginAuth<'a> {
 /// Calls `POST /ssl-vpn/login.esp` with official GlobalProtect parameters.
 /// When `PortalCookie` is supplied, sends `portal-userauthcookie` with empty `passwd` and `inputStr`
 /// so the gateway issues a JNLP tunnel cookie without requesting a second SMS/OTP.
+#[allow(clippy::too_many_arguments)]
 pub fn gateway_login(
     client: &Client,
     gateway: &GatewayOption,
@@ -1543,6 +1565,7 @@ pub fn gateway_login(
     selection_type: &str,
     connect_method: Option<&str>,
     identity: &GpClientIdentity,
+    skip_local_dns: bool,
 ) -> Result<GpHttpOutcome<String>, String> {
     let (origin, clean_host) = normalize_origin(&gateway.host);
     let url = format!("{origin}/ssl-vpn/login.esp");
@@ -1581,7 +1604,12 @@ pub fn gateway_login(
         ),
     };
 
-    let resolved_server = resolve_ipv4(&clean_host).unwrap_or_else(|| clean_host.clone());
+    // Never issue direct local OS DNS lookups when a corporate HTTP/SOCKS5 proxy is configured.
+    let resolved_server = if skip_local_dns {
+        clean_host.clone()
+    } else {
+        resolve_ipv4(&clean_host).unwrap_or_else(|| clean_host.clone())
+    };
 
     let mut form: Vec<(&str, String)> = vec![
         ("user", username.to_string()),
@@ -1618,10 +1646,11 @@ pub fn gateway_login(
         form.push(("connect-method", cm.trim().to_string()));
     }
 
-    let resp = client
-        .post(&url)
-        .form(&form)
-        .send()
+    let send_res = client.post(&url).form(&form).send();
+    for (_, v) in &mut form {
+        v.zeroize();
+    }
+    let resp = send_res
         .map_err(|e| format_reqwest_error("Gateway login request failed", &gateway.host, &e))?;
 
     let status = resp.status();
@@ -1914,7 +1943,7 @@ pub fn gateway_getconfig(
     let (origin, _) = normalize_origin(gateway_host);
     let url = format!("{origin}/ssl-vpn/getconfig.esp");
 
-    let body = format!(
+    let mut body = format!(
         "client-type=1&protocol-version=p1&internal=no&app-version={}&ipv6-support=no&clientos={}&os-version={}&hmac-algo=sha1,md5,sha256&enc-algo=aes-128-cbc,aes-256-cbc&{}",
         encode(&identity.client_version),
         encode(identity.client_os),
@@ -1922,11 +1951,13 @@ pub fn gateway_getconfig(
         jnlp_cookie
     );
 
-    let resp = client
+    let send_res = client
         .post(&url)
         .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .body(body)
-        .send()
+        .body(body.clone())
+        .send();
+    body.zeroize();
+    let resp = send_res
         .map_err(|e| format_reqwest_error("Gateway getconfig request failed", gateway_host, &e))?;
 
     let status = resp.status();
@@ -2505,18 +2536,20 @@ pub fn submit_hip_report_if_needed(
 
     if known_md5.is_none() {
         let check_url = format!("{origin}/ssl-vpn/hipreportcheck.esp");
-        let check_body = format!(
+        let mut check_body = format!(
             "client-ip={}&client-ipv6=&md5={}&computer={}&{}",
             encode(client_ip),
             encode(&md5),
             encode(&identity.computer),
             jnlp_cookie
         );
-        if let Ok(resp) = client
+        let check_res = client
             .post(&check_url)
             .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(check_body)
-            .send()
+            .body(check_body.clone())
+            .send();
+        check_body.zeroize();
+        if let Ok(resp) = check_res
         {
             let text = resp.text().unwrap_or_default();
             if let Ok(doc) = Document::parse(&text)
@@ -2535,7 +2568,7 @@ pub fn submit_hip_report_if_needed(
     }
 
     let submit_url = format!("{origin}/ssl-vpn/hipreport.esp");
-    let submit_body = format!(
+    let mut submit_body = format!(
         "client-ip={}&client-ipv6=&md5={}&computer={}&report={}&{}",
         encode(client_ip),
         encode(&md5),
@@ -2544,11 +2577,13 @@ pub fn submit_hip_report_if_needed(
         jnlp_cookie
     );
 
-    let resp = client
+    let submit_res = client
         .post(&submit_url)
         .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .body(submit_body)
-        .send()
+        .body(submit_body.clone())
+        .send();
+    submit_body.zeroize();
+    let resp = submit_res
         .map_err(|e| format_reqwest_error("Failed to submit HIP report", gateway_host, &e))?;
 
     let status = resp.status();

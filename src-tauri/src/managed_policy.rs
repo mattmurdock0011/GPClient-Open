@@ -85,9 +85,13 @@ pub fn managed_policy_candidates(config_dir: &Path) -> Vec<PathBuf> {
 
     #[cfg(windows)]
     {
-        if let Ok(pd) = std::env::var("ProgramData") {
-            paths.push(PathBuf::from(pd).join("GPClientOpen").join("managed-profiles.json"));
-        }
+        // Use authoritative Win32 SHGetKnownFolderPath(FOLDERID_ProgramData) so an unprivileged
+        // user cannot shadow GPO/Intune managed policy by overriding %ProgramData%.
+        paths.push(
+            crate::models::windows_program_data_dir()
+                .join("GPClientOpen")
+                .join("managed-profiles.json"),
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -149,7 +153,11 @@ pub fn apply_managed_policy(store: &mut PersistedStore, policy: &ManagedPolicy) 
     }
     if let Some(ref v) = lock.openconnect_path {
         let p = v.trim();
-        if !p.is_empty() {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let valid = !p.is_empty() && crate::models::is_valid_openconnect_filename(p);
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let valid = !p.is_empty();
+        if valid {
             store.settings.openconnect_path = p.to_string();
         }
     }

@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use zeroize::Zeroize;
+
 /// Cross-platform macOS / Linux OpenConnect process wrapper.
 pub struct UnixPtyProcess {
     child: Mutex<Option<Child>>,
@@ -127,9 +129,12 @@ impl UnixPtyProcess {
     pub fn send_line(&self, text: &str) -> Result<(), String> {
         let mut guard = self.stdin.lock().unwrap();
         if let Some(stdin) = guard.as_mut() {
-            writeln!(stdin, "{text}").map_err(|e| e.to_string())?;
-            stdin.flush().map_err(|e| e.to_string())?;
-            Ok(())
+            let mut payload = format!("{text}\n");
+            let res = stdin
+                .write_all(payload.as_bytes())
+                .and_then(|_| stdin.flush());
+            payload.zeroize();
+            res.map_err(|e| e.to_string())
         } else {
             Err("stdin stream is closed.".to_string())
         }
@@ -139,10 +144,20 @@ impl UnixPtyProcess {
         if !self.is_running() {
             return true;
         }
-        // Send SIGINT so openconnect executes vpnc-script disconnect cleanly
-        let _ = Command::new("kill")
-            .args(["-INT", &self.pid.to_string()])
-            .status();
+        // Send SIGINT directly via libc while holding the Child lock and verifying it has not
+        // yet been reaped, avoiding external PATH `kill` lookup and PID-reuse races.
+        {
+            if let Ok(mut guard) = self.child.lock()
+                && let Some(c) = guard.as_mut()
+                && matches!(c.try_wait(), Ok(None))
+                && let Ok(pid) = i32::try_from(self.pid)
+                && pid > 0
+            {
+                unsafe {
+                    libc::kill(pid as libc::pid_t, libc::SIGINT);
+                }
+            }
+        }
 
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(timeout_ms) {

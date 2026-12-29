@@ -159,10 +159,12 @@ pub fn get_profile_totp_code(
     state: State<'_, AppState>,
     profile_id: String,
 ) -> Result<TotpCodeSnapshot, String> {
-    let secret = state
-        .storage
-        .get_totp_secret(&profile_id)
-        .ok_or_else(|| "No TOTP secret configured for this profile.".to_string())?;
+    let secret = zeroize::Zeroizing::new(
+        state
+            .storage
+            .get_totp_secret(&profile_id)
+            .ok_or_else(|| "No TOTP secret configured for this profile.".to_string())?,
+    );
     let (code, seconds_remaining) = crate::totp::generate_totp_with_remaining(&secret)?;
     Ok(TotpCodeSnapshot {
         code,
@@ -357,10 +359,16 @@ pub fn connect_vpn(
             }
             pw
         }
-        _ => state
-            .storage
-            .get_password(&profile.id)
-            .ok_or_else(|| "No saved password for this profile. Please enter your password.".to_string())?,
+        _ => match state.storage.get_password(&profile.id) {
+            Some(saved) => saved,
+            // GlobalProtect SAML/SSO servers authenticate via WebView prelogin without a local VPN password.
+            None if profile.protocol == crate::models::VpnProtocol::Gp => String::new(),
+            None => {
+                return Err(
+                    "No saved password for this profile. Please enter your password.".to_string(),
+                )
+            }
+        },
     };
 
     state.backend.connect(&profile, password, &settings)
@@ -693,7 +701,7 @@ pub fn detect_current_wifi_ssid() -> Option<String> {
     }
     #[cfg(target_os = "macos")]
     {
-        let out = Command::new("networksetup")
+        let out = Command::new("/usr/sbin/networksetup")
             .args(["-getairportnetwork", "en0"])
             .output()
             .ok()?;
@@ -983,7 +991,7 @@ pub async fn download_and_launch_update(
         }
         #[cfg(target_os = "macos")]
         {
-            Command::new("open")
+            Command::new("/usr/bin/open")
                 .arg(&dest)
                 .spawn()
                 .map_err(|e| format!("Failed to open update package: {e}"))?;
@@ -1115,7 +1123,7 @@ pub fn reveal_log_file(state: State<'_, AppState>) -> Result<(), String> {
     }
     #[cfg(target_os = "macos")]
     {
-        Command::new("open")
+        Command::new("/usr/bin/open")
             .args(["-R", &target.to_string_lossy()])
             .spawn()
             .map_err(|e| e.to_string())?;

@@ -470,10 +470,15 @@ pub fn run() {
                                     }
                                     (found, store.settings.clone())
                                 };
-                                if let Some(profile) = prof_opt
-                                    && let Some(pw) = st.storage.get_password(&profile.id) {
+                                if let Some(profile) = prof_opt {
+                                    let pw_opt = st.storage.get_password(&profile.id).or_else(|| {
+                                        (profile.protocol == models::VpnProtocol::Gp)
+                                            .then(String::new)
+                                    });
+                                    if let Some(pw) = pw_opt {
                                         let _ = st.backend.connect(&profile, pw, &sets);
                                     }
+                                }
                             }
                             managed_policy::CliLaunchAction::Disconnect => {
                                 let _ = st.backend.disconnect();
@@ -504,10 +509,14 @@ pub fn run() {
                                 .cloned();
                             (chosen, store.settings.clone())
                         };
-                        if let Some(profile) = prof_opt
-                            && let Some(pw) = st.storage.get_password(&profile.id) {
+                        if let Some(profile) = prof_opt {
+                            let pw_opt = st.storage.get_password(&profile.id).or_else(|| {
+                                (profile.protocol == models::VpnProtocol::Gp).then(String::new)
+                            });
+                            if let Some(pw) = pw_opt {
                                 let _ = st.backend.connect(&profile, pw, &sets);
                             }
+                        }
                     });
                 }
             }
@@ -517,6 +526,9 @@ pub fn run() {
 
     #[cfg(desktop)]
     let builder = builder.on_window_event(|window, event| {
+        if window.label() != "main" {
+            return;
+        }
         if let WindowEvent::CloseRequested { api, .. } = event {
             let st = window.state::<AppState>();
             let is_connected = matches!(
@@ -526,6 +538,8 @@ pub fn run() {
                     | VpnState::WaitingForSms
                     | VpnState::VerifyingSms
                     | VpnState::WaitingForGatewaySelection
+                    | VpnState::WaitingForSaml
+                    | VpnState::WaitingForCertApproval
             );
             let flyout = st.store.lock().unwrap().settings.system_tray_flyout;
             if is_connected || flyout {
@@ -876,7 +890,9 @@ fn handle_tray_profile_click(app: &tauri::AppHandle, profile_id: String) {
         return;
     }
 
-    let saved_pw = st.storage.get_password(&profile.id);
+    let saved_pw = st.storage.get_password(&profile.id).or_else(|| {
+        (profile.protocol == models::VpnProtocol::Gp).then(String::new)
+    });
     if let Some(pw) = saved_pw {
         let backend = Arc::clone(&st.backend);
         let need_disconnect = !matches!(cur.state, VpnState::Disconnected | VpnState::Error);
@@ -919,14 +935,18 @@ pub fn toggle_active_vpn_from_shortcut(app: &tauri::AppHandle) {
         (prof, store.settings.clone())
     };
 
-    if let Some(profile) = profile_opt
-        && let Some(pw) = st.storage.get_password(&profile.id) {
+    if let Some(profile) = profile_opt {
+        let pw_opt = st.storage.get_password(&profile.id).or_else(|| {
+            (profile.protocol == models::VpnProtocol::Gp).then(String::new)
+        });
+        if let Some(pw) = pw_opt {
             let b = Arc::clone(&st.backend);
             std::thread::spawn(move || {
                 let _ = b.connect(&profile, pw, &settings);
             });
             return;
         }
+    }
 
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
@@ -938,6 +958,8 @@ pub fn toggle_active_vpn_from_shortcut(app: &tauri::AppHandle) {
 #[cfg(desktop)]
 fn open_desktop_saml_window(app: tauri::AppHandle, url_str: String) {
     if let Some(existing) = app.get_webview_window("gp-saml-login") {
+        let _ = existing.unminimize();
+        let _ = existing.show();
         let _ = existing.set_focus();
         return;
     }

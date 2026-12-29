@@ -325,7 +325,8 @@ impl OpenConnectDesktopBackend {
         }
 
         if !portal_profile.server_cert_pin.trim().is_empty()
-            && gw.eq_ignore_ascii_case(&portal_profile.server)
+            && extract_bare_host(gw)
+                .eq_ignore_ascii_case(&extract_bare_host(&portal_profile.server))
             && SAFE_TOKEN_REGEX.is_match(portal_profile.server_cert_pin.trim())
         {
             args.push("--servercert".to_string());
@@ -593,12 +594,17 @@ impl OpenConnectDesktopBackend {
                     .original_portal_profile
                     .as_ref()
                     .or(rt.active_profile.as_ref())
-                    .filter(|prof| prof.server.eq_ignore_ascii_case(&gw_host))
+                    .filter(|prof| {
+                        extract_bare_host(&prof.server)
+                            .eq_ignore_ascii_case(&extract_bare_host(&gw_host))
+                    })
                     .map(|prof| prof.server_cert_pin.clone())
                     .unwrap_or_default();
                 (p, pin)
             };
             std::thread::spawn(move || {
+                let cookie = zeroize::Zeroizing::new(cookie);
+                let proxy_url = zeroize::Zeroizing::new(proxy_url);
                 match gp_auth::build_http_client_pinned_with_proxy(
                     &identity,
                     ignore_cert,
@@ -705,9 +711,10 @@ impl OpenConnectDesktopBackend {
         selected_gateway_name: Option<String>,
     ) -> Result<(), String> {
         let oc_path = resolve_verified_openconnect_path(&settings.openconnect_path)?;
-        let proxy_env_val = proxy_env_for_openconnect(&settings.proxy_url)?;
+        let proxy_env_val =
+            proxy_env_for_openconnect(&settings.proxy_url)?.map(zeroize::Zeroizing::new);
         let extra_env: Vec<(&str, &str)> = match proxy_env_val.as_deref() {
-            Some(p) => vec![("https_proxy", p)],
+            Some(p) => vec![("https_proxy", p.as_str())],
             None => Vec::new(),
         };
 
@@ -1430,9 +1437,8 @@ impl OpenConnectDesktopBackend {
                         .active_profile
                         .as_ref()
                         .map(|p| {
-                            p.server
-                                .trim()
-                                .eq_ignore_ascii_case(portal_profile.server.trim())
+                            extract_bare_host(&p.server)
+                                .eq_ignore_ascii_case(&extract_bare_host(&portal_profile.server))
                         })
                         .unwrap_or(false);
                     if !(rt.saw_dns_or_connect_error && same_host) {
@@ -2191,8 +2197,9 @@ impl OpenConnectDesktopBackend {
             rt.native_saml_tx = None;
             rt.sms_prompt_active = false;
             rt.gateway_prompt_active = false;
-            rt.pending_password.clear();
-            rt.session_password.clear();
+            rt.pending_password.zeroize();
+            rt.session_password.zeroize();
+            rt.pending_cert_password.zeroize();
             rt.status.pending_saml_url = None;
             if rt.user_requested_disconnect {
                 rt.status.state = VpnState::Disconnected;
@@ -2504,10 +2511,12 @@ impl OpenConnectDesktopBackend {
         settings: &AppSettings,
         identity: &GpClientIdentity,
     ) -> Result<(), String> {
+        let jnlp_cookie = zeroize::Zeroizing::new(jnlp_cookie);
         let oc_path = resolve_verified_openconnect_path(&settings.openconnect_path)?;
-        let proxy_env_val = proxy_env_for_openconnect(&settings.proxy_url)?;
+        let proxy_env_val =
+            proxy_env_for_openconnect(&settings.proxy_url)?.map(zeroize::Zeroizing::new);
         let extra_env: Vec<(&str, &str)> = match proxy_env_val.as_deref() {
-            Some(p) => vec![("https_proxy", p)],
+            Some(p) => vec![("https_proxy", p.as_str())],
             None => Vec::new(),
         };
 
@@ -2560,7 +2569,7 @@ impl OpenConnectDesktopBackend {
             rt.gateways_cache_saved = true;
             rt.active_gp_hip_ctx = Some((
                 gateway.host.clone(),
-                jnlp_cookie.clone(),
+                (*jnlp_cookie).clone(),
                 identity.clone(),
                 settings.ignore_cert_errors,
             ));
@@ -2609,13 +2618,96 @@ impl OpenConnectDesktopBackend {
 
         // Feed the gateway JNLP session cookie directly to openconnect's --cookie-on-stdin
         std::thread::spawn(move || {
-            let mut jnlp_cookie = jnlp_cookie;
             std::thread::sleep(Duration::from_millis(80));
             let _ = proc.send_line(&jnlp_cookie);
-            jnlp_cookie.zeroize();
         });
 
         Ok(())
+    }
+
+    fn run_native_gp_direct_saml_flow(
+        self: &Arc<Self>,
+        profile: VpnProfile,
+        settings: AppSettings,
+    ) {
+        let username = profile.username.trim().to_string();
+        let identity = GpClientIdentity::from_settings(&settings);
+        let pin_opt = {
+            let p = profile.server_cert_pin.trim();
+            if p.is_empty() { None } else { Some(p) }
+        };
+        let skip_local_dns = !settings.proxy_url.trim().is_empty();
+        let client = match gp_auth::build_http_client_pinned_with_proxy(
+            &identity,
+            settings.ignore_cert_errors,
+            pin_opt,
+            Some(settings.proxy_url.as_str()),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                self.fail_native_auth(e);
+                return;
+            }
+        };
+        let sel_type = if settings.gateway_selection == "manual" {
+            "manual"
+        } else {
+            "auto"
+        };
+        let gw = GatewayOption {
+            name: profile.name.clone(),
+            host: profile.server.trim().to_string(),
+            priority: Some(1),
+        };
+        match gp_auth::prelogin(&client, &gw.host, true, &identity) {
+            Ok(GpHttpOutcome::SamlRequired(saml)) => {
+                let Some(url) = saml.login_url else {
+                    self.fail_native_auth("Failed to parse gateway SAML redirect URL.".to_string());
+                    return;
+                };
+                let Some((saml_user, prelogin_cookie)) = self.wait_for_native_saml(&url) else {
+                    self.fail_native_auth("SAML sign-in cancelled.".to_string());
+                    return;
+                };
+                let prelogin_cookie = zeroize::Zeroizing::new(prelogin_cookie);
+                let eff_user = saml_user.unwrap_or_else(|| username.clone());
+                match gp_auth::gateway_login(
+                    &client,
+                    &gw,
+                    &eff_user,
+                    GatewayLoginAuth::PreloginCookie {
+                        cookie: &prelogin_cookie,
+                    },
+                    sel_type,
+                    None,
+                    &identity,
+                    skip_local_dns,
+                ) {
+                    Ok(GpHttpOutcome::Ready(jnlp_cookie)) => {
+                        if let Err(err) =
+                            self.start_tunnel_with_cookie(&profile, &gw, jnlp_cookie, &settings, &identity)
+                        {
+                            self.fail_native_auth(err);
+                        }
+                    }
+                    Ok(_) => {
+                        self.fail_native_auth("SAML gateway authentication did not complete.".to_string());
+                    }
+                    Err(e) => self.fail_native_auth(e),
+                }
+            }
+            Ok(GpHttpOutcome::Ready(_)) | Ok(GpHttpOutcome::MfaChallenge { .. }) => {
+                self.fail_native_auth(
+                    "No saved password for this profile. Please enter your password.".to_string(),
+                );
+            }
+            Ok(GpHttpOutcome::FallbackToOpenConnect(reason)) => {
+                self.fail_native_auth(format!(
+                    "{reason} Enter a password or enable Portal mode to continue."
+                ));
+            }
+            Err(e) => self.fail_native_auth(e),
+        }
     }
 
     fn run_native_gp_portal_flow(
@@ -2625,11 +2717,9 @@ impl OpenConnectDesktopBackend {
         settings: AppSettings,
         force_portal_discovery: bool,
     ) {
+        let password = zeroize::Zeroizing::new(password);
         let username = portal_profile.username.trim().to_string();
-        if username.is_empty() {
-            self.fail_native_auth("Please enter a valid username.".to_string());
-            return;
-        }
+        let skip_local_dns = !settings.proxy_url.trim().is_empty();
 
         let mut identity = GpClientIdentity::from_settings(&settings);
         let portal_pin_opt = {
@@ -2661,6 +2751,14 @@ impl OpenConnectDesktopBackend {
                                           gw_identity: &GpClientIdentity,
                                           connect_method: Option<&str>|
          -> Option<Result<String, String>> {
+            if username.is_empty() {
+                return Some(Err("Please enter a valid username.".to_string()));
+            }
+            if password.is_empty() {
+                return Some(Err(
+                    "No saved password for this profile. Please enter your password.".to_string(),
+                ));
+            }
             match gp_auth::gateway_login(
                 http_client,
                 gw,
@@ -2672,10 +2770,11 @@ impl OpenConnectDesktopBackend {
                 sel_type,
                 connect_method,
                 gw_identity,
+                skip_local_dns,
             ) {
                 Ok(GpHttpOutcome::Ready(cookie)) => Some(Ok(cookie)),
                 Ok(GpHttpOutcome::MfaChallenge { message, input_str }) => {
-                    let otp = self.wait_for_native_sms(&message)?;
+                    let otp = zeroize::Zeroizing::new(self.wait_for_native_sms(&message)?);
                     match gp_auth::gateway_login(
                         http_client,
                         gw,
@@ -2687,6 +2786,7 @@ impl OpenConnectDesktopBackend {
                         sel_type,
                         connect_method,
                         gw_identity,
+                        skip_local_dns,
                     ) {
                         Ok(GpHttpOutcome::Ready(cookie)) => Some(Ok(cookie)),
                         Ok(GpHttpOutcome::MfaChallenge { .. }) => {
@@ -2776,7 +2876,7 @@ impl OpenConnectDesktopBackend {
                 Ok(GpHttpOutcome::Ready(_)) => {
                     // Try cached portal override cookie first (0 SMS while valid!)
                     if settings.remember_session_cookies
-                        && let Some(saved_cookie) = self.storage.get_portal_cookie(&portal_profile.id) {
+                        && let Some(saved_cookie) = self.storage.get_portal_cookie(&portal_profile.id).map(zeroize::Zeroizing::new) {
                             match gp_auth::gateway_login(
                                 &cached_gw_client,
                                 &chosen,
@@ -2788,6 +2888,7 @@ impl OpenConnectDesktopBackend {
                                 sel_type,
                                 None,
                                 &identity,
+                                skip_local_dns,
                             ) {
                                 Ok(GpHttpOutcome::Ready(jnlp_cookie)) => {
                                     self.emit_log(
@@ -2846,7 +2947,7 @@ impl OpenConnectDesktopBackend {
                     let direct_profile = build_cached_gateway_profile(&portal_profile, &chosen);
                     if let Err(err) = self.start_process_internal(
                         &direct_profile,
-                        password,
+                        (*password).clone(),
                         &settings,
                         false,
                         true,
@@ -2860,6 +2961,7 @@ impl OpenConnectDesktopBackend {
                 Ok(GpHttpOutcome::SamlRequired(saml)) => {
                     if let Some(url) = saml.login_url
                         && let Some((saml_user, prelogin_cookie)) = self.wait_for_native_saml(&url) {
+                            let prelogin_cookie = zeroize::Zeroizing::new(prelogin_cookie);
                             let eff_user = saml_user.unwrap_or_else(|| username.clone());
                             if let Ok(GpHttpOutcome::Ready(jnlp_cookie)) = gp_auth::gateway_login(
                                 &cached_gw_client,
@@ -2869,6 +2971,7 @@ impl OpenConnectDesktopBackend {
                                 sel_type,
                                 None,
                                 &identity,
+                                skip_local_dns,
                             ) {
                                 if let Err(err) = self.start_tunnel_with_cookie(
                                     &portal_profile,
@@ -2918,11 +3021,11 @@ impl OpenConnectDesktopBackend {
                         self.fail_native_auth("SAML sign-in cancelled.".to_string());
                         return;
                     };
-                    (saml.region, Some((saml_user, prelogin_cookie)))
+                    (saml.region, Some((saml_user, zeroize::Zeroizing::new(prelogin_cookie))))
                 } else {
                     self.emit_log("INFO", "[GPClient Open] Handing off SAML POST flow to OpenConnect.".to_string());
                     self.runtime.lock().unwrap().native_auth_active = false;
-                    let _ = self.start_process_internal(&portal_profile, password, &settings, force_portal_discovery, false, None, None);
+                    let _ = self.start_process_internal(&portal_profile, (*password).clone(), &settings, force_portal_discovery, false, None, None);
                     return;
                 }
             }
@@ -2931,7 +3034,7 @@ impl OpenConnectDesktopBackend {
                 self.runtime.lock().unwrap().native_auth_active = false;
                 if let Err(err) = self.start_process_internal(
                     &portal_profile,
-                    password,
+                    (*password).clone(),
                     &settings,
                     force_portal_discovery,
                     false,
@@ -2953,17 +3056,30 @@ impl OpenConnectDesktopBackend {
             return;
         }
 
+        let mut effective_user = username.clone();
         let policy_res = if let Some((saml_user, prelogin_cookie)) = saml_cookie_opt {
-            let eff_user = saml_user.unwrap_or_else(|| username.clone());
+            if let Some(u) = saml_user.filter(|s| !s.trim().is_empty()) {
+                effective_user = u;
+            }
             gp_auth::portal_getconfig_with_prelogin_cookie(
                 &client,
                 &portal_profile.server,
-                &eff_user,
+                &effective_user,
                 &prelogin_cookie,
                 &region,
                 &identity,
             )
         } else {
+            if username.is_empty() {
+                self.fail_native_auth("Please enter a valid username.".to_string());
+                return;
+            }
+            if password.is_empty() {
+                self.fail_native_auth(
+                    "No saved password for this profile. Please enter your password.".to_string(),
+                );
+                return;
+            }
             gp_auth::portal_getconfig(
                 &client,
                 &portal_profile.server,
@@ -2978,14 +3094,14 @@ impl OpenConnectDesktopBackend {
         let policy = match policy_res {
             Ok(GpHttpOutcome::Ready(p)) => p,
             Ok(GpHttpOutcome::MfaChallenge { message, input_str }) => {
-                let Some(otp) = self.wait_for_native_sms(&message) else {
+                let Some(otp) = self.wait_for_native_sms(&message).map(zeroize::Zeroizing::new) else {
                     self.fail_native_auth("Connection cancelled.".to_string());
                     return;
                 };
                 match gp_auth::portal_getconfig(
                     &client,
                     &portal_profile.server,
-                    &username,
+                    &effective_user,
                     &otp,
                     &input_str,
                     &region,
@@ -2999,7 +3115,7 @@ impl OpenConnectDesktopBackend {
                     Ok(GpHttpOutcome::FallbackToOpenConnect(r)) => {
                         self.emit_log("INFO", format!("[GPClient Open] {r}"));
                         self.runtime.lock().unwrap().native_auth_active = false;
-                        let _ = self.start_process_internal(&portal_profile, password, &settings, true, false, None, None);
+                        let _ = self.start_process_internal(&portal_profile, (*password).clone(), &settings, true, false, None, None);
                         return;
                     }
                     Err(e) => {
@@ -3015,7 +3131,7 @@ impl OpenConnectDesktopBackend {
             Ok(GpHttpOutcome::FallbackToOpenConnect(r)) => {
                 self.emit_log("INFO", format!("[GPClient Open] {r}"));
                 self.runtime.lock().unwrap().native_auth_active = false;
-                let _ = self.start_process_internal(&portal_profile, password, &settings, true, false, None, None);
+                let _ = self.start_process_internal(&portal_profile, (*password).clone(), &settings, true, false, None, None);
                 return;
             }
             Err(e) => {
@@ -3099,25 +3215,34 @@ impl OpenConnectDesktopBackend {
             return;
         }
 
-        // Gateway prelogin
-        if let Ok(GpHttpOutcome::FallbackToOpenConnect(reason)) =
-            gp_auth::prelogin(&gw_client, &chosen.host, true, &identity)
-        {
-            self.emit_log("INFO", format!("[GPClient Open] {reason}"));
-            self.runtime.lock().unwrap().native_auth_active = false;
-            let direct = build_cached_gateway_profile(&portal_profile, &chosen);
-            if let Err(err) = self.start_process_internal(
-                &direct,
-                password,
-                &settings,
-                true,
-                true,
-                Some(portal_profile),
-                Some(chosen.name),
-            ) {
-                self.fail_native_auth(err);
+        // Gateway prelogin (propagate TLS/network errors and handle gateway-side SAML cleanly)
+        let mut gw_saml_required: Option<gp_auth::SamlChallenge> = None;
+        match gp_auth::prelogin(&gw_client, &chosen.host, true, &identity) {
+            Ok(GpHttpOutcome::Ready(_)) | Ok(GpHttpOutcome::MfaChallenge { .. }) => {}
+            Ok(GpHttpOutcome::SamlRequired(saml)) => {
+                gw_saml_required = Some(saml);
             }
-            return;
+            Ok(GpHttpOutcome::FallbackToOpenConnect(reason)) => {
+                self.emit_log("INFO", format!("[GPClient Open] {reason}"));
+                self.runtime.lock().unwrap().native_auth_active = false;
+                let direct = build_cached_gateway_profile(&portal_profile, &chosen);
+                if let Err(err) = self.start_process_internal(
+                    &direct,
+                    (*password).clone(),
+                    &settings,
+                    true,
+                    true,
+                    Some(portal_profile),
+                    Some(chosen.name),
+                ) {
+                    self.fail_native_auth(err);
+                }
+                return;
+            }
+            Err(err) => {
+                self.fail_native_auth(err);
+                return;
+            }
         }
 
         // Gateway login attempt 1: Portal Override Cookie -> ZERO 2nd SMS on first login!
@@ -3132,7 +3257,7 @@ impl OpenConnectDesktopBackend {
             match gp_auth::gateway_login(
                 &gw_client,
                 &chosen,
-                &username,
+                &effective_user,
                 GatewayLoginAuth::PortalCookie {
                     user_auth_cookie: policy.user_auth_cookie.as_deref().unwrap_or(""),
                     prelogon_cookie: policy.prelogon_user_auth_cookie.as_deref(),
@@ -3140,6 +3265,7 @@ impl OpenConnectDesktopBackend {
                 sel_type,
                 policy.connect_method.as_deref(),
                 &identity,
+                skip_local_dns,
             ) {
                 Ok(GpHttpOutcome::Ready(jnlp_cookie)) => {
                     self.emit_log(
@@ -3177,6 +3303,51 @@ impl OpenConnectDesktopBackend {
                 "INFO",
                 "[GPClient Open] Server did not issue a portal override cookie; continuing with gateway login (future connects will use cached gateway).".to_string(),
             );
+        }
+
+        // Gateway login attempt 1b: If gateway requires separate SAML and override cookie wasn't accepted
+        if let Some(saml) = gw_saml_required {
+            if let Some(url) = saml.login_url
+                && let Some((saml_user, prelogin_cookie)) = self.wait_for_native_saml(&url)
+            {
+                let prelogin_cookie = zeroize::Zeroizing::new(prelogin_cookie);
+                let eff_user = saml_user.unwrap_or_else(|| effective_user.clone());
+                match gp_auth::gateway_login(
+                    &gw_client,
+                    &chosen,
+                    &eff_user,
+                    GatewayLoginAuth::PreloginCookie {
+                        cookie: &prelogin_cookie,
+                    },
+                    sel_type,
+                    policy.connect_method.as_deref(),
+                    &identity,
+                    skip_local_dns,
+                ) {
+                    Ok(GpHttpOutcome::Ready(jnlp_cookie)) => {
+                        if let Err(err) = self.start_tunnel_with_cookie(
+                            &portal_profile,
+                            &chosen,
+                            jnlp_cookie,
+                            &settings,
+                            &identity,
+                        ) {
+                            self.fail_native_auth(err);
+                        }
+                        return;
+                    }
+                    Ok(_) => {
+                        self.fail_native_auth("Gateway SAML authentication did not complete.".to_string());
+                        return;
+                    }
+                    Err(err) => {
+                        self.fail_native_auth(err);
+                        return;
+                    }
+                }
+            }
+            self.fail_native_auth("Gateway SAML sign-in cancelled.".to_string());
+            return;
         }
 
         // Gateway login attempt 2 (only if firewall did not issue / accept override cookie)
@@ -3228,14 +3399,16 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
         password: String,
         settings: &AppSettings,
     ) -> Result<(), String> {
-        if password.is_empty() {
+        if password.is_empty() && profile.protocol != VpnProtocol::Gp {
             return Err("A password is required to connect.".to_string());
         }
 
-        // For GlobalProtect Portal profiles, use native official-protocol Portal/Gateway auth
-        // (PAN GlobalProtect User-Agent + persistent host-id + portal-userauthcookie handoff + gateway cache)
-        // so single-SMS works even on the very first login!
-        if profile.protocol == VpnProtocol::Gp && !profile.use_direct_gateway {
+        // For GlobalProtect Portal profiles (and passwordless Direct Gateway SAML profiles),
+        // use native official-protocol Portal/Gateway auth (PAN GlobalProtect User-Agent +
+        // persistent host-id + SAML WebView + portal-userauthcookie handoff + gateway cache).
+        if profile.protocol == VpnProtocol::Gp
+            && (!profile.use_direct_gateway || password.is_empty())
+        {
             let snap = {
                 let mut rt = self.runtime.lock().unwrap();
                 if rt.native_auth_active
@@ -3267,9 +3440,15 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
             let backend = Arc::clone(self);
             let portal_profile = profile.clone();
             let settings_clone = settings.clone();
-            std::thread::spawn(move || {
-                backend.run_native_gp_portal_flow(portal_profile, password, settings_clone, false);
-            });
+            if portal_profile.use_direct_gateway {
+                std::thread::spawn(move || {
+                    backend.run_native_gp_direct_saml_flow(portal_profile, settings_clone);
+                });
+            } else {
+                std::thread::spawn(move || {
+                    backend.run_native_gp_portal_flow(portal_profile, password, settings_clone, false);
+                });
+            }
             return Ok(());
         }
 
@@ -3643,8 +3822,11 @@ fn build_cached_gateway_profile(portal_profile: &VpnProfile, gw: &GatewayOption)
     let mut direct = portal_profile.clone();
     direct.server = gw.host.trim().to_string();
     direct.use_direct_gateway = true;
-    // A cert pin saved for the portal hostname will not match a distinct gateway hostname
-    if !direct.server_cert_pin.is_empty() && !direct.server.eq_ignore_ascii_case(&portal_profile.server)
+    // A cert pin saved for the portal hostname will not match a distinct gateway hostname,
+    // but must be preserved when the gateway matches the portal's bare hostname (ignoring scheme/port/slash).
+    if !direct.server_cert_pin.is_empty()
+        && !extract_bare_host(&direct.server)
+            .eq_ignore_ascii_case(&extract_bare_host(&portal_profile.server))
     {
         direct.server_cert_pin.clear();
     }
@@ -4832,7 +5014,7 @@ fn read_desktop_vpn_counters(assigned_ip: &str) -> Option<(u64, u64)> {
     #[cfg(target_os = "macos")]
     {
         let _ = assigned_ip;
-        let out = std::process::Command::new("netstat")
+        let out = std::process::Command::new("/usr/sbin/netstat")
             .args(["-ibn"])
             .output()
             .ok()?;
@@ -4980,6 +5162,25 @@ mod tests {
         let args = OpenConnectDesktopBackend::build_cli_args(&direct, &AppSettings::default()).unwrap();
         assert!(args.contains(&"--usergroup=gateway".to_string()));
         assert_eq!(args.last().unwrap(), "gw-a.example.com");
+
+        // When portal server has scheme/port/trailing slash matching the gateway's bare host,
+        // both build_cached_gateway_profile and build_cookie_tunnel_args_with_script must keep server_cert_pin!
+        let mut decorated_portal = portal.clone();
+        decorated_portal.server = "https://gw-a.example.com:443/".into();
+        let same_host_direct = build_cached_gateway_profile(&decorated_portal, &usable[0]);
+        assert_eq!(same_host_direct.server_cert_pin, "pin-sha256:PORTALPIN==");
+
+        let id = GpClientIdentity::from_settings(&AppSettings::default());
+        let cookie_args = OpenConnectDesktopBackend::build_cookie_tunnel_args_with_script(
+            "gw-a.example.com",
+            &decorated_portal,
+            &AppSettings::default(),
+            &id,
+            None,
+        )
+        .unwrap();
+        assert!(cookie_args.contains(&"--servercert".to_string()));
+        assert!(cookie_args.contains(&"pin-sha256:PORTALPIN==".to_string()));
     }
 
     #[test]

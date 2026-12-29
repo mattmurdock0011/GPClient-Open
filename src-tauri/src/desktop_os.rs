@@ -184,7 +184,7 @@ pub fn copy_to_desktop_clipboard(text: &str) -> Result<(), String> {
 
     #[cfg(target_os = "macos")]
     {
-        let mut child = Command::new("pbcopy")
+        let mut child = Command::new("/usr/bin/pbcopy")
             .stdin(Stdio::piped())
             .spawn()
             .map_err(|e| format!("Failed to access macOS clipboard: {e}"))?;

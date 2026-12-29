@@ -74,6 +74,7 @@ fn build_unicode_env_block(extra_env: &[(&str, &str)]) -> Vec<u16> {
     let mut entries: Vec<(String, String)> = std::env::vars().collect();
     for &(k, v) in extra_env {
         if let Some(existing) = entries.iter_mut().find(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
+            existing.1.zeroize();
             existing.1 = v.to_string();
         } else {
             entries.push((k.to_string(), v.to_string()));
@@ -81,13 +82,18 @@ fn build_unicode_env_block(extra_env: &[(&str, &str)]) -> Vec<u16> {
     }
     entries.sort_by_key(|a| a.0.to_ascii_uppercase());
     let mut block = Vec::<u16>::new();
-    for (k, v) in entries {
+    for (mut k, mut v) in entries {
         if k.is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') {
+            k.zeroize();
+            v.zeroize();
             continue;
         }
-        let line = format!("{k}={v}");
+        let mut line = format!("{k}={v}");
         block.extend(OsStr::new(&line).encode_wide());
         block.push(0);
+        line.zeroize();
+        k.zeroize();
+        v.zeroize();
     }
     block.push(0);
     block

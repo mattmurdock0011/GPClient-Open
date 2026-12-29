@@ -94,6 +94,7 @@ class SamlAuthActivity : Activity() {
             settings.domStorageEnabled = true
             settings.allowFileAccess = false
             settings.allowContentAccess = false
+            settings.cacheMode = WebSettings.LOAD_NO_CACHE
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             settings.setSupportMultipleWindows(false)
             webViewClient = object : WebViewClient() {
@@ -112,28 +113,49 @@ class SamlAuthActivity : Activity() {
                         (function() {
                           try {
                             var h = document.documentElement ? document.documentElement.innerHTML : '';
+                            var cookie = '';
                             var m = h.match(/<prelogin-cookie[^>]*>([^<]+)<\/prelogin-cookie>/i);
-                            if (m && m[1]) return m[1];
-                            var inp = document.querySelector('input[name="prelogin-cookie"]');
-                            if (inp && inp.value) return inp.value;
+                            if (m && m[1]) cookie = m[1];
+                            if (!cookie) {
+                              var inp = document.querySelector('input[name="prelogin-cookie"]');
+                              if (inp && inp.value) cookie = inp.value;
+                            }
+                            if (!cookie) return '';
+                            var user = '';
+                            var um = h.match(/<saml-username[^>]*>([^<]+)<\/saml-username>/i);
+                            if (um && um[1]) user = um[1];
+                            if (!user) {
+                              var uinp = document.querySelector('input[name="saml-username"]');
+                              if (uinp && uinp.value) user = uinp.value;
+                            }
+                            return JSON.stringify({ cookie: cookie, user: user });
                           } catch (e) {}
                           return '';
                         })();
                     """.trimIndent()
                     view.evaluateJavascript(js) { raw ->
-                        val cleaned = try {
+                        val decoded = try {
                             if (raw.isNullOrBlank() || raw == "null") {
                                 ""
                             } else {
                                 (JSONTokener(raw).nextValue() as? String)?.trim().orEmpty()
                             }
                         } catch (_: Throwable) {
-                            raw?.trim()?.trim('"').orEmpty()
+                            ""
                         }
-                        if (cleaned.isNotEmpty() && cleaned != "null" && !completed) {
-                            completed = true
-                            VpnBridge.deliverSamlCallback(cleaned, "")
-                            finish()
+                        if (decoded.isNotEmpty() && !completed) {
+                            val parsed = try {
+                                org.json.JSONObject(decoded)
+                            } catch (_: Throwable) {
+                                null
+                            }
+                            val cookieVal = parsed?.optString("cookie", "")?.trim().orEmpty()
+                            val userVal = parsed?.optString("user", "")?.trim().orEmpty()
+                            if (cookieVal.isNotEmpty()) {
+                                completed = true
+                                VpnBridge.deliverSamlCallback(cookieVal, userVal)
+                                finish()
+                            }
                         }
                     }
                 }
