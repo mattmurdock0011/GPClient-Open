@@ -1610,9 +1610,14 @@ mod tests {
                     .expect("Program Files OpenConnect candidate expected");
                 let choco_idx = bare_cands
                     .iter()
-                    .position(|c| c.to_ascii_lowercase().contains(r"chocolatey\bin\openconnect.exe"))
-                    .expect("Chocolatey shim candidate expected");
-                assert!(pf_idx < choco_idx);
+                    .position(|c| c.to_ascii_lowercase().contains(r"chocolatey\bin\openconnect.exe"));
+                if windows_is_elevated() {
+                    // Elevated sessions (including Windows CI runners) must exclude Chocolatey shims.
+                    assert!(choco_idx.is_none(), "Chocolatey shim must be excluded when elevated");
+                } else {
+                    let choco_idx = choco_idx.expect("Chocolatey shim candidate expected");
+                    assert!(pf_idx < choco_idx);
+                }
                 assert!(bare_cands
                     .iter()
                     .any(|c| c.to_ascii_lowercase().contains("openconnect-gui")));
