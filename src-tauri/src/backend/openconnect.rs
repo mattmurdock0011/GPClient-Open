@@ -52,7 +52,9 @@ pub type GatewayCacheCallback =
     Arc<dyn Fn(String, Vec<GatewayOption>, Option<String>) + Send + Sync>;
 pub type HipSubmittedCallback = Arc<dyn Fn(String) + Send + Sync>;
 pub type SessionRecordedCallback = Arc<dyn Fn(SessionHistoryEntry) + Send + Sync>;
+type SamlChannelTx = mpsc::Sender<Option<(Option<String>, String)>>;
 
+#[derive(Default)]
 struct SessionRuntime {
     #[cfg(windows)]
     process: Option<Arc<ConPtyProcess>>,
@@ -103,7 +105,7 @@ struct SessionRuntime {
     native_auth_active: bool,
     native_sms_tx: Option<mpsc::Sender<Option<String>>>,
     native_gw_tx: Option<mpsc::Sender<Option<String>>>,
-    native_saml_tx: Option<mpsc::Sender<Option<(Option<String>, String)>>>,
+    native_saml_tx: Option<SamlChannelTx>,
 
     // Native HIP submission context (cleared on tunnel exit)
     active_gp_hip_ctx: Option<(String, String, GpClientIdentity, bool)>,
@@ -123,59 +125,6 @@ impl Drop for SessionRuntime {
     }
 }
 
-impl Default for SessionRuntime {
-    fn default() -> Self {
-        Self {
-            process: None,
-            status: VpnStatusSnapshot::default(),
-            line_buffer: String::new(),
-            recent_lines: Vec::new(),
-            logs: Vec::new(),
-            active_profile: None,
-            original_portal_profile: None,
-            active_settings: None,
-            auto_portal_fallback_attempted: false,
-            using_cached_gateway: false,
-            saw_ssl_vpn_prelogin: false,
-            saw_gateway_missing: false,
-            saw_https_connected: false,
-            saw_dns_or_connect_error: false,
-            last_connect_error: None,
-            used_windows_split_hostnames: false,
-            session_generation: 0,
-            pending_password: String::new(),
-            session_password: String::new(),
-            pending_cert_password: String::new(),
-            password_sent: false,
-            password_sent_at: None,
-            sms_prompt_active: false,
-            sms_submitted: false,
-            sms_submitted_at: None,
-            last_auto_totp_at: None,
-            cert_prompt_active: false,
-            discovered_gateways: Vec::new(),
-            pre_launch_cached_gateways: Vec::new(),
-            selected_gateway_name: None,
-            gateways_cache_saved: false,
-            gateway_prompt_active: false,
-            gateway_selected: false,
-            gateway_selected_at: None,
-            user_requested_disconnect: false,
-            last_cert_pin: String::new(),
-            native_auth_active: false,
-            native_sms_tx: None,
-            native_gw_tx: None,
-            native_saml_tx: None,
-            active_gp_hip_ctx: None,
-            requested_hip_md5: None,
-            hip_submitted: false,
-            telemetry_running: false,
-            post_connect_hook_ran: false,
-            last_wake_detected_at: None,
-            last_wake_reconnect_at: None,
-        }
-    }
-}
 
 pub struct OpenConnectDesktopBackend {
     runtime: Arc<Mutex<SessionRuntime>>,
@@ -282,16 +231,14 @@ impl OpenConnectDesktopBackend {
         if settings.reconnect_timeout > 0 && settings.reconnect_timeout != 300 {
             args.push(format!("--reconnect-timeout={}", settings.reconnect_timeout));
         }
-        if let Some(mtu) = settings.mtu {
-            if (576..=1500).contains(&mtu) {
+        if let Some(mtu) = settings.mtu
+            && (576..=1500).contains(&mtu) {
                 args.push(format!("--mtu={mtu}"));
             }
-        }
-        if let Some(dpd) = settings.dpd_interval {
-            if dpd >= 10 {
+        if let Some(dpd) = settings.dpd_interval
+            && dpd >= 10 {
                 args.push(format!("--force-dpd={dpd}"));
             }
-        }
         if !settings.client_version.trim().is_empty()
             && SAFE_TOKEN_REGEX.is_match(settings.client_version.trim())
         {
@@ -386,16 +333,14 @@ impl OpenConnectDesktopBackend {
         if settings.reconnect_timeout > 0 && settings.reconnect_timeout != 300 {
             args.push(format!("--reconnect-timeout={}", settings.reconnect_timeout));
         }
-        if let Some(mtu) = settings.mtu {
-            if (576..=1500).contains(&mtu) {
+        if let Some(mtu) = settings.mtu
+            && (576..=1500).contains(&mtu) {
                 args.push(format!("--mtu={mtu}"));
             }
-        }
-        if let Some(dpd) = settings.dpd_interval {
-            if dpd >= 10 {
+        if let Some(dpd) = settings.dpd_interval
+            && dpd >= 10 {
                 args.push(format!("--force-dpd={dpd}"));
             }
-        }
         if !settings.custom_hostname.trim().is_empty()
             && SAFE_TOKEN_REGEX.is_match(settings.custom_hostname.trim())
         {
@@ -715,6 +660,7 @@ impl OpenConnectDesktopBackend {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_process_internal(
         self: &Arc<Self>,
         profile: &VpnProfile,
@@ -741,13 +687,11 @@ impl OpenConnectDesktopBackend {
 
         {
             let mut rt = self.runtime.lock().unwrap();
-            if !is_portal_fallback {
-                if let Some(p) = &rt.process {
-                    if p.is_running() {
+            if !is_portal_fallback
+                && let Some(p) = &rt.process
+                    && p.is_running() {
                         return Err("A VPN connection is already active.".to_string());
                     }
-                }
-            }
 
             rt.line_buffer.clear();
             rt.recent_lines.clear();
@@ -921,32 +865,29 @@ impl OpenConnectDesktopBackend {
         {
             self.runtime.lock().unwrap().saw_gateway_missing = true;
         }
-        if !is_partial {
-            if let Some((is_dns, msg)) = classify_openconnect_connect_error(line) {
+        if !is_partial
+            && let Some((is_dns, msg)) = classify_openconnect_connect_error(line) {
                 let mut rt = self.runtime.lock().unwrap();
                 rt.saw_dns_or_connect_error = true;
                 if is_dns || rt.last_connect_error.is_none() {
                     rt.last_connect_error = Some(msg);
                 }
             }
-        }
 
-        if let Some(cap) = CERT_PIN_REGEX.captures(line) {
-            if let Some(pin) = cap.get(1) {
+        if let Some(cap) = CERT_PIN_REGEX.captures(line)
+            && let Some(pin) = cap.get(1) {
                 self.runtime.lock().unwrap().last_cert_pin = pin.as_str().to_string();
             }
-        }
 
         // Capture available gateways listed by portal before the selection prompt:
         //   GP-EXT-GW-A (gw-a.example.com) [priority 1]
-        if !is_partial {
-            if let Some(gw) = parse_gateway_entry(line) {
+        if !is_partial
+            && let Some(gw) = parse_gateway_entry(line) {
                 let mut rt = self.runtime.lock().unwrap();
                 if !rt.discovered_gateways.iter().any(|g| g.name == gw.name) {
                     rt.discovered_gateways.push(gw);
                 }
             }
-        }
 
         // 1. Certificate verification prompt
         if lower.contains("enter 'yes' to accept") {
@@ -987,7 +928,7 @@ impl OpenConnectDesktopBackend {
             enum GatewayAction {
                 Ignore,
                 AutoPick(Vec<GatewayOption>),
-                ManualPrompt(VpnStatusSnapshot),
+                ManualPrompt(Box<VpnStatusSnapshot>),
             }
 
             let action = {
@@ -1001,8 +942,8 @@ impl OpenConnectDesktopBackend {
                 if rt.gateway_prompt_active || recently_selected || rt.user_requested_disconnect {
                     GatewayAction::Ignore
                 } else {
-                    if let Some(cap) = GATEWAY_PROMPT_REGEX.captures(line) {
-                        if let Some(list_str) = cap.get(1) {
+                    if let Some(cap) = GATEWAY_PROMPT_REGEX.captures(line)
+                        && let Some(list_str) = cap.get(1) {
                             for name in list_str.as_str().split('|') {
                                 let trimmed = name.trim();
                                 if !trimmed.is_empty()
@@ -1016,7 +957,6 @@ impl OpenConnectDesktopBackend {
                                 }
                             }
                         }
-                    }
 
                     if rt.discovered_gateways.is_empty() {
                         // Wait for the subsequent `GATEWAY: [...]` line if `Please select...` came before choices
@@ -1040,7 +980,7 @@ impl OpenConnectDesktopBackend {
                             rt.status.state = VpnState::WaitingForGatewaySelection;
                             rt.status.message = "Select a GlobalProtect gateway to connect.".to_string();
                             rt.status.pending_gateways = rt.discovered_gateways.clone();
-                            GatewayAction::ManualPrompt(rt.status.clone())
+                            GatewayAction::ManualPrompt(Box::new(rt.status.clone()))
                         }
                     }
                 }
@@ -1052,7 +992,7 @@ impl OpenConnectDesktopBackend {
                     if is_partial {
                         self.emit_log("INFO", line.to_string());
                     }
-                    self.emit_state(snap);
+                    self.emit_state(*snap);
                 }
                 GatewayAction::AutoPick(gateways) => {
                     if is_partial {
@@ -1297,11 +1237,10 @@ impl OpenConnectDesktopBackend {
         }
 
         // Capture server-requested HIP md5sum if OpenConnect reports it
-        if let Some(cap) = HIP_MD5_REGEX.captures(line) {
-            if let Some(m) = cap.get(1) {
+        if let Some(cap) = HIP_MD5_REGEX.captures(line)
+            && let Some(m) = cap.get(1) {
                 self.runtime.lock().unwrap().requested_hip_md5 = Some(m.as_str().to_string());
             }
-        }
 
         // Capture live tunnel inspector metadata (gateway IP, MTU, DNS, split routes, session expiry)
         {
@@ -1317,15 +1256,14 @@ impl OpenConnectDesktopBackend {
         }
 
         #[cfg(windows)]
-        if !is_partial {
-            if let Some(split_ctx) = parse_split_dns_context_line(line) {
+        if !is_partial
+            && let Some(split_ctx) = parse_split_dns_context_line(line) {
                 self.maybe_spawn_windows_post_connect_split_dns(split_ctx);
             }
-        }
 
         // 6. Tunnel connected / IP assigned
-        if let Some(cap) = ASSIGNED_IP_REGEX.captures(line) {
-            if let Some(ip_m) = cap.get(1) {
+        if let Some(cap) = ASSIGNED_IP_REGEX.captures(line)
+            && let Some(ip_m) = cap.get(1) {
                 let ip = ip_m.as_str().to_string();
                 let snap = {
                     let mut rt = self.runtime.lock().unwrap();
@@ -1340,7 +1278,7 @@ impl OpenConnectDesktopBackend {
                         rt.status.connected_at_epoch_ms = Some(Utc::now().timestamp_millis());
                     }
                     rt.status.state = VpnState::Connected;
-                    rt.status.message = format!("{ip}");
+                    rt.status.message = ip.to_string();
                     rt.status.clone()
                 };
                 self.persist_discovered_gateways_if_needed();
@@ -1350,7 +1288,6 @@ impl OpenConnectDesktopBackend {
                 self.start_desktop_telemetry_loop(ip);
                 return;
             }
-        }
 
         if lower.contains("esp session established") || lower.contains("esp tunnel connected") {
             let snap = {
@@ -1737,13 +1674,11 @@ impl OpenConnectDesktopBackend {
             }
             let mut hostnames: Vec<String> = Vec::new();
             for raw in &profile.custom_include_routes {
-                if parse_valid_ipv4_cidr(raw).is_none() {
-                    if let Some(host) = normalize_route_hostname(raw) {
-                        if !hostnames.contains(&host) {
+                if parse_valid_ipv4_cidr(raw).is_none()
+                    && let Some(host) = normalize_route_hostname(raw)
+                        && !hostnames.contains(&host) {
                             hostnames.push(host);
                         }
-                    }
-                }
             }
             if hostnames.is_empty() {
                 return;
@@ -1757,21 +1692,19 @@ impl OpenConnectDesktopBackend {
             .into_iter()
             .flatten()
             {
-                if let Some(h) = normalize_route_hostname(candidate) {
-                    if !excluded_hosts.contains(&h) {
+                if let Some(h) = normalize_route_hostname(candidate)
+                    && !excluded_hosts.contains(&h) {
                         excluded_hosts.push(h);
                     }
-                }
             }
 
             let mut known_route_ips: std::collections::HashSet<Ipv4Addr> =
                 std::collections::HashSet::new();
             for route in &rt.status.include_routes {
-                if let Some(ip_str) = route.strip_suffix("/32") {
-                    if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
+                if let Some(ip_str) = route.strip_suffix("/32")
+                    && let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
                         known_route_ips.insert(ip);
                     }
-                }
             }
 
             rt.used_windows_split_hostnames = true;
@@ -2743,8 +2676,8 @@ impl OpenConnectDesktopBackend {
             match gp_auth::prelogin(&client, &chosen.host, true, &identity) {
                 Ok(GpHttpOutcome::Ready(_)) => {
                     // Try cached portal override cookie first (0 SMS while valid!)
-                    if settings.remember_session_cookies {
-                        if let Some(saved_cookie) = self.storage.get_portal_cookie(&portal_profile.id) {
+                    if settings.remember_session_cookies
+                        && let Some(saved_cookie) = self.storage.get_portal_cookie(&portal_profile.id) {
                             match gp_auth::gateway_login(
                                 &client,
                                 &chosen,
@@ -2778,7 +2711,6 @@ impl OpenConnectDesktopBackend {
                                 }
                             }
                         }
-                    }
 
                     // Otherwise authenticate directly on the cached gateway (1 SMS!)
                     match run_gateway_password_login(&client, &chosen, &identity, None) {
@@ -2827,8 +2759,8 @@ impl OpenConnectDesktopBackend {
                     return;
                 }
                 Ok(GpHttpOutcome::SamlRequired(saml)) => {
-                    if let Some(url) = saml.login_url {
-                        if let Some((saml_user, prelogin_cookie)) = self.wait_for_native_saml(&url) {
+                    if let Some(url) = saml.login_url
+                        && let Some((saml_user, prelogin_cookie)) = self.wait_for_native_saml(&url) {
                             let eff_user = saml_user.unwrap_or_else(|| username.clone());
                             if let Ok(GpHttpOutcome::Ready(jnlp_cookie)) = gp_auth::gateway_login(
                                 &client,
@@ -2851,7 +2783,6 @@ impl OpenConnectDesktopBackend {
                                 return;
                             }
                         }
-                    }
                     self.fail_native_auth("SAML gateway authentication did not complete.".to_string());
                     return;
                 }
@@ -3017,11 +2948,10 @@ impl OpenConnectDesktopBackend {
             ),
         );
 
-        if settings.remember_session_cookies {
-            if let Some(cookie_val) = policy.user_auth_cookie.as_deref() {
+        if settings.remember_session_cookies
+            && let Some(cookie_val) = policy.user_auth_cookie.as_deref() {
                 let _ = self.storage.set_portal_cookie(&portal_profile.id, cookie_val);
             }
-        }
 
         let chosen = if settings.gateway_selection == "manual" && policy.gateways.len() > 1 {
             match self.wait_for_native_gateway(
@@ -3522,8 +3452,7 @@ pub fn classify_openconnect_connect_error(line: &str) -> Option<(bool, String)> 
         if let Some(rest) = trimmed
             .strip_prefix("getaddrinfo failed for host ")
             .or_else(|| trimmed.strip_prefix("Getaddrinfo failed for host "))
-        {
-            if let Some((raw_host, raw_detail)) = rest.split_once(':') {
+            && let Some((raw_host, raw_detail)) = rest.split_once(':') {
                 let host = raw_host.trim().trim_matches(['\'', '"']);
                 let detail = raw_detail.trim();
                 if !host.is_empty() && !detail.is_empty() {
@@ -3536,7 +3465,6 @@ pub fn classify_openconnect_connect_error(line: &str) -> Option<(bool, String)> 
                     ));
                 }
             }
-        }
         return Some((
             true,
             format!(
@@ -3629,12 +3557,11 @@ fn pick_fastest_gateway(gateways: &[GatewayOption]) -> GatewayOption {
         if gw.host.is_empty() {
             continue;
         }
-        if let Some(rtt) = probe_tcp_rtt(&gw.host, 443, Duration::from_millis(650)) {
-            if rtt < best_rtt {
+        if let Some(rtt) = probe_tcp_rtt(&gw.host, 443, Duration::from_millis(650))
+            && rtt < best_rtt {
                 best_rtt = rtt;
                 best = gw;
             }
-        }
     }
 
     best.clone()
@@ -3766,11 +3693,10 @@ pub fn normalize_route_hostname(raw: &str) -> Option<String> {
     if let Some(idx) = candidate.find(['/', '?', '#']) {
         candidate = &candidate[..idx];
     }
-    if let Some((h, p)) = candidate.rsplit_once(':') {
-        if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok() {
+    if let Some((h, p)) = candidate.rsplit_once(':')
+        && !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok() {
             candidate = h;
         }
-    }
     let cleaned = candidate.trim().trim_end_matches('.');
     if is_valid_route_hostname(cleaned) {
         Some(cleaned.to_ascii_lowercase())
@@ -3900,6 +3826,7 @@ fn spawn_windows_nrpt_cleanup() {
     });
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SplitDnsContext {
     pub tun_idx: u32,
@@ -3909,6 +3836,7 @@ pub struct SplitDnsContext {
 
 /// Parses the post-connect split-DNS metadata emitted by `gpclient_vpnc_wrapper.js`:
 /// `[GPClient Open] Split-DNS context: tun=20 ip=10.10.0.42 dns=10.0.0.53,10.0.0.54`
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn parse_split_dns_context_line(line: &str) -> Option<SplitDnsContext> {
     let marker = "[GPClient Open] Split-DNS context:";
     let idx = line.find(marker)?;
@@ -3923,11 +3851,10 @@ pub fn parse_split_dns_context_line(line: &str) -> Option<SplitDnsContext> {
             vpn_ip = v.trim().parse::<Ipv4Addr>().ok();
         } else if let Some(v) = tok.strip_prefix("dns=") {
             for part in v.split(',') {
-                if let Ok(ip) = part.trim().parse::<Ipv4Addr>() {
-                    if !dns_servers.contains(&ip) {
+                if let Ok(ip) = part.trim().parse::<Ipv4Addr>()
+                    && !dns_servers.contains(&ip) {
                         dns_servers.push(ip);
                     }
-                }
             }
         }
     }
@@ -3943,6 +3870,7 @@ pub fn parse_split_dns_context_line(line: &str) -> Option<SplitDnsContext> {
     })
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DnsAResponse {
     pub ips: Vec<Ipv4Addr>,
@@ -3950,6 +3878,7 @@ pub struct DnsAResponse {
 }
 
 /// Builds an RFC 1035 standard recursive UDP DNS A-record query packet.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn build_dns_a_query(tx_id: u16, hostname: &str) -> Option<Vec<u8>> {
     let clean = hostname.trim().trim_end_matches('.');
     if clean.is_empty() || clean.len() > 253 {
@@ -3976,6 +3905,7 @@ pub fn build_dns_a_query(tx_id: u16, hostname: &str) -> Option<Vec<u8>> {
     Some(packet)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn read_dns_name(packet: &[u8], start: usize) -> Option<(String, usize)> {
     let mut labels: Vec<String> = Vec::new();
     let mut pos = start;
@@ -4025,6 +3955,7 @@ fn read_dns_name(packet: &[u8], start: usize) -> Option<(String, usize)> {
 
 /// Parses an RFC 1035 DNS response packet, extracting all IPv4 A records and CNAME targets
 /// from the Answer section while safely following 0xC0 name compression pointers.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn parse_dns_a_response(packet: &[u8], expected_tx_id: u16) -> Option<DnsAResponse> {
     if packet.len() < 12 {
         return None;
@@ -4080,13 +4011,11 @@ pub fn parse_dns_a_response(packet: &[u8], expected_tx_id: u16) -> Option<DnsARe
             if !ip.is_unspecified() && !out.ips.contains(&ip) {
                 out.ips.push(ip);
             }
-        } else if rclass == 1 && rtype == 5 && rdlength > 0 {
-            if let Some((cname, _)) = read_dns_name(packet, rdata_start) {
-                if !cname.is_empty() && !out.cnames.contains(&cname) {
+        } else if rclass == 1 && rtype == 5 && rdlength > 0
+            && let Some((cname, _)) = read_dns_name(packet, rdata_start)
+                && !cname.is_empty() && !out.cnames.contains(&cname) {
                     out.cnames.push(cname);
                 }
-            }
-        }
     }
 
     Some(out)
@@ -4172,6 +4101,7 @@ fn query_dns_a_records_udp(
 
 /// Builds a PowerShell command that replaces GPClientOpen-owned Windows NRPT rules
 /// with exact-FQDN rules scoped exclusively to `hosts` using `dns_servers`, then flushes DNS cache.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn build_windows_nrpt_apply_script(hosts: &[String], dns_servers: &[Ipv4Addr]) -> String {
     let dns_arr = dns_servers
         .iter()
@@ -4440,7 +4370,8 @@ WScript.Quit(__gpExitCode);\r\n"
                 .join(" ");
             s.push_str(&format!("export INTERNAL_IP4_DNS=\"{joined}\"\n"));
         }
-        s.push_str(&format!("exec \"{safe_base}\" \"$@\"\n"));
+        let escaped_unix_base = safe_base.replace('\'', "'\\''");
+        s.push_str(&format!("exec '{escaped_unix_base}' \"$@\"\n"));
         Some(s)
     }
 }
@@ -4468,25 +4399,22 @@ pub fn apply_openconnect_inspector_line(status: &mut VpnStatusSnapshot, line: &s
         return false;
     }
 
-    if status.gateway_ip.is_empty() {
-        if let Some(rest) = trimmed.strip_prefix("Connected to ") {
-            if let Some((ip_part, _)) = rest.split_once(':') {
+    if status.gateway_ip.is_empty()
+        && let Some(rest) = trimmed.strip_prefix("Connected to ")
+            && let Some((ip_part, _)) = rest.split_once(':') {
                 let ip = ip_part.trim();
                 if ip.parse::<Ipv4Addr>().is_ok() {
                     status.gateway_ip = ip.to_string();
                     return true;
                 }
             }
-        }
-    }
 
     if let Some(rest) = trimmed.strip_prefix("MTU:") {
-        if let Ok(m) = rest.trim().parse::<u32>() {
-            if (576..=9000).contains(&m) && status.mtu != Some(m) {
+        if let Ok(m) = rest.trim().parse::<u32>()
+            && (576..=9000).contains(&m) && status.mtu != Some(m) {
                 status.mtu = Some(m);
                 return true;
             }
-        }
         return false;
     }
 
@@ -4496,12 +4424,10 @@ pub fn apply_openconnect_inspector_line(status: &mut VpnStatusSnapshot, line: &s
             .split_whitespace()
             .next()
             .and_then(|s| s.parse::<u32>().ok())
-        {
-            if (576..=9000).contains(&num) {
+            && (576..=9000).contains(&num) {
                 status.mtu = Some(num);
                 return true;
             }
-        }
         return false;
     }
 
@@ -4564,29 +4490,24 @@ pub fn apply_openconnect_inspector_line(status: &mut VpnStatusSnapshot, line: &s
 
     if status.session_expires_at_epoch_ms.is_none()
         && trimmed.starts_with("Tunnel timeout (rekey interval) is ")
-    {
-        if let Some(mins) = trimmed
+        && let Some(mins) = trimmed
             .trim_start_matches("Tunnel timeout (rekey interval) is ")
             .split_whitespace()
             .next()
             .and_then(|s| s.parse::<i64>().ok())
-        {
-            if (1..=10080).contains(&mins) {
+            && (1..=10080).contains(&mins) {
                 let exp_ms = Utc::now().timestamp_millis() + mins * 60_000;
                 status.session_expires_at_epoch_ms = Some(exp_ms);
-                if status.session_expires_at.is_none() {
-                    if let Some(dt) = chrono::DateTime::from_timestamp_millis(exp_ms) {
+                if status.session_expires_at.is_none()
+                    && let Some(dt) = chrono::DateTime::from_timestamp_millis(exp_ms) {
                         status.session_expires_at = Some(
                             dt.with_timezone(&Local)
                                 .format("%Y-%m-%d %H:%M")
                                 .to_string(),
                         );
                     }
-                }
                 return true;
             }
-        }
-    }
 
     false
 }
@@ -4621,14 +4542,13 @@ pub fn parse_session_expiry_epoch_ms(raw: &str) -> Option<i64> {
             is_utc = true;
             continue;
         }
-        if tok.contains(':') && time_opt.is_none() {
-            if let Ok(t) = NaiveTime::parse_from_str(tok, "%H:%M:%S")
+        if tok.contains(':') && time_opt.is_none()
+            && let Ok(t) = NaiveTime::parse_from_str(tok, "%H:%M:%S")
                 .or_else(|_| NaiveTime::parse_from_str(tok, "%H:%M"))
             {
                 time_opt = Some(t);
                 continue;
             }
-        }
         if month.is_none() {
             let m = match low.as_str() {
                 "jan" | "oca" | "ene" | "janv" | "jan." => Some(1),
@@ -4705,7 +4625,7 @@ fn read_desktop_vpn_counters(assigned_ip: &str) -> Option<(u64, u64)> {
     {
         use std::net::Ipv4Addr;
         use windows_sys::Win32::NetworkManagement::IpHelper::{
-            GetIfEntry, GetIpAddrTable, MIB_IFROW, MIB_IPADDRROW_XP, MIB_IPADDRTABLE,
+            GetIfEntry, GetIpAddrTable, MIB_IFROW, MIB_IPADDRTABLE,
         };
 
         let target_ip: Ipv4Addr = assigned_ip.trim().parse().ok()?;
@@ -4726,7 +4646,7 @@ fn read_desktop_vpn_counters(assigned_ip: &str) -> Option<(u64, u64)> {
 
         let table = unsafe { &*(buf.as_ptr() as *const MIB_IPADDRTABLE) };
         let count = table.dwNumEntries as usize;
-        let rows_ptr = table.table.as_ptr() as *const MIB_IPADDRROW_XP;
+        let rows_ptr = table.table.as_ptr();
         let mut if_index: Option<u32> = None;
         for i in 0..count {
             let row = unsafe { &*rows_ptr.add(i) };
@@ -4819,10 +4739,12 @@ mod tests {
             has_client_cert_password: false,
             managed: false,
         };
-        let mut settings = AppSettings::default();
-        settings.reported_os = "win".into();
-        settings.force_tcp_transport = true;
-        settings.mtu = Some(1380);
+        let settings = AppSettings {
+            reported_os: "win".into(),
+            force_tcp_transport: true,
+            mtu: Some(1380),
+            ..AppSettings::default()
+        };
 
         let args = OpenConnectDesktopBackend::build_cli_args(&profile, &settings).unwrap();
         assert!(args.contains(&"--protocol=gp".to_string()));
@@ -5126,7 +5048,18 @@ mod tests {
         .unwrap();
         assert!(unix_sh.contains("export CISCO_SPLIT_INC=1"));
         assert!(unix_sh.contains("export INTERNAL_IP4_DNS=\"10.0.0.53 1.1.1.1\""));
+        assert!(unix_sh.contains("exec '/usr/share/vpnc-scripts/vpnc-script' \"$@\""));
         assert!(!unix_sh.contains("172.16.0.0"));
+
+        // Verify POSIX single-quoting neutralizes shell command substitution inside base_script
+        let unix_inj = build_custom_vpnc_wrapper_content(
+            &profile,
+            false,
+            "/tmp/$(id)/vpnc'script",
+            false,
+        )
+        .unwrap();
+        assert!(unix_inj.contains("exec '/tmp/$(id)/vpnc'\\''script' \"$@\""));
 
         assert!(is_valid_route_hostname("jira.company.com"));
         assert!(is_valid_route_hostname("git-01.internal.corp"));
@@ -5184,8 +5117,10 @@ mod tests {
 
     #[test]
     fn builds_proxy_arg_and_parses_localized_session_expiry() {
-        let mut settings = AppSettings::default();
-        settings.proxy_url = "socks5://127.0.0.1:1080".to_string();
+        let mut settings = AppSettings {
+            proxy_url: "socks5://127.0.0.1:1080".to_string(),
+            ..AppSettings::default()
+        };
         let profile = VpnProfile {
             id: "p1".to_string(),
             name: "Corp".to_string(),

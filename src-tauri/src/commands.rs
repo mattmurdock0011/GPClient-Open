@@ -319,15 +319,12 @@ pub fn connect_vpn(
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             let cur_path = store.settings.openconnect_path.clone();
-            if crate::models::probe_openconnect_binary(&cur_path).is_none() {
-                if let Some((resolved, _)) =
+            if crate::models::probe_openconnect_binary(&cur_path).is_none()
+                && let Some((resolved, _)) =
                     crate::models::discover_and_probe_openconnect(Some(&cur_path))
-                {
-                    if resolved != store.settings.openconnect_path {
+                    && resolved != store.settings.openconnect_path {
                         store.settings.openconnect_path = resolved;
                     }
-                }
-            }
         }
         store.active_profile_id = Some(profile_id.clone());
         let p = store
@@ -401,19 +398,16 @@ pub fn respond_cert_approval(
     save_pin: bool,
     pin: Option<String>,
 ) -> Result<(), String> {
-    if accept && save_pin {
-        if let Some(pin_val) = pin.filter(|s| !s.trim().is_empty()) {
+    if accept && save_pin
+        && let Some(pin_val) = pin.filter(|s| !s.trim().is_empty()) {
             let mut store = state.store.lock().unwrap();
-            if let Some(active_id) = store.active_profile_id.clone() {
-                if let Some(p) = store.profiles.iter_mut().find(|p| p.id == active_id) {
-                    if !p.managed {
+            if let Some(active_id) = store.active_profile_id.clone()
+                && let Some(p) = store.profiles.iter_mut().find(|p| p.id == active_id)
+                    && !p.managed {
                         p.server_cert_pin = pin_val;
                         let _ = state.storage.save_store(&store);
                     }
-                }
-            }
         }
-    }
     state.backend.respond_cert(accept)
 }
 
@@ -777,11 +771,9 @@ pub async fn download_and_launch_update(
             .as_deref()
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
-        {
-            if caller_sha != official_sha256 {
+            && caller_sha != official_sha256 {
                 return Err("Update SHA-256 digest mismatch against official SHA256SUMS.txt.".to_string());
             }
-        }
 
         let mut resp = client
             .get(parsed_url.as_str())
@@ -820,11 +812,11 @@ pub async fn download_and_launch_update(
             file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
             downloaded += n as u64;
 
-            let pct = if total > 0 {
-                ((downloaded.saturating_mul(100)) / total).min(100) as u8
-            } else {
-                0
-            };
+            let pct = downloaded
+                .saturating_mul(100)
+                .checked_div(total)
+                .unwrap_or(0)
+                .min(100) as u8;
             if pct != last_pct && (pct == 100 || pct % 4 == 0) {
                 last_pct = pct;
                 let _ = app.emit(
@@ -943,7 +935,7 @@ pub fn launch_openconnect_setup(
             store.clone()
         };
         let _ = app.emit("vpn://store", updated_store);
-        return Ok("builtin".to_string());
+        Ok("builtin".to_string())
     }
 
     #[cfg(all(windows, not(target_arch = "x86_64")))]
@@ -991,13 +983,13 @@ pub fn launch_openconnect_setup(
     #[cfg(target_os = "macos")]
     {
         let _ = (app, state);
-        return Ok("brew install openconnect".to_string());
+        Ok("brew install openconnect".to_string())
     }
 
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios"))))]
     {
         let _ = (app, state);
-        return Ok("sudo apt install openconnect".to_string());
+        Ok("sudo apt install openconnect".to_string())
     }
 
     #[cfg(any(target_os = "android", target_os = "ios"))]

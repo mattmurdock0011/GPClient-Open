@@ -30,11 +30,13 @@ pub struct NcTunnelConfig {
 
 /// Builds the HTTP request used to start a Juniper Network Connect (oNCP) TLS session.
 pub fn build_oncp_tunnel_request(host_port: &str, dsid: &str) -> String {
+    let clean_host = crate::backend::gp_auth::sanitize_http_header_token(host_port);
+    let clean_dsid = crate::backend::gp_auth::sanitize_http_header_token(dsid);
     format!(
         "GET /dana/na?prot=1&svc=4 HTTP/1.1\r\n\
-Host: {host_port}\r\n\
+Host: {clean_host}\r\n\
 User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\
-Cookie: DSID={dsid}\r\n\
+Cookie: DSID={clean_dsid}\r\n\
 Connection: Keep-Alive\r\n\r\n"
     )
 }
@@ -175,18 +177,16 @@ pub fn parse_oncp_kmp_config(payload: &[u8]) -> NcTunnelConfig {
                     }
                 }
                 (ONCP_KMP_GROUP_IPV4 | ONCP_KMP_GROUP_ROUTES, ONCP_ATTR_INCLUDE_ROUTE) if len == 8 => {
-                    if let Some(cidr) = bytes_to_cidr(val) {
-                        if !cfg.include_routes.contains(&cidr) {
+                    if let Some(cidr) = bytes_to_cidr(val)
+                        && !cfg.include_routes.contains(&cidr) {
                             cfg.include_routes.push(cidr);
                         }
-                    }
                 }
                 (ONCP_KMP_GROUP_IPV4 | ONCP_KMP_GROUP_ROUTES, ONCP_ATTR_EXCLUDE_ROUTE) if len == 8 => {
-                    if let Some(cidr) = bytes_to_cidr(val) {
-                        if !cfg.exclude_routes.contains(&cidr) {
+                    if let Some(cidr) = bytes_to_cidr(val)
+                        && !cfg.exclude_routes.contains(&cidr) {
                             cfg.exclude_routes.push(cidr);
                         }
-                    }
                 }
                 (ONCP_KMP_GROUP_IPV4, ONCP_ATTR_MTU) if len == 2 || len == 4 => {
                     let m = if len == 2 {
@@ -228,11 +228,10 @@ pub fn parse_oncp_kmp_config(payload: &[u8]) -> NcTunnelConfig {
                     }
                 }
                 "mtu" => {
-                    if let Ok(m) = val.parse::<u32>() {
-                        if (576..=1500).contains(&m) {
+                    if let Ok(m) = val.parse::<u32>()
+                        && (576..=1500).contains(&m) {
                             cfg.mtu = m;
                         }
-                    }
                 }
                 "dns" | "dns1" | "dns2" => {
                     for tok in val.split([',', ' ', ';']) {
@@ -244,20 +243,18 @@ pub fn parse_oncp_kmp_config(payload: &[u8]) -> NcTunnelConfig {
                 }
                 "include" | "split_include" | "route" => {
                     for tok in val.split([',', ' ', ';']) {
-                        if let Some(cidr) = normalize_cidr(tok) {
-                            if !cfg.include_routes.contains(&cidr) {
+                        if let Some(cidr) = normalize_cidr(tok)
+                            && !cfg.include_routes.contains(&cidr) {
                                 cfg.include_routes.push(cidr);
                             }
-                        }
                     }
                 }
                 "exclude" | "split_exclude" => {
                     for tok in val.split([',', ' ', ';']) {
-                        if let Some(cidr) = normalize_cidr(tok) {
-                            if !cfg.exclude_routes.contains(&cidr) {
+                        if let Some(cidr) = normalize_cidr(tok)
+                            && !cfg.exclude_routes.contains(&cidr) {
                                 cfg.exclude_routes.push(cidr);
                             }
-                        }
                     }
                 }
                 _ => {}

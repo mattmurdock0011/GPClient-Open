@@ -53,14 +53,13 @@ pub struct F5TunnelProfile {
 /// Extracts `MRHSession=<token>` from HTTP `Set-Cookie` headers.
 pub fn extract_mrh_session(set_cookies: &[String]) -> Option<String> {
     for raw in set_cookies {
-        if let Some(cap) = MRHSESSION_RE.captures(raw) {
-            if let Some(val) = cap.get(1) {
+        if let Some(cap) = MRHSESSION_RE.captures(raw)
+            && let Some(val) = cap.get(1) {
                 let s = val.as_str().trim();
                 if !s.is_empty() && !s.eq_ignore_ascii_case("deleted") && s != "0" {
                     return Some(s.to_string());
                 }
             }
-        }
     }
     None
 }
@@ -170,14 +169,13 @@ pub fn parse_f5_login_response(
         };
     }
 
-    if let Some(cap) = ERR_RE.captures(body) {
-        if let Some(msg) = cap.get(1) {
+    if let Some(cap) = ERR_RE.captures(body)
+        && let Some(msg) = cap.get(1) {
             let clean = msg.as_str().trim();
             if !clean.is_empty() {
                 return F5LoginOutcome::Error(format!("F5 BIG-IP login failed: {clean}"));
             }
         }
-    }
 
     if status >= 400 {
         return F5LoginOutcome::Error(format!("F5 BIG-IP authentication failed (HTTP {status})."));
@@ -212,23 +210,20 @@ pub fn parse_f5_vpn_profile_xml(xml: &str, fallback_session: &str) -> Result<F5T
                 prof.resource_z = text.to_string();
             }
             "object" | "favorite" => {
-                if prof.resource_z.is_empty() {
-                    if let Some(id) = node.attribute("ID").or_else(|| node.attribute("id")) {
-                        if !id.trim().is_empty() {
+                if prof.resource_z.is_empty()
+                    && let Some(id) = node.attribute("ID").or_else(|| node.attribute("id"))
+                        && !id.trim().is_empty() {
                             prof.resource_z = id.trim().to_string();
                         }
-                    }
-                }
             }
             "client_ip" | "assigned_ip" | "ipv4" if text.parse::<Ipv4Addr>().is_ok() => {
                 prof.ip_address = text.to_string();
             }
             "MTU" | "mtu" => {
-                if let Ok(m) = text.parse::<u32>() {
-                    if (576..=1500).contains(&m) {
+                if let Ok(m) = text.parse::<u32>()
+                    && (576..=1500).contains(&m) {
                         prof.mtu = m;
                     }
-                }
             }
             t if t.starts_with("DNS") || t.eq_ignore_ascii_case("dns") => {
                 for tok in text.split([',', ' ', ';']) {
@@ -261,25 +256,22 @@ fn parse_f5_route_list(raw: &str, dest: &mut Vec<String>) {
         let mut i = 0;
         while i < parts.len() {
             if let Some((ip_str, mask_str)) = parts[i].split_once('/') {
-                if let Some(cidr) = pair_to_cidr(ip_str.trim(), mask_str.trim()) {
-                    if !dest.contains(&cidr) {
+                if let Some(cidr) = pair_to_cidr(ip_str.trim(), mask_str.trim())
+                    && !dest.contains(&cidr) {
                         dest.push(cidr);
                     }
-                }
                 i += 1;
             } else if i + 1 < parts.len() && parts[i + 1].parse::<Ipv4Addr>().is_ok() {
-                if let Some(cidr) = pair_to_cidr(parts[i], parts[i + 1]) {
-                    if !dest.contains(&cidr) {
+                if let Some(cidr) = pair_to_cidr(parts[i], parts[i + 1])
+                    && !dest.contains(&cidr) {
                         dest.push(cidr);
                     }
-                }
                 i += 2;
             } else {
-                if let Some(cidr) = pair_to_cidr(parts[i], "32") {
-                    if !dest.contains(&cidr) {
+                if let Some(cidr) = pair_to_cidr(parts[i], "32")
+                    && !dest.contains(&cidr) {
                         dest.push(cidr);
                     }
-                }
                 i += 1;
             }
         }
@@ -303,6 +295,8 @@ fn pair_to_cidr(ip_str: &str, mask_part: &str) -> Option<String> {
 
 /// Builds the F5 BIG-IP `/myvpn` HDLC-free PPP-over-TLS upgrade request.
 pub fn build_f5_myvpn_request(host_port: &str, session_id: &str, resource_z: &str) -> String {
+    let clean_host = crate::backend::gp_auth::sanitize_http_header_token(host_port);
+    let clean_sess = crate::backend::gp_auth::sanitize_http_header_token(session_id);
     let z_param = if resource_z.trim().is_empty() {
         String::new()
     } else {
@@ -310,11 +304,11 @@ pub fn build_f5_myvpn_request(host_port: &str, session_id: &str, resource_z: &st
     };
     format!(
         "GET /myvpn?sess={}&hdlc_framing=no&ipv4=1&ipv6=0{z_param} HTTP/1.1\r\n\
-Host: {host_port}\r\n\
-Cookie: MRHSession={session_id}\r\n\
+Host: {clean_host}\r\n\
+Cookie: MRHSession={clean_sess}\r\n\
 User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\
 Connection: Keep-Alive\r\n\r\n",
-        urlencoding::encode(session_id)
+        urlencoding::encode(&clean_sess)
     )
 }
 

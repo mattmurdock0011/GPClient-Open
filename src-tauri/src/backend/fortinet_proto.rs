@@ -153,20 +153,18 @@ pub fn parse_fortisslvpn_xml(xml: &str) -> Result<FortiTunnelConfig, String> {
             }
             "split-tunnel-info" => {
                 for child in node.descendants().filter(|n| n.is_element() && n.tag_name().name() == "addr") {
-                    if let Some(cidr) = parse_forti_addr_attr(&child) {
-                        if !include_routes.contains(&cidr) {
+                    if let Some(cidr) = parse_forti_addr_attr(&child)
+                        && !include_routes.contains(&cidr) {
                             include_routes.push(cidr);
                         }
-                    }
                 }
             }
             "neg-split-tunnel-info" => {
                 for child in node.descendants().filter(|n| n.is_element() && n.tag_name().name() == "addr") {
-                    if let Some(cidr) = parse_forti_addr_attr(&child) {
-                        if !exclude_routes.contains(&cidr) {
+                    if let Some(cidr) = parse_forti_addr_attr(&child)
+                        && !exclude_routes.contains(&cidr) {
                             exclude_routes.push(cidr);
                         }
-                    }
                 }
             }
             _ => {}

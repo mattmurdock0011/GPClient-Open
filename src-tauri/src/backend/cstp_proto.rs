@@ -243,11 +243,10 @@ pub fn parse_cstp_connect_headers(raw_headers: &str) -> Result<CstpTunnelConfig,
         match key.as_str() {
             "x-cstp-address" => ip_address = val.to_string(),
             "x-cstp-mtu" => {
-                if let Ok(m) = val.parse::<u32>() {
-                    if (576..=1500).contains(&m) {
+                if let Ok(m) = val.parse::<u32>()
+                    && (576..=1500).contains(&m) {
                         mtu = m;
                     }
-                }
             }
             "x-cstp-dns" => {
                 if !val.is_empty() && !val.contains(':') && !dns_servers.iter().any(|d| d == val) {

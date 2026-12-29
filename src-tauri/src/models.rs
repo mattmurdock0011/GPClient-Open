@@ -2,7 +2,9 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum VpnProtocol {
+    #[default]
     Gp,
     Anyconnect,
     Fortinet,
@@ -27,11 +29,6 @@ impl VpnProtocol {
     }
 }
 
-impl Default for VpnProtocol {
-    fn default() -> Self {
-        Self::Gp
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -572,8 +569,8 @@ fn map_locale_to_supported(locale: &str) -> Option<String> {
 pub fn detect_system_language() -> String {
     #[cfg(target_os = "android")]
     {
-        return map_locale_to_supported(&crate::backend::gpst_android::jni_get_system_language())
-            .unwrap_or_else(|| "en".to_string());
+        map_locale_to_supported(&crate::backend::gpst_android::jni_get_system_language())
+            .unwrap_or_else(|| "en".to_string())
     }
 
     #[cfg(windows)]
@@ -605,11 +602,10 @@ pub fn detect_system_language() -> String {
     #[cfg(not(target_os = "android"))]
     {
         for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-            if let Ok(val) = std::env::var(key) {
-                if let Some(code) = map_locale_to_supported(&val) {
+            if let Ok(val) = std::env::var(key)
+                && let Some(code) = map_locale_to_supported(&val) {
                     return code;
                 }
-            }
         }
         "en".to_string()
     }
@@ -621,18 +617,16 @@ fn expand_windows_env_vars(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if let Some(rel_end) = raw[i + 1..].find('%') {
+        if bytes[i] == b'%'
+            && let Some(rel_end) = raw[i + 1..].find('%') {
                 let name = &raw[i + 1..i + 1 + rel_end];
-                if !name.is_empty() && !name.contains(['\\', '/', ';', ' ']) {
-                    if let Ok(val) = std::env::var(name) {
+                if !name.is_empty() && !name.contains(['\\', '/', ';', ' '])
+                    && let Ok(val) = std::env::var(name) {
                         out.push_str(&val);
                         i += rel_end + 2;
                         continue;
                     }
-                }
             }
-        }
         let ch = raw[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
@@ -1022,10 +1016,10 @@ pub fn discover_and_probe_openconnect(configured: Option<&str>) -> Option<(Strin
     #[cfg(target_os = "android")]
     {
         let _ = configured;
-        return Some((
+        Some((
             "builtin".to_string(),
             "Built-in Rust GPST Engine (Android VpnService)".to_string(),
-        ));
+        ))
     }
 
     #[cfg(target_os = "ios")]
@@ -1057,11 +1051,9 @@ pub fn discover_and_probe_openconnect(configured: Option<&str>) -> Option<(Strin
                     };
                     if !crate::embedded_openconnect::is_embedded_openconnect_path(&candidate)
                         && std::path::Path::new(&candidate).is_file()
-                    {
-                        if let Some(version) = probe_openconnect_binary(&candidate) {
+                        && let Some(version) = probe_openconnect_binary(&candidate) {
                             return Some((candidate, version));
                         }
-                    }
                 }
             }
 

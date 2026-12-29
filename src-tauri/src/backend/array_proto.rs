@@ -58,23 +58,21 @@ pub struct ArrayTunnelConfig {
 /// Extracts `AN_global_var_cookie` / `an_session` from HTTP `Set-Cookie` headers or response body.
 pub fn extract_array_session_cookie(set_cookies: &[String], body: &str) -> Option<String> {
     for raw in set_cookies {
-        if let Some(cap) = ARRAY_COOKIE_RE.captures(raw) {
-            if let Some(val) = cap.get(1) {
+        if let Some(cap) = ARRAY_COOKIE_RE.captures(raw)
+            && let Some(val) = cap.get(1) {
                 let s = val.as_str().trim();
                 if !s.is_empty() && !s.eq_ignore_ascii_case("deleted") && s != "0" {
                     return Some(s.to_string());
                 }
             }
-        }
     }
-    if let Some(cap) = ARRAY_COOKIE_RE.captures(body) {
-        if let Some(val) = cap.get(1) {
+    if let Some(cap) = ARRAY_COOKIE_RE.captures(body)
+        && let Some(val) = cap.get(1) {
             let s = val.as_str().trim().trim_matches('"').trim_matches('\'');
             if !s.is_empty() && !s.eq_ignore_ascii_case("deleted") && s != "0" {
                 return Some(s.to_string());
             }
         }
-    }
     None
 }
 
@@ -164,14 +162,13 @@ pub fn parse_array_login_response(
         };
     }
 
-    if let Some(cap) = ERR_RE.captures(body) {
-        if let Some(msg) = cap.get(1) {
+    if let Some(cap) = ERR_RE.captures(body)
+        && let Some(msg) = cap.get(1) {
             let clean = msg.as_str().trim();
             if !clean.is_empty() {
                 return ArrayLoginOutcome::Error(format!("Array VPN login failed: {clean}"));
             }
         }
-    }
 
     if status >= 400 {
         return ArrayLoginOutcome::Error(format!("Array VPN authentication failed (HTTP {status})."));
@@ -220,14 +217,13 @@ pub fn parse_array_addrcfg(body: &str) -> Result<ArrayTunnelConfig, String> {
                 }
             }
             "mtu" | "x-an-mtu" => {
-                if let Ok(m) = val.parse::<u32>() {
-                    if (576..=1500).contains(&m) {
+                if let Ok(m) = val.parse::<u32>()
+                    && (576..=1500).contains(&m) {
                         cfg.mtu = m;
                     }
-                }
             }
             "tunnel" | "tunnel_path" | "x-an-tunnel" => {
-                if val.starts_with('/') {
+                if val.starts_with('/') && !val.chars().any(|c| c.is_whitespace() || c.is_control()) {
                     cfg.tunnel_path = val.to_string();
                 }
             }
@@ -241,20 +237,18 @@ pub fn parse_array_addrcfg(body: &str) -> Result<ArrayTunnelConfig, String> {
             }
             "route" | "include" | "split_include" | "x-an-include" => {
                 for tok in val.split([',', ';']) {
-                    if let Some(cidr) = normalize_route(tok) {
-                        if !cfg.include_routes.contains(&cidr) {
+                    if let Some(cidr) = normalize_route(tok)
+                        && !cfg.include_routes.contains(&cidr) {
                             cfg.include_routes.push(cidr);
                         }
-                    }
                 }
             }
             "exclude" | "split_exclude" | "x-an-exclude" => {
                 for tok in val.split([',', ';']) {
-                    if let Some(cidr) = normalize_route(tok) {
-                        if !cfg.exclude_routes.contains(&cidr) {
+                    if let Some(cidr) = normalize_route(tok)
+                        && !cfg.exclude_routes.contains(&cidr) {
                             cfg.exclude_routes.push(cidr);
                         }
-                    }
                 }
             }
             _ => {}
@@ -299,16 +293,20 @@ fn normalize_route(raw: &str) -> Option<String> {
 
 /// Builds the Array Networks TLS tunnel HTTP handshake request (`GET /vpntunnel`).
 pub fn build_array_tunnel_request(host_port: &str, tunnel_path: &str, session_cookie: &str) -> String {
-    let path = if tunnel_path.starts_with('/') {
+    let clean_host = crate::backend::gp_auth::sanitize_http_header_token(host_port);
+    let clean_cookie = crate::backend::gp_auth::sanitize_http_header_token(session_cookie);
+    let path = if tunnel_path.starts_with('/')
+        && !tunnel_path.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
         tunnel_path
     } else {
         "/vpntunnel"
     };
     format!(
         "GET {path} HTTP/1.1\r\n\
-Host: {host_port}\r\n\
-Cookie: AN_global_var_cookie={session_cookie}\r\n\
-X-AN-Session: {session_cookie}\r\n\
+Host: {clean_host}\r\n\
+Cookie: AN_global_var_cookie={clean_cookie}\r\n\
+X-AN-Session: {clean_cookie}\r\n\
 User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\
 Connection: Keep-Alive\r\n\r\n"
     )

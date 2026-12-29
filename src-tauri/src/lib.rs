@@ -70,11 +70,10 @@ pub fn run() {
                 let start_hidden = args.iter().any(|a| a == "--minimized")
                     || (initial_settings.on_manual_launch == "minimized"
                         && !args.iter().any(|a| a == "--show"));
-                if start_hidden {
-                    if let Some(win) = app.get_webview_window("main") {
+                if start_hidden
+                    && let Some(win) = app.get_webview_window("main") {
                         let _ = win.hide();
                     }
-                }
                 desktop_os::sync_global_shortcut(
                     app.handle(),
                     initial_settings.global_shortcut_enabled,
@@ -106,8 +105,8 @@ pub fn run() {
                             old
                         };
 
-                        if prev != snapshot.state {
-                            if let Some(st) = handle_state.try_state::<AppState>() {
+                        if prev != snapshot.state
+                            && let Some(st) = handle_state.try_state::<AppState>() {
                                 let (notify_enabled, is_tr) = {
                                     let store = st.store.lock().unwrap();
                                     (
@@ -152,7 +151,6 @@ pub fn run() {
                                     }
                                 }
                             }
-                        }
                     }
 
                     #[cfg(desktop)]
@@ -162,13 +160,12 @@ pub fn run() {
                             | VpnState::WaitingForCertApproval
                             | VpnState::WaitingForGatewaySelection
                             | VpnState::WaitingForSaml
-                    ) {
-                        if let Some(win) = handle_state.get_webview_window("main") {
+                    )
+                        && let Some(win) = handle_state.get_webview_window("main") {
                             let _ = win.unminimize();
                             let _ = win.show();
                             let _ = win.set_focus();
                         }
-                    }
 
                     #[cfg(desktop)]
                     if snapshot.state == VpnState::WaitingForSaml {
@@ -194,11 +191,10 @@ pub fn run() {
                         }
 
                         if snapshot.state == VpnState::WaitingForSaml {
-                            if !saml_activity_launched.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                                if let Some(url_str) = snapshot.pending_saml_url.as_deref() {
+                            if !saml_activity_launched.swap(true, std::sync::atomic::Ordering::SeqCst)
+                                && let Some(url_str) = snapshot.pending_saml_url.as_deref() {
                                     let _ = backend::gpst_android::jni_launch_saml_auth(url_str);
                                 }
-                            }
                         } else {
                             saml_activity_launched.store(false, std::sync::atomic::Ordering::SeqCst);
                         }
@@ -474,11 +470,10 @@ pub fn run() {
                                     }
                                     (found, store.settings.clone())
                                 };
-                                if let Some(profile) = prof_opt {
-                                    if let Some(pw) = st.storage.get_password(&profile.id) {
+                                if let Some(profile) = prof_opt
+                                    && let Some(pw) = st.storage.get_password(&profile.id) {
                                         let _ = st.backend.connect(&profile, pw, &sets);
                                     }
-                                }
                             }
                             managed_policy::CliLaunchAction::Disconnect => {
                                 let _ = st.backend.disconnect();
@@ -509,11 +504,10 @@ pub fn run() {
                                 .cloned();
                             (chosen, store.settings.clone())
                         };
-                        if let Some(profile) = prof_opt {
-                            if let Some(pw) = st.storage.get_password(&profile.id) {
+                        if let Some(profile) = prof_opt
+                            && let Some(pw) = st.storage.get_password(&profile.id) {
                                 let _ = st.backend.connect(&profile, pw, &sets);
                             }
-                        }
                     });
                 }
             }
@@ -614,7 +608,7 @@ pub fn build_tray_status_icon(state: &VpnState) -> Image<'static> {
             let dx = (fx - 0.5).abs();
 
             // Shield boundary: clean flat-arched top from y=0.08..0.16, tapered body down to tip at y=0.93
-            let in_y = fy >= 0.08 && fy <= 0.93;
+            let in_y = (0.08..=0.93).contains(&fy);
             let half_w = if !in_y {
                 0.0
             } else if fy < 0.16 {
@@ -636,7 +630,7 @@ pub fn build_tray_status_icon(state: &VpnState) -> Image<'static> {
             // Crisp lock / keyhole silhouette in the center of the shield
             let lock_body = dx <= 0.155 && (0.45..=0.69).contains(&fy);
             let shackle_r = ((fx - 0.5).powi(2) + (fy - 0.44).powi(2)).sqrt();
-            let lock_shackle = fy <= 0.46 && fy >= 0.27 && (0.075..=0.135).contains(&shackle_r);
+            let lock_shackle = (0.27..=0.46).contains(&fy) && (0.075..=0.135).contains(&shackle_r);
             let is_lock = lock_body || lock_shackle;
 
             let idx = (y * SIZE + x) * 4;
@@ -924,15 +918,14 @@ pub fn toggle_active_vpn_from_shortcut(app: &tauri::AppHandle) {
         (prof, store.settings.clone())
     };
 
-    if let Some(profile) = profile_opt {
-        if let Some(pw) = st.storage.get_password(&profile.id) {
+    if let Some(profile) = profile_opt
+        && let Some(pw) = st.storage.get_password(&profile.id) {
             let b = Arc::clone(&st.backend);
             std::thread::spawn(move || {
                 let _ = b.connect(&profile, pw, &settings);
             });
             return;
         }
-    }
 
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();

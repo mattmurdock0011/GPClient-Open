@@ -78,7 +78,7 @@ fn build_unicode_env_block(extra_env: &[(&str, &str)]) -> Vec<u16> {
             entries.push((k.to_string(), v.to_string()));
         }
     }
-    entries.sort_by(|a, b| a.0.to_ascii_uppercase().cmp(&b.0.to_ascii_uppercase()));
+    entries.sort_by_key(|a| a.0.to_ascii_uppercase());
     let mut block = Vec::<u16>::new();
     for (k, v) in entries {
         if k.is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') {
@@ -432,14 +432,13 @@ impl Drop for ConPtyProcess {
         if let Ok(mut guard) = self.input_writer.lock() {
             *guard = None;
         }
-        if let Ok(mut h_proc) = self.process_handle.lock() {
-            if !h_proc.is_null() && *h_proc != INVALID_HANDLE_VALUE {
+        if let Ok(mut h_proc) = self.process_handle.lock()
+            && !h_proc.is_null() && *h_proc != INVALID_HANDLE_VALUE {
                 unsafe {
                     CloseHandle(*h_proc);
                 }
                 *h_proc = null_mut();
             }
-        }
     }
 }
 
@@ -505,11 +504,10 @@ fn resolve_fallback_ansi_codepage() -> u32 {
         );
         if len > 1 {
             let s = String::from_utf16_lossy(&buf[..(len as usize - 1)]);
-            if let Ok(cp) = s.trim().parse::<u32>() {
-                if cp != 0 && cp != CP_UTF8 {
+            if let Ok(cp) = s.trim().parse::<u32>()
+                && cp != 0 && cp != CP_UTF8 {
                     return cp;
                 }
-            }
         }
         1252
     }

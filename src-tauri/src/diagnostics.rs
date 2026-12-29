@@ -160,14 +160,14 @@ fn detect_system_dns_servers() -> Vec<String> {
         if let Ok(res) = std::process::Command::new("scutil").arg("--dns").output() {
             let text = String::from_utf8_lossy(&res.stdout);
             for line in text.lines() {
-                if let Some((_, val)) = line.split_once("nameserver[") {
-                    if let Some((_, ip)) = val.split_once(':') {
-                        let clean = ip.trim();
-                        if (clean.parse::<Ipv4Addr>().is_ok() || clean.parse::<Ipv6Addr>().is_ok())
-                            && !out.contains(&clean.to_string())
-                        {
-                            out.push(clean.to_string());
-                        }
+                if let Some((_, val)) = line.split_once("nameserver[")
+                    && let Some((_, ip)) = val.split_once(':')
+                {
+                    let clean = ip.trim();
+                    if (clean.parse::<Ipv4Addr>().is_ok() || clean.parse::<Ipv6Addr>().is_ok())
+                        && !out.contains(&clean.to_string())
+                    {
+                        out.push(clean.to_string());
                     }
                 }
             }

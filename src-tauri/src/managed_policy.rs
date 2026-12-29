@@ -98,11 +98,10 @@ pub fn managed_policy_candidates(config_dir: &Path) -> Vec<PathBuf> {
         paths.push(PathBuf::from("/etc/gpclient-open/managed-profiles.json"));
     }
 
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent() {
             paths.push(parent.join("managed-profiles.json"));
         }
-    }
 
     paths.push(config_dir.join("managed-profiles.json"));
     paths
@@ -110,11 +109,10 @@ pub fn managed_policy_candidates(config_dir: &Path) -> Vec<PathBuf> {
 
 pub fn load_managed_policy(config_dir: &Path) -> Option<ManagedPolicy> {
     for candidate in managed_policy_candidates(config_dir) {
-        if let Ok(raw) = fs::read_to_string(&candidate) {
-            if let Ok(policy) = serde_json::from_str::<ManagedPolicy>(&raw) {
+        if let Ok(raw) = fs::read_to_string(&candidate)
+            && let Ok(policy) = serde_json::from_str::<ManagedPolicy>(&raw) {
                 return Some(policy);
             }
-        }
     }
     None
 }
@@ -238,8 +236,8 @@ pub fn parse_cli_launch_action(args: &[String]) -> Option<CliLaunchAction> {
         if lower.starts_with("gpclient://import") {
             return Some(CliLaunchAction::ImportUri(arg.to_string()));
         }
-        if lower.starts_with("gpclient://connect") {
-            if let Some((_, query)) = arg.split_once('?') {
+        if lower.starts_with("gpclient://connect")
+            && let Some((_, query)) = arg.split_once('?') {
                 for pair in query.split('&') {
                     if let Some((k, v)) = pair.split_once('=') {
                         let key = k.trim().to_ascii_lowercase();
@@ -254,7 +252,6 @@ pub fn parse_cli_launch_action(args: &[String]) -> Option<CliLaunchAction> {
                     }
                 }
             }
-        }
         i += 1;
     }
     None

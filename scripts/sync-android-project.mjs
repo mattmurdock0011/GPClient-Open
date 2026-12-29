@@ -59,7 +59,8 @@ if (fs.existsSync(androidIconsDir)) {
 }
 
 const buildGradlePath = path.join(appDir, "build.gradle.kts");
-const buildGradle = `import java.util.Properties
+const buildGradle = `import com.android.build.api.dsl.ApplicationExtension
+import java.util.Properties
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -82,7 +83,7 @@ val keystoreProperties = Properties().apply {
     }
 }
 
-android {
+extensions.configure<ApplicationExtension> {
     compileSdk = 36
     namespace = "org.gpclientopen.desktop"
     defaultConfig {

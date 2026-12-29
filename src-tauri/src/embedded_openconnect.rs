@@ -29,7 +29,10 @@ static EMBEDDED_OPENCONNECT_GPOC: &[u8] = include_bytes!("../embedded/openconnec
 static EXTRACT_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-static AUTHORITATIVE_MANIFEST: LazyLock<Result<Vec<(String, u64, String)>, String>> =
+type ManifestEntry = (String, u64, String);
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+static AUTHORITATIVE_MANIFEST: LazyLock<Result<Vec<ManifestEntry>, String>> =
     LazyLock::new(|| {
         let actual_sha = sha256_hex(EMBEDDED_OPENCONNECT_GPOC);
         if actual_sha != EMBEDDED_ARCHIVE_SHA256 {
@@ -247,13 +250,11 @@ fn candidate_runtime_dirs() -> Vec<PathBuf> {
     let mut dirs_out = Vec::new();
     // 1. Alongside the installed/portable executable (satisfies Program Files AppLocker/WDAC policies
     //    and keeps Portable ZIP deployments completely self-contained).
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            if !is_cargo_target_dir(parent) {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+            && !is_cargo_target_dir(parent) {
                 dirs_out.push(parent.join("runtime").join(BUNDLE_DIR_NAME));
             }
-        }
-    }
     // 2. Per-user LocalAppData fallback (for read-only Program Files / dev runs).
     // Note: %TEMP% is intentionally excluded to prevent shared-temp binary tampering.
     if let Some(local) = dirs::data_local_dir() {

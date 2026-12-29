@@ -152,10 +152,10 @@ impl UnixPtyProcess {
             thread::sleep(Duration::from_millis(100));
         }
 
-        if let Ok(mut guard) = self.child.lock() {
-            if let Some(c) = guard.as_mut() {
-                let _ = c.kill();
-            }
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(c) = guard.as_mut()
+        {
+            let _ = c.kill();
         }
         false
     }

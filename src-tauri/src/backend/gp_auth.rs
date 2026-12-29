@@ -206,9 +206,11 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCertVerifier {
     }
 }
 
+type DerElement<'a> = (u8, &'a [u8], &'a [u8], &'a [u8]);
+
 /// Parses one ASN.1 DER element -> `(tag, full_encoded_slice, value_slice, remainder)`.
 #[allow(dead_code)]
-fn parse_der_element(input: &[u8]) -> Option<(u8, &[u8], &[u8], &[u8])> {
+fn parse_der_element(input: &[u8]) -> Option<DerElement<'_>> {
     if input.len() < 2 {
         return None;
     }
@@ -248,11 +250,10 @@ pub fn extract_x509_spki_der(cert_der: &[u8]) -> Option<&[u8]> {
         return None;
     }
     // Skip optional [0] EXPLICIT version (tag 0xA0)
-    if let Some((t, _, _, rest)) = parse_der_element(cursor) {
-        if t == 0xA0 {
+    if let Some((t, _, _, rest)) = parse_der_element(cursor)
+        && t == 0xA0 {
             cursor = rest;
         }
-    }
     // Skip 5 mandatory fields: serialNumber, signature, issuer, validity, subject
     for _ in 0..5 {
         let (_, _, _, rest) = parse_der_element(cursor)?;
@@ -315,11 +316,10 @@ pub fn parse_x509_metadata(cert_der: &[u8]) -> (String, String, String, String) 
             return None;
         }
         // Optional [0] EXPLICIT version
-        if let Some((t, _, _, rest)) = parse_der_element(cursor) {
-            if t == 0xA0 {
+        if let Some((t, _, _, rest)) = parse_der_element(cursor)
+            && t == 0xA0 {
                 cursor = rest;
             }
-        }
         // 1. serialNumber, 2. signature
         let (_, _, _, c1) = parse_der_element(cursor)?;
         let (_, _, _, c2) = parse_der_element(c1)?;
@@ -354,8 +354,8 @@ fn extract_dn_common_name(mut dn_bytes: &[u8]) -> Option<String> {
         while !set_cur.is_empty() {
             let (_, _, seq_val, set_rest) = parse_der_element(set_cur)?;
             set_cur = set_rest;
-            if let Some((oid_tag, _, oid_val, attr_rest)) = parse_der_element(seq_val) {
-                if let Some((_, _, str_val, _)) = parse_der_element(attr_rest) {
+            if let Some((oid_tag, _, oid_val, attr_rest)) = parse_der_element(seq_val)
+                && let Some((_, _, str_val, _)) = parse_der_element(attr_rest) {
                     let text = String::from_utf8_lossy(str_val).trim().to_string();
                     if oid_tag == 0x06 && oid_val == CN_OID && !text.is_empty() {
                         return Some(text);
@@ -364,7 +364,6 @@ fn extract_dn_common_name(mut dn_bytes: &[u8]) -> Option<String> {
                         fallback = Some(text);
                     }
                 }
-            }
         }
     }
     fallback
@@ -925,13 +924,12 @@ pub fn build_http_client_pinned_with_proxy(
         builder = builder.danger_accept_invalid_certs(ignore_cert_errors);
     }
 
-    if let Some(raw) = proxy_url {
-        if let Some(valid) = validate_proxy_url(raw)? {
+    if let Some(raw) = proxy_url
+        && let Some(valid) = validate_proxy_url(raw)? {
             let proxy = reqwest::Proxy::all(&valid)
                 .map_err(|e| format!("Invalid proxy configuration: {e}"))?;
             builder = builder.proxy(proxy);
         }
-    }
     builder
         .build()
         .map_err(|e| format!("Failed to initialize HTTP client: {e}"))
@@ -954,16 +952,73 @@ pub fn build_http_client_pinned_with_proxy(
         .user_agent(&identity.user_agent)
         .timeout(Duration::from_secs(20))
         .tls_backend_preconfigured(tls_cfg);
-    if let Some(raw) = proxy_url {
-        if let Some(valid) = validate_proxy_url(raw)? {
+    if let Some(raw) = proxy_url
+        && let Some(valid) = validate_proxy_url(raw)? {
             let proxy = reqwest::Proxy::all(&valid)
                 .map_err(|e| format!("Invalid proxy configuration: {e}"))?;
             builder = builder.proxy(proxy);
         }
-    }
     builder
         .build()
         .map_err(|e| format!("Failed to initialize mobile HTTP client: {e}"))
+}
+
+/// Resolves an HTML/XML login form `action` against the VPN server's `origin` (`https://host[:port]`)
+/// while strictly enforcing same-origin HTTPS (blocking `http://` cleartext downgrade, protocol-relative
+/// `//evil.com` redirects, control characters, and cross-origin credential/OTP exfiltration).
+#[allow(dead_code)]
+pub fn resolve_same_origin_https_action(origin: &str, raw_action: &str) -> Result<String, String> {
+    let act = raw_action.trim();
+    if act.is_empty() || act.chars().any(|c| c.is_control()) {
+        return Err("Invalid login form action URL.".to_string());
+    }
+    let origin_url = tauri::Url::parse(origin)
+        .map_err(|_| "Invalid VPN server origin URL.".to_string())?;
+    if origin_url.scheme() != "https" {
+        return Err("VPN origin must use HTTPS.".to_string());
+    }
+
+    let resolved = if act.starts_with("//") {
+        return Err("Rejected protocol-relative form action URL.".to_string());
+    } else if act.to_ascii_lowercase().starts_with("http://") {
+        return Err("Rejected insecure http:// login form action (cleartext downgrade blocked).".to_string());
+    } else if act.to_ascii_lowercase().starts_with("https://") {
+        tauri::Url::parse(act).map_err(|_| "Malformed HTTPS form action URL.".to_string())?
+    } else if act.starts_with('/') {
+        origin_url
+            .join(act)
+            .map_err(|_| "Invalid relative form action path.".to_string())?
+    } else {
+        origin_url
+            .join(&format!("/{act}"))
+            .map_err(|_| "Invalid relative form action path.".to_string())?
+    };
+
+    if resolved.scheme() != "https"
+        || !resolved
+            .host_str()
+            .zip(origin_url.host_str())
+            .map(|(a, b)| a.eq_ignore_ascii_case(b))
+            .unwrap_or(false)
+        || resolved.port_or_known_default() != origin_url.port_or_known_default()
+    {
+        return Err(
+            "Rejected cross-origin or non-HTTPS login form action to prevent credential leakage."
+                .to_string(),
+        );
+    }
+
+    Ok(resolved.to_string())
+}
+
+/// Strips CR/LF/NUL characters from tokens interpolated into raw HTTP/1.1 tunnel upgrade headers.
+#[allow(dead_code)]
+pub fn sanitize_http_header_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 fn normalize_origin(host: &str) -> (String, String) {
@@ -989,13 +1044,11 @@ fn collect_error_source_chain(
             messages.push(text);
         }
         debug_parts.push(format!("{src:?}").to_ascii_lowercase());
-        if let Some(io_err) = src.downcast_ref::<std::io::Error>() {
-            if let Some(code) = io_err.raw_os_error() {
-                if !os_codes.contains(&code) {
+        if let Some(io_err) = src.downcast_ref::<std::io::Error>()
+            && let Some(code) = io_err.raw_os_error()
+                && !os_codes.contains(&code) {
                     os_codes.push(code);
                 }
-            }
-        }
         current = src.source();
     }
     (messages, debug_parts.join(" | "), os_codes)
@@ -1005,7 +1058,7 @@ fn is_dns_cause(messages_lower: &str, debug_lower: &str, os_codes: &[i32]) -> bo
     // WinSock DNS codes: WSAHOST_NOT_FOUND(11001), WSATRY_AGAIN(11002), WSANO_RECOVERY(11003), WSANO_DATA(11004)
     if os_codes
         .iter()
-        .any(|c| matches!(*c, 11001 | 11002 | 11003 | 11004))
+        .any(|c| matches!(*c, 11001..=11004))
     {
         return true;
     }
@@ -1264,8 +1317,8 @@ pub fn prelogin(
 
     let region = find_descendant_text(&doc, "region").unwrap_or_else(|| "Any".to_string());
 
-    if let Some(saml_method) = find_descendant_text(&doc, "saml-auth-method") {
-        if !saml_method.trim().is_empty() {
+    if let Some(saml_method) = find_descendant_text(&doc, "saml-auth-method")
+        && !saml_method.trim().is_empty() {
             let raw_req = find_descendant_text(&doc, "saml-request").unwrap_or_default();
             let decoded = decode_base64_str(&raw_req).unwrap_or(raw_req);
             let login_url = extract_saml_login_url(&saml_method, &decoded);
@@ -1276,7 +1329,6 @@ pub fn prelogin(
                 region,
             }));
         }
-    }
 
     Ok(GpHttpOutcome::Ready(region))
 }
@@ -1597,21 +1649,18 @@ pub fn parse_gp_error(body: &str) -> Option<String> {
                 .attribute("status")
                 .map(|s| s.eq_ignore_ascii_case("error"))
                 .unwrap_or(false)
-        {
-            if let Some(msg) = find_descendant_text_ci(&doc, "error")
+            && let Some(msg) = find_descendant_text_ci(&doc, "error")
                 .or_else(|| find_descendant_text_ci(&doc, "msg"))
                 .filter(|s| !s.is_empty())
             {
                 return Some(msg);
             }
-        }
     }
 
-    if body.contains("respStatus") && body.contains("\"Error\"") {
-        if let Some(msg) = extract_js_var(body, "respMsg").filter(|s| !s.is_empty()) {
+    if body.contains("respStatus") && body.contains("\"Error\"")
+        && let Some(msg) = extract_js_var(body, "respMsg").filter(|s| !s.is_empty()) {
             return Some(msg);
         }
-    }
 
     None
 }
@@ -1679,10 +1728,9 @@ pub fn parse_portal_policy_xml(xml: &str, region: &str) -> Result<PortalPolicyRe
                 if let Some(prio_rule) = entry.children().find(|c| c.has_tag_name("priority-rule")) {
                     for rule in prio_rule.children().filter(|c| c.has_tag_name("entry")) {
                         let rule_region = rule.attribute("name").unwrap_or("").trim();
-                        if rule_region.eq_ignore_ascii_case(region)
-                            || rule_region.eq_ignore_ascii_case("Any")
-                        {
-                            if let Some(p) = rule
+                        if (rule_region.eq_ignore_ascii_case(region)
+                            || rule_region.eq_ignore_ascii_case("Any"))
+                            && let Some(p) = rule
                                 .children()
                                 .find(|c| c.has_tag_name("priority"))
                                 .and_then(|n| n.text())
@@ -1690,7 +1738,6 @@ pub fn parse_portal_policy_xml(xml: &str, region: &str) -> Result<PortalPolicyRe
                             {
                                 priority = Some(priority.map_or(p, |cur| cur.min(p)));
                             }
-                        }
                     }
                 }
                 if priority.is_none() {
@@ -1735,11 +1782,10 @@ pub fn parse_jnlp_gateway_cookie(xml: &str, computer: &str) -> Result<String, St
             .unwrap_or_else(|| "Gateway did not return a valid session response.".to_string());
         return Err(err_msg);
     }
-    if let Some(st) = root.attribute("status") {
-        if !st.eq_ignore_ascii_case("success") {
+    if let Some(st) = root.attribute("status")
+        && !st.eq_ignore_ascii_case("success") {
             return Err(format!("Gateway rejected authentication (status={st})."));
         }
-    }
 
     let app_desc = root
         .children()
@@ -1873,22 +1919,20 @@ pub fn parse_gateway_config_xml(xml: &str) -> Result<GatewayTunnelConfig, String
     let mut dns_servers = Vec::new();
     for node in doc.descendants().filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("dns")) {
         for member in node.children().filter(|c| c.is_element() && c.tag_name().name().eq_ignore_ascii_case("member")) {
-            if let Some(val) = member.text().map(|s| s.trim()).filter(|s| !s.is_empty() && !s.contains(':')) {
-                if !dns_servers.iter().any(|d| d == val) {
+            if let Some(val) = member.text().map(|s| s.trim()).filter(|s| !s.is_empty() && !s.contains(':'))
+                && !dns_servers.iter().any(|d| d == val) {
                     dns_servers.push(val.to_string());
                 }
-            }
         }
     }
 
     let mut include_routes = Vec::new();
     for node in doc.descendants().filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("access-routes")) {
         for member in node.children().filter(|c| c.is_element() && c.tag_name().name().eq_ignore_ascii_case("member")) {
-            if let Some(val) = member.text().map(|s| s.trim()).filter(|s| !s.is_empty() && !s.contains(':')) {
-                if !include_routes.iter().any(|r| r == val) {
+            if let Some(val) = member.text().map(|s| s.trim()).filter(|s| !s.is_empty() && !s.contains(':'))
+                && !include_routes.iter().any(|r| r == val) {
                     include_routes.push(val.to_string());
                 }
-            }
         }
     }
     if include_routes.is_empty() {
@@ -1901,11 +1945,10 @@ pub fn parse_gateway_config_xml(xml: &str) -> Result<GatewayTunnelConfig, String
         .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("exclude-access-routes"))
     {
         for member in node.children().filter(|c| c.is_element() && c.tag_name().name().eq_ignore_ascii_case("member")) {
-            if let Some(val) = member.text().map(|s| s.trim()).filter(|s| !s.is_empty() && !s.contains(':')) {
-                if !exclude_routes.iter().any(|r| r == val) {
+            if let Some(val) = member.text().map(|s| s.trim()).filter(|s| !s.is_empty() && !s.contains(':'))
+                && !exclude_routes.iter().any(|r| r == val) {
                     exclude_routes.push(val.to_string());
                 }
-            }
         }
     }
 
@@ -2062,11 +2105,10 @@ fn parse_cookie_from_query(query: &str) -> Option<(Option<String>, String)> {
                 if !val.trim().is_empty() {
                     cookie = Some(val.trim().to_string());
                 }
-            } else if key == "saml-username" || key == "username" || key == "user" {
-                if !val.trim().is_empty() {
+            } else if (key == "saml-username" || key == "username" || key == "user")
+                && !val.trim().is_empty() {
                     user = Some(val.trim().to_string());
                 }
-            }
         }
     }
     cookie.map(|c| (user, c))
@@ -2078,11 +2120,10 @@ fn parse_cookie_from_query(query: &str) -> Option<(Option<String>, String)> {
 pub fn extract_tunnel_query_params(jnlp_cookie: &str) -> Result<String, String> {
     let mut parts = Vec::new();
     for pair in jnlp_cookie.split('&') {
-        if let Some((k, _)) = pair.split_once('=') {
-            if k == "user" || k == "authcookie" {
+        if let Some((k, _)) = pair.split_once('=')
+            && (k == "user" || k == "authcookie") {
                 parts.push(pair);
             }
-        }
     }
     if parts.len() < 2 {
         return Err("Session cookie missing user or authcookie field.".to_string());
@@ -2243,7 +2284,7 @@ pub fn md5_hex(input: &[u8]) -> String {
     let mut c0: u32 = 0x98badcfe;
     let mut d0: u32 = 0x10325476;
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut m = [0u32; 16];
         for (i, w) in m.iter_mut().enumerate() {
             *w = u32::from_le_bytes([
@@ -2295,11 +2336,10 @@ fn xml_escape(input: &str) -> String {
 
 fn extract_cookie_param(jnlp_cookie: &str, key: &str) -> String {
     for pair in jnlp_cookie.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == key {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key {
                 return decode(v).map(|c| c.into_owned()).unwrap_or_else(|_| v.to_string());
             }
-        }
     }
     String::new()
 }
@@ -2423,15 +2463,14 @@ pub fn submit_hip_report_if_needed(
             .send()
         {
             let text = resp.text().unwrap_or_default();
-            if let Ok(doc) = Document::parse(&text) {
-                if let Some(flag) = find_descendant_text_ci(&doc, "hip-report-needed") {
+            if let Ok(doc) = Document::parse(&text)
+                && let Some(flag) = find_descendant_text_ci(&doc, "hip-report-needed") {
                     if flag.eq_ignore_ascii_case("yes") {
                         need_submit = true;
                     } else if flag.eq_ignore_ascii_case("no") && !force_submit {
                         return Ok(None);
                     }
                 }
-            }
         }
     }
 
@@ -2582,22 +2621,18 @@ pub fn check_github_latest_release(
         }
 
         // Fall back to official SHA256SUMS.txt manifest published alongside release assets
-        if asset_sha256.is_none() {
-            if let (Some(target_name), Some(sums_url)) = (
+        if asset_sha256.is_none()
+            && let (Some(target_name), Some(sums_url)) = (
                 asset_name.as_deref(),
                 pick(&|n| n.eq_ignore_ascii_case("SHA256SUMS.txt"))
                     .and_then(|a| a.get("browser_download_url"))
                     .and_then(|v| v.as_str()),
-            ) {
-                if let Ok(sums_resp) = client.get(sums_url).send() {
-                    if sums_resp.status().is_success() {
-                        if let Ok(sums_text) = sums_resp.text() {
+            )
+                && let Ok(sums_resp) = client.get(sums_url).send()
+                    && sums_resp.status().is_success()
+                        && let Ok(sums_text) = sums_resp.text() {
                             asset_sha256 = parse_sha256sums_for_asset(&sums_text, target_name);
                         }
-                    }
-                }
-            }
-        }
     }
 
     Ok(crate::models::UpdateCheckResult {
@@ -3063,5 +3098,23 @@ thisForm.inputStr.value = "5ef64e83000119ed";"#;
 
         assert!(build_pinned_rustls_config("pin-sha256:AAAA").is_ok());
         assert!(build_pinned_rustls_config("").is_err());
+
+        // Same-origin HTTPS form action resolution (prevents http:// downgrade & cross-origin OTP theft)
+        assert_eq!(
+            resolve_same_origin_https_action("https://vpn.example.com", "/my.policy").unwrap(),
+            "https://vpn.example.com/my.policy"
+        );
+        assert_eq!(
+            resolve_same_origin_https_action(
+                "https://vpn.example.com:443",
+                "https://vpn.example.com/dana-na/auth/login.cgi"
+            )
+            .unwrap(),
+            "https://vpn.example.com/dana-na/auth/login.cgi"
+        );
+        assert!(resolve_same_origin_https_action("https://vpn.example.com", "http://vpn.example.com/login").is_err());
+        assert!(resolve_same_origin_https_action("https://vpn.example.com", "https://evil.example.net/steal").is_err());
+        assert!(resolve_same_origin_https_action("https://vpn.example.com", "//evil.example.net/steal").is_err());
+        assert!(resolve_same_origin_https_action("https://vpn.example.com", "/ok\r\nEvil: 1").is_err());
     }
 }

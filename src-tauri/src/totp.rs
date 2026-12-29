@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
+use zeroize::Zeroize;
 
 type HmacSha1 = Hmac<Sha1>;
 
@@ -49,9 +50,11 @@ pub fn normalize_totp_secret(raw: &str) -> Result<String, String> {
     if cleaned.len() < 8 {
         return Err("TOTP Base32 secret is too short (minimum 8 characters).".to_string());
     }
-    // Validate Base32 decoding right away
-    let decoded = decode_base32(&cleaned)?;
-    if decoded.is_empty() {
+    // Validate Base32 decoding right away and zeroize temporary decoded bytes
+    let mut decoded = decode_base32(&cleaned)?;
+    let is_empty = decoded.is_empty();
+    decoded.zeroize();
+    if is_empty {
         return Err("Invalid Base32 TOTP secret.".to_string());
     }
     Ok(cleaned)
@@ -84,11 +87,14 @@ pub fn decode_base32(input: &str) -> Result<Vec<u8>, String> {
 
 /// Generates a 6-digit RFC 6238 TOTP code (HMAC-SHA1, 30s step) for the given Unix timestamp.
 pub fn generate_totp_at(secret_raw: &str, unix_secs: u64) -> Result<String, String> {
-    let normalized = normalize_totp_secret(secret_raw)?;
-    let key = decode_base32(&normalized)?;
+    let mut normalized = normalize_totp_secret(secret_raw)?;
+    let key_res = decode_base32(&normalized);
+    normalized.zeroize();
+    let mut key = key_res?;
     let counter = unix_secs / 30;
-    let mut mac = HmacSha1::new_from_slice(&key)
-        .map_err(|_| "Failed to initialize HMAC-SHA1 for TOTP.".to_string())?;
+    let mac_res = HmacSha1::new_from_slice(&key);
+    key.zeroize();
+    let mut mac = mac_res.map_err(|_| "Failed to initialize HMAC-SHA1 for TOTP.".to_string())?;
     mac.update(&counter.to_be_bytes());
     let digest = mac.finalize().into_bytes();
 

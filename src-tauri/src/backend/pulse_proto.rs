@@ -64,14 +64,13 @@ pub struct PulseTunnelConfig {
 /// Extracts `DSID=<token>` from HTTP `Set-Cookie` headers.
 pub fn extract_dsid_from_cookies(set_cookies: &[String]) -> Option<String> {
     for raw in set_cookies {
-        if let Some(cap) = DSID_COOKIE_RE.captures(raw) {
-            if let Some(val) = cap.get(1) {
+        if let Some(cap) = DSID_COOKIE_RE.captures(raw)
+            && let Some(val) = cap.get(1) {
                 let s = val.as_str().trim();
                 if !s.is_empty() && !s.eq_ignore_ascii_case("deleted") {
                     return Some(s.to_string());
                 }
             }
-        }
     }
     None
 }
@@ -169,14 +168,13 @@ pub fn parse_pulse_login_response(
         };
     }
 
-    if let Some(cap) = ERR_MSG_RE.captures(body) {
-        if let Some(msg) = cap.get(1) {
+    if let Some(cap) = ERR_MSG_RE.captures(body)
+        && let Some(msg) = cap.get(1) {
             let clean = msg.as_str().trim();
             if !clean.is_empty() {
                 return PulseLoginOutcome::Error(format!("Pulse login failed: {clean}"));
             }
         }
-    }
 
     if status >= 400 {
         return PulseLoginOutcome::Error(format!("Pulse authentication failed (HTTP {status})."));
@@ -204,7 +202,7 @@ pub fn decode_ift_header(hdr: &[u8; 16]) -> Option<(u32, u32, usize, u32)> {
     let msg_type = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
     let total_len = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
     let seq_id = u32::from_be_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
-    if total_len < 16 || total_len > 65536 {
+    if !(16..=65536).contains(&total_len) {
         return None;
     }
     Some((vendor_id, msg_type, total_len - 16, seq_id))
@@ -242,11 +240,10 @@ pub fn parse_pulse_config_payload(payload: &[u8]) -> PulseTunnelConfig {
                 }
             }
             "mtu" | "internal_ip4_mtu" => {
-                if let Ok(m) = val.parse::<u32>() {
-                    if (576..=1500).contains(&m) {
+                if let Ok(m) = val.parse::<u32>()
+                    && (576..=1500).contains(&m) {
                         cfg.mtu = m;
                     }
-                }
             }
             "dns" | "dns_server" | "internal_ip4_dns" => {
                 for tok in val.split([',', ' ', ';']) {
@@ -258,20 +255,18 @@ pub fn parse_pulse_config_payload(payload: &[u8]) -> PulseTunnelConfig {
             }
             "split_include" | "include" | "route" => {
                 for tok in val.split([',', ' ', ';']) {
-                    if let Some(cidr) = normalize_route_token(tok) {
-                        if !cfg.include_routes.contains(&cidr) {
+                    if let Some(cidr) = normalize_route_token(tok)
+                        && !cfg.include_routes.contains(&cidr) {
                             cfg.include_routes.push(cidr);
                         }
-                    }
                 }
             }
             "split_exclude" | "exclude" => {
                 for tok in val.split([',', ' ', ';']) {
-                    if let Some(cidr) = normalize_route_token(tok) {
-                        if !cfg.exclude_routes.contains(&cidr) {
+                    if let Some(cidr) = normalize_route_token(tok)
+                        && !cfg.exclude_routes.contains(&cidr) {
                             cfg.exclude_routes.push(cidr);
                         }
-                    }
                 }
             }
             _ => {}

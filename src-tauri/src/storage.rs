@@ -52,8 +52,8 @@ impl StorageManager {
 
     pub fn load_store(&self) -> PersistedStore {
         let path = self.config_file_path();
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(mut parsed) = serde_json::from_str::<PersistedStore>(&raw) {
+        if let Ok(raw) = fs::read_to_string(&path)
+            && let Ok(mut parsed) = serde_json::from_str::<PersistedStore>(&raw) {
                 let mut needs_save = false;
                 if parsed.settings.openconnect_path.trim().is_empty()
                     || !std::path::Path::new(&parsed.settings.openconnect_path).is_file()
@@ -81,7 +81,6 @@ impl StorageManager {
                 }
                 return parsed;
             }
-        }
 
         // Clean first-run empty profile list; users add their own VPN servers via the UI.
         let mut store = PersistedStore {
@@ -282,23 +281,20 @@ impl StorageManager {
         };
 
         let mut has_saved_password = false;
-        if let Some(pw) = self.get_password(profile_id) {
-            if self.set_password(&new_id, &pw).is_ok() {
+        if let Some(pw) = self.get_password(profile_id)
+            && self.set_password(&new_id, &pw).is_ok() {
                 has_saved_password = true;
             }
-        }
         let mut has_totp_secret = false;
-        if let Some(totp) = self.get_totp_secret(profile_id) {
-            if self.set_totp_secret(&new_id, &totp).is_ok() {
+        if let Some(totp) = self.get_totp_secret(profile_id)
+            && self.set_totp_secret(&new_id, &totp).is_ok() {
                 has_totp_secret = true;
             }
-        }
         let mut has_client_cert_password = false;
-        if let Some(cpw) = self.get_client_cert_password(profile_id) {
-            if self.set_client_cert_password(&new_id, &cpw).is_ok() {
+        if let Some(cpw) = self.get_client_cert_password(profile_id)
+            && self.set_client_cert_password(&new_id, &cpw).is_ok() {
                 has_client_cert_password = true;
             }
-        }
 
         let cloned = VpnProfile {
             id: new_id.clone(),
@@ -358,10 +354,12 @@ impl StorageManager {
         let preserved_lang = store.settings.language.clone();
         let preserved_host_id = store.settings.host_id.clone();
 
-        let mut fresh = AppSettings::default();
-        fresh.client_cert_enabled = preserved_cert_enabled;
-        fresh.client_cert_path = preserved_cert_path;
-        fresh.language = preserved_lang;
+        let mut fresh = AppSettings {
+            client_cert_enabled: preserved_cert_enabled,
+            client_cert_path: preserved_cert_path,
+            language: preserved_lang,
+            ..AppSettings::default()
+        };
         if !preserved_host_id.trim().is_empty() {
             fresh.host_id = preserved_host_id;
         }
@@ -700,13 +698,12 @@ impl StorageManager {
             let _ = fs::create_dir_all(parent);
             harden_dir_permissions(parent);
         }
-        if let Ok(meta) = fs::metadata(&log_path) {
-            if meta.len() >= MAX_LOG_BYTES {
+        if let Ok(meta) = fs::metadata(&log_path)
+            && meta.len() >= MAX_LOG_BYTES {
                 let rotated = log_path.with_extension("log.1");
                 let _ = fs::rename(&log_path, &rotated);
                 harden_file_permissions(&rotated);
             }
-        }
         let clean = crate::diagnostics::scrub_sensitive_line(message);
         if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&log_path) {
             harden_file_permissions(&log_path);
