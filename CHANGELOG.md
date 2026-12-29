@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.9.0 (2026-12-29) — Self-Contained Embedded OpenConnect Runtime for Windows x64
+
+### Added
+- **Zero-Setup Embedded OpenConnect Runtime (`embedded_openconnect.rs`, `src-tauri/embedded/openconnect-win64.gpoc`):** Bundled a self-contained, SHA-256-verified Windows x64 OpenConnect runtime (`openconnect.exe` v9.12-222, GnuTLS 3.8.6, WireGuard-signed `wintun.dll`, `vpnc-script-win.js`, and all 16 runtime DLLs; 4.11 MB compressed) directly into the Windows build. Fresh and offline/restricted-network PCs (where `infradead.org` or Chocolatey is blocked) now work immediately out of the box across MSI, NSIS `.exe`, and Portable `.zip` distributions without leaving extra bytes in macOS, Linux, or Android builds.
+- **Automatic Self-Healing Extraction & Offline Setup Button (`models.rs`, `commands.rs`, `App.tsx`):** Extracts and verifies the built-in runtime automatically on startup (preferring `<exe_dir>\runtime\openconnect-v9.12-222-win64\` for Program Files / AppLocker compatibility and portable deployments, with `%LOCALAPPDATA%\GPClientOpen\runtime\...` fallback), honors any explicit custom OpenConnect path configured by the user, annotates the built-in engine as `(Built-in)` in *Diagnostics*, and replaces the blocked `infradead.org` browser redirect with instant offline runtime extraction/repair.
+- **Explicit Sibling `vpnc-script-win.js` Enforcement (`openconnect.rs`):** Always passes `--script` pointing to the bundled sibling `vpnc-script-win.js` (or `gpclient_vpnc_wrapper.js` when custom routes/DNS are active) on Windows so zero-setup machines never fail looking for a hardcoded `C:\Program Files\OpenConnect\vpnc-script-win.js`.
+
 ## v1.8.5 (2026-12-28) — Windows Post-Connect Split-DNS Resolver & Dynamic Split-Include Routes
 
 ### Fixed
