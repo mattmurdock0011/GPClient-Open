@@ -1135,10 +1135,14 @@ mod tests {
     fn openconnect_candidate_discovery_prioritizes_explicit_and_standard_installs() {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
+            #[cfg(windows)]
             assert!(is_valid_openconnect_filename(r"C:\Program Files\OpenConnect\openconnect.exe"));
+            #[cfg(not(windows))]
+            assert!(is_valid_openconnect_filename("/usr/bin/openconnect"));
             assert!(!is_valid_openconnect_filename(r"C:\Windows\System32\cmd.exe"));
             assert!(!is_valid_openconnect_filename("/bin/sh"));
             assert!(probe_openconnect_binary(r"C:\Windows\System32\cmd.exe").is_none());
+            assert!(probe_openconnect_binary("/bin/sh").is_none());
 
             let bare_cands = collect_openconnect_candidates(Some("openconnect.exe"));
             assert!(!bare_cands.is_empty());
