@@ -43,7 +43,7 @@ const tauriConfPath = path.join(root, "src-tauri", "tauri.conf.json");
 const plistDest = path.join(extDest, "Info.plist");
 if (fs.existsSync(tauriConfPath) && fs.existsSync(plistDest)) {
   const conf = JSON.parse(fs.readFileSync(tauriConfPath, "utf8"));
-  const ver = String(conf.version || "1.9.9");
+  const ver = String(conf.version || "1.9.10");
   const parts = ver.split(".").map((n) => Number.parseInt(n, 10) || 0);
   const buildCode = String((parts[0] || 0) * 10000 + (parts[1] || 0) * 100 + (parts[2] || 0));
   let plist = fs.readFileSync(plistDest, "utf8");
