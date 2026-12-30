@@ -101,9 +101,11 @@ jobs:
           } > release_notes.md
 
           RELEASE_ID=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" \
-            --jq '.[] | "\(.tag_name)\t\(.id)"' | awk -F'\t' -v t="$TAG" '$1 == t { print $2; exit }' || true)
+            --jq '.[] | "\(.tag_name)\t\(.draft)\t\(.name)\t\(.id)"' \
+            | awk -F'\t' -v t="$TAG" -v n="GPClient Open $TAG" '$1 == t || ($2 == "true" && $3 == n) { print $4; exit }' || true)
           if [ -n "$RELEASE_ID" ]; then
             gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+              -f tag_name="${TAG}" \
               -f name="GPClient Open ${TAG}" \
               -F body=@release_notes.md >/dev/null
           else
@@ -210,10 +212,20 @@ jobs:
           Copy-Item "src-tauri/embedded/THIRD_PARTY_LICENSES.txt" "$stage/THIRD_PARTY_LICENSES.txt"
           $zipName = "GPClient-Open_${ver}_windows-x64-portable.zip"
           Compress-Archive -Path "$stage/*" -DestinationPath $zipName -Force
-          gh release upload $env:TAG $zipName --clobber
-          if ($LASTEXITCODE -ne 0) {
-            throw "gh release upload failed with exit code $LASTEXITCODE"
+          $headers = @{
+            Authorization = "Bearer $($env:GH_TOKEN)"
+            Accept = "application/vnd.github+json"
           }
+          $relUrl = "https://api.github.com/repos/$($env:GITHUB_REPOSITORY)/releases/$($env:RELEASE_ID)"
+          $rel = Invoke-RestMethod -Uri $relUrl -Headers $headers
+          foreach ($asset in $rel.assets) {
+            if ($asset.name -eq $zipName) {
+              Invoke-RestMethod -Method Delete -Uri "https://api.github.com/repos/$($env:GITHUB_REPOSITORY)/releases/assets/$($asset.id)" -Headers $headers | Out-Null
+            }
+          }
+          $uploadBase = ($rel.upload_url -replace '\{\?name,label\}$', '')
+          $uploadUri = "${uploadBase}?name=$([Uri]::EscapeDataString($zipName))"
+          Invoke-RestMethod -Method Post -Uri $uploadUri -Headers $headers -ContentType "application/zip" -InFile $zipName | Out-Null
           Write-Host "Uploaded ${zipName}"
 
   android-build:
@@ -311,6 +323,7 @@ jobs:
       - name: Upload Android APK to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
           TAG: ${{ needs.create-release.outputs.tag }}
         run: |
           set -euo pipefail
@@ -323,7 +336,18 @@ jobs:
           fi
           OUT="GPClient-Open_${VER}_android-arm.apk"
           cp "$SRC" "$OUT"
-          gh release upload "$TAG" "$OUT" --clobber
+          EXISTING_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets" \
+            --jq ".[] | select(.name == \"${OUT}\") | .id" | head -n 1 || true)
+          if [ -n "$EXISTING_ID" ]; then
+            gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${EXISTING_ID}" >/dev/null || true
+          fi
+          UPLOAD_URL=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --jq '.upload_url' | sed 's/{?name,label}//')
+          curl -fsSL -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Content-Type: application/vnd.android.package-archive" \
+            --data-binary @"$OUT" \
+            "${UPLOAD_URL}?name=${OUT}" >/dev/null
+          echo "Uploaded ${OUT}"
 
       - name: Clean up Android signing material
         if: always()
@@ -343,6 +367,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
+          TAG: ${{ needs.create-release.outputs.tag }}
         run: |
           set -euo pipefail
           ASSETS_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets")
@@ -384,6 +409,7 @@ jobs:
             "${UPLOAD_URL}?name=SHA256SUMS.txt" >/dev/null
 
           gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+            -f tag_name="${TAG}" \
             -F draft=false \
             -f make_latest=legacy >/dev/null
           echo "Release ${RELEASE_ID} published with SHA256SUMS.txt."
