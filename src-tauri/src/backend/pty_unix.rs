@@ -9,6 +9,40 @@ use std::time::{Duration, Instant};
 
 use zeroize::Zeroize;
 
+/// Decodes all complete UTF-8 sequences from `carry`, retaining any incomplete
+/// multi-byte UTF-8 sequence at the end of the buffer for the next `read()` chunk.
+fn drain_valid_utf8(carry: &mut Vec<u8>) -> String {
+    let mut out = String::new();
+    let mut idx = 0usize;
+    while idx < carry.len() {
+        match std::str::from_utf8(&carry[idx..]) {
+            Ok(valid) => {
+                out.push_str(valid);
+                idx = carry.len();
+                break;
+            }
+            Err(e) => {
+                let valid_len = e.valid_up_to();
+                if valid_len > 0 {
+                    out.push_str(
+                        std::str::from_utf8(&carry[idx..idx + valid_len]).unwrap_or_default(),
+                    );
+                    idx += valid_len;
+                }
+                if let Some(err_len) = e.error_len() {
+                    out.push('\u{FFFD}');
+                    idx += err_len;
+                } else {
+                    // Incomplete multi-byte UTF-8 sequence at end of chunk; keep for next read.
+                    break;
+                }
+            }
+        }
+    }
+    carry.drain(..idx);
+    out
+}
+
 /// Cross-platform macOS / Linux OpenConnect process wrapper.
 pub struct UnixPtyProcess {
     child: Mutex<Option<Child>>,
@@ -72,11 +106,19 @@ impl UnixPtyProcess {
             let cb = on_chunk.clone();
             thread::spawn(move || {
                 let mut buf = [0u8; 4096];
+                let mut carry: Vec<u8> = Vec::new();
                 while let Ok(n) = out.read(&mut buf) {
                     if n == 0 {
                         break;
                     }
-                    cb(String::from_utf8_lossy(&buf[..n]).to_string());
+                    carry.extend_from_slice(&buf[..n]);
+                    let chunk = drain_valid_utf8(&mut carry);
+                    if !chunk.is_empty() {
+                        cb(chunk);
+                    }
+                }
+                if !carry.is_empty() {
+                    cb(String::from_utf8_lossy(&carry).to_string());
                 }
             })
         });
@@ -85,11 +127,19 @@ impl UnixPtyProcess {
             let cb = on_chunk;
             thread::spawn(move || {
                 let mut buf = [0u8; 4096];
+                let mut carry: Vec<u8> = Vec::new();
                 while let Ok(n) = err.read(&mut buf) {
                     if n == 0 {
                         break;
                     }
-                    cb(String::from_utf8_lossy(&buf[..n]).to_string());
+                    carry.extend_from_slice(&buf[..n]);
+                    let chunk = drain_valid_utf8(&mut carry);
+                    if !chunk.is_empty() {
+                        cb(chunk);
+                    }
+                }
+                if !carry.is_empty() {
+                    cb(String::from_utf8_lossy(&carry).to_string());
                 }
             })
         });

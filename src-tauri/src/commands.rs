@@ -855,13 +855,16 @@ pub async fn download_and_launch_update(
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         .collect();
     let lower_name = safe_name.to_ascii_lowercase();
-    let allowed_ext = lower_name.ends_with(".exe")
-        || lower_name.ends_with(".msi")
-        || lower_name.ends_with(".dmg")
-        || lower_name.ends_with(".appimage")
+    #[cfg(target_os = "windows")]
+    let allowed_ext = lower_name.ends_with(".exe") || lower_name.ends_with(".msi");
+    #[cfg(target_os = "macos")]
+    let allowed_ext = lower_name.ends_with(".dmg");
+    #[cfg(target_os = "android")]
+    let allowed_ext = lower_name.ends_with(".apk");
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "android")))]
+    let allowed_ext = lower_name.ends_with(".appimage")
         || lower_name.ends_with(".deb")
-        || lower_name.ends_with(".rpm")
-        || lower_name.ends_with(".apk");
+        || lower_name.ends_with(".rpm");
     if safe_name.is_empty()
         || safe_name.contains("..")
         || !allowed_ext
@@ -1013,7 +1016,7 @@ pub async fn download_and_launch_update(
                 .checked_div(total)
                 .unwrap_or(0)
                 .min(100) as u8;
-            if pct != last_pct && (pct == 100 || pct % 4 == 0) {
+            if pct != last_pct && (pct == 100 || pct.is_multiple_of(4)) {
                 last_pct = pct;
                 let _ = app.emit(
                     "vpn://update-progress",

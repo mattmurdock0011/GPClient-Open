@@ -210,8 +210,13 @@ pub fn decode_ift_header(hdr: &[u8; 16]) -> Option<(u32, u32, usize, u32)> {
 
 /// Builds the initial IF-T/TLS `DSID` authentication packet sent after HTTP `Upgrade: IF-T/TLS 1.0`.
 pub fn build_pulse_dsid_auth_frame(dsid: &str, seq_id: u32) -> Vec<u8> {
-    let body = format!("clientHostname=GPClientOpen\ncookie=DSID={dsid}\n");
-    encode_ift_frame(IFT_VENDOR_JUNIPER, IFT_TYPE_CLIENT_AUTH_RESP, seq_id, body.as_bytes())
+    use zeroize::Zeroize;
+    let mut clean_dsid = crate::backend::gp_auth::sanitize_http_header_token(dsid);
+    let mut body = format!("clientHostname=GPClientOpen\ncookie=DSID={clean_dsid}\n");
+    clean_dsid.zeroize();
+    let frame = encode_ift_frame(IFT_VENDOR_JUNIPER, IFT_TYPE_CLIENT_AUTH_RESP, seq_id, body.as_bytes());
+    body.zeroize();
+    frame
 }
 
 /// Parses Pulse IF-T configuration payload (supports both ASCII `key=value` AVPs and Juniper binary IPv4 TLVs).
@@ -346,7 +351,9 @@ fn normalize_route_token(raw: &str) -> Option<String> {
     } else {
         return None;
     };
-    Some(format!("{ip}/{prefix}"))
+    let mask_bits = if prefix == 0 { 0u32 } else { !0u32 << (32 - prefix) };
+    let net = Ipv4Addr::from(u32::from(ip) & mask_bits);
+    Some(format!("{net}/{prefix}"))
 }
 
 #[cfg(test)]
@@ -386,7 +393,7 @@ mod tests {
 
     #[test]
     fn round_trips_pulse_ift_tls_frame_and_parses_config_avps() {
-        let payload = b"ip=10.77.12.45\nmtu=1360\ndns=10.77.0.53, 1.1.1.1\nsplit_include=10.77.0.0/16,172.20.0.0/255.255.0.0\nsplit_exclude=192.168.1.0/24\n";
+        let payload = b"ip=10.77.12.45\nmtu=1360\ndns=10.77.0.53, 1.1.1.1\nsplit_include=10.77.5.9/16,172.20.4.2/255.255.0.0\nsplit_exclude=192.168.1.88/24\n";
         let frame = encode_ift_frame(IFT_VENDOR_JUNIPER, IFT_TYPE_CONFIG, 7, payload);
         let hdr: [u8; 16] = frame[..16].try_into().unwrap();
         let (vendor, mtype, plen, seq) = decode_ift_header(&hdr).unwrap();
@@ -401,5 +408,11 @@ mod tests {
         assert_eq!(cfg.dns_servers, vec!["10.77.0.53", "1.1.1.1"]);
         assert_eq!(cfg.include_routes, vec!["10.77.0.0/16", "172.20.0.0/16"]);
         assert_eq!(cfg.exclude_routes, vec!["192.168.1.0/24"]);
+
+        // DSID auth frame must sanitize CR/LF injection characters
+        let auth_frame = build_pulse_dsid_auth_frame("tok\r\nevil=1", 1);
+        let auth_body = std::str::from_utf8(&auth_frame[16..]).unwrap();
+        assert!(auth_body.contains("cookie=DSID=tokevil=1\n"));
+        assert!(!auth_body.contains('\r'));
     }
 }

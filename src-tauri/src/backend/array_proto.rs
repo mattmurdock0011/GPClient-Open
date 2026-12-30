@@ -298,7 +298,9 @@ fn normalize_route(raw: &str) -> Option<String> {
     } else {
         return None;
     };
-    Some(format!("{ip}/{prefix}"))
+    let mask_bits = if prefix == 0 { 0u32 } else { !0u32 << (32 - prefix) };
+    let net = Ipv4Addr::from(u32::from(ip) & mask_bits);
+    Some(format!("{net}/{prefix}"))
 }
 
 /// Builds the Array Networks TLS tunnel HTTP handshake request (`GET /vpntunnel`).
@@ -325,6 +327,9 @@ Connection: Keep-Alive\r\n\r\n"
 /// Encodes an Array Networks framed TLS tunnel packet:
 /// `[flags: u16 BE][payload_len: u16 BE][payload...]`
 pub fn encode_array_frame(flags: u16, payload: &[u8]) -> Vec<u8> {
+    if payload.len() > u16::MAX as usize {
+        return Vec::new();
+    }
     let len = payload.len() as u16;
     let mut out = Vec::with_capacity(4 + payload.len());
     out.extend_from_slice(&flags.to_be_bytes());
@@ -378,8 +383,8 @@ assign_ip=10.88.14.22\n\
 netmask=255.255.255.0\n\
 mtu=1364\n\
 dns=10.88.0.53, 8.8.8.8\n\
-split_include=10.88.0.0/16, 172.22.0.0 255.255.0.0\n\
-split_exclude=192.168.0.0/24\n\
+split_include=10.88.5.7/16, 172.22.9.3 255.255.0.0\n\
+split_exclude=192.168.0.99/24\n\
 tunnel_path=/vpntunnel\n";
         let cfg = parse_array_addrcfg(cfg_text).unwrap();
         assert_eq!(cfg.ip_address, "10.88.14.22");

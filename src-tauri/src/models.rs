@@ -826,7 +826,7 @@ pub fn windows_is_elevated() -> bool {
 }
 
 #[cfg(windows)]
-fn is_sid_admin_or_system(sid: windows_sys::Win32::Security::PSID) -> bool {
+fn is_sid_privileged_writer(sid: windows_sys::Win32::Security::PSID) -> bool {
     use windows_sys::Win32::Security::{
         CreateWellKnownSid, EqualSid, WinBuiltinAdministratorsSid, WinLocalSystemSid,
     };
@@ -842,38 +842,62 @@ fn is_sid_admin_or_system(sid: windows_sys::Win32::Security::PSID) -> bool {
             return true;
         }
     }
-    false
+    // Also allow NT SERVICE\TrustedInstaller (S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464),
+    // which holds inherited Full Control on `C:\Program Files` and owns `C:\Windows\System32`.
+    const fn build_trusted_installer_sid() -> [u8; 32] {
+        let s0 = 80u32.to_le_bytes();
+        let s1 = 956_008_885u32.to_le_bytes();
+        let s2 = 3_418_522_649u32.to_le_bytes();
+        let s3 = 1_831_038_044u32.to_le_bytes();
+        let s4 = 1_853_292_631u32.to_le_bytes();
+        let s5 = 2_271_478_464u32.to_le_bytes();
+        [
+            0x01, 0x06, // Revision = 1, SubAuthorityCount = 6
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x05, // NT Authority (5)
+            s0[0], s0[1], s0[2], s0[3],
+            s1[0], s1[1], s1[2], s1[3],
+            s2[0], s2[1], s2[2], s2[3],
+            s3[0], s3[1], s3[2], s3[3],
+            s4[0], s4[1], s4[2], s4[3],
+            s5[0], s5[1], s5[2], s5[3],
+        ]
+    }
+    const TRUSTED_INSTALLER_SID: [u8; 32] = build_trusted_installer_sid();
+    unsafe { EqualSid(sid, TRUSTED_INSTALLER_SID.as_ptr() as *mut core::ffi::c_void) != 0 }
 }
 
 #[cfg(windows)]
-fn is_sid_unprivileged_group(sid: windows_sys::Win32::Security::PSID) -> bool {
-    use windows_sys::Win32::Security::{
-        CreateWellKnownSid, EqualSid, WinAuthenticatedUserSid, WinBuiltinUsersSid,
-        WinInteractiveSid, WinWorldSid,
-    };
-    if sid.is_null() {
-        return false;
+fn is_windows_reparse_point(path: &std::path::Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        }
+        Err(_) => true,
     }
-    for wk in [
-        WinWorldSid,
-        WinAuthenticatedUserSid,
-        WinBuiltinUsersSid,
-        WinInteractiveSid,
-    ] {
-        let mut buf = [0u8; 68];
-        let mut len = buf.len() as u32;
-        if unsafe { CreateWellKnownSid(wk, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut len) } != 0
-            && unsafe { EqualSid(sid, buf.as_mut_ptr().cast()) } != 0
-        {
+}
+
+#[cfg(windows)]
+fn has_reparse_point_in_ancestors(path: &std::path::Path) -> bool {
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        // Stop before checking drive root (`C:\`) itself.
+        if p.parent().is_none() {
+            break;
+        }
+        if is_windows_reparse_point(p) {
             return true;
         }
+        cur = p.parent();
     }
     false
 }
 
-/// Verifies on Windows that `path` (and its parent directory when `path` is a file) is NOT a
-/// symlink/reparse point, is owned by `SYSTEM` or `Administrators`, and grants no write/delete/ACL
-/// modification rights to `Users`, `Authenticated Users`, `Interactive`, or `Everyone`.
+/// Verifies on Windows that `path` has no symlink/junction/reparse-point in itself or any ancestor,
+/// is owned strictly by `SYSTEM`, `Administrators`, or `TrustedInstaller`, and has an explicit DACL
+/// where NO other principal (including explicit user SIDs such as `%LOCALAPPDATA%` owners, `Users`,
+/// `Authenticated Users`, `Power Users`, or `Everyone`) is granted any write/delete/ACL-modify rights.
 #[cfg(windows)]
 fn check_single_windows_path_admin_protected(path: &std::path::Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
@@ -896,10 +920,7 @@ fn check_single_windows_path_admin_protected(path: &std::path::Path) -> bool {
         | 0x0000_0040 // FILE_DELETE_CHILD
         | 0x0000_0100; // FILE_WRITE_ATTRIBUTES
 
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() {
+    if has_reparse_point_in_ancestors(path) {
         return false;
     }
 
@@ -925,7 +946,7 @@ fn check_single_windows_path_admin_protected(path: &std::path::Path) -> bool {
         return false;
     }
 
-    let mut protected = is_sid_admin_or_system(owner_sid);
+    let mut protected = is_sid_privileged_writer(owner_sid);
     if protected {
         let mut dacl_present = 0i32;
         let mut dacl: *mut ACL = std::ptr::null_mut();
@@ -953,7 +974,8 @@ fn check_single_windows_path_admin_protected(path: &std::path::Path) -> bool {
                     if (header.AceFlags & INHERIT_ONLY_ACE) != 0 {
                         continue;
                     }
-                    if (ace.Mask & WRITE_OR_MODIFY_MASK) != 0 && is_sid_unprivileged_group(sid_ptr) {
+                    // Strict allowlist: ONLY SYSTEM, Administrators, or TrustedInstaller may hold write rights.
+                    if (ace.Mask & WRITE_OR_MODIFY_MASK) != 0 && !is_sid_privileged_writer(sid_ptr) {
                         protected = false;
                         break;
                     }
@@ -979,9 +1001,42 @@ pub fn windows_is_admin_protected_path(path: &std::path::Path) -> bool {
     true
 }
 
+#[cfg(windows)]
+fn is_windows_path_owned_by_privileged(path: &std::path::Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut owner_sid: PSID = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner_sid,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if status != 0 || sd.is_null() {
+        if !sd.is_null() {
+            unsafe { LocalFree(sd.cast()) };
+        }
+        return false;
+    }
+    let ok = is_sid_privileged_writer(owner_sid);
+    unsafe { LocalFree(sd.cast()) };
+    ok
+}
+
 /// Ensures a protected directory under `C:\ProgramData\GPClientOpen\<subdir>` accessible only
-/// to `SYSTEM` and `Administrators` (used for elevated helper scripts & update installers to
-/// eliminate `%LOCALAPPDATA%` Medium->High integrity TOCTOU tampering).
+/// to `SYSTEM` and `Administrators` (used for elevated helper scripts, runtime & update installers
+/// to eliminate `%LOCALAPPDATA%` Medium->High integrity TOCTOU tampering).
 #[cfg(windows)]
 pub fn windows_secure_admin_dir(subdir: &str) -> Result<std::path::PathBuf, String> {
     use std::os::windows::ffi::OsStrExt;
@@ -1013,14 +1068,38 @@ pub fn windows_secure_admin_dir(subdir: &str) -> Result<std::path::PathBuf, Stri
         .collect();
 
     for dir in [&root, &target] {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| format!("Failed to create secure directory {}: {e}", dir.display()))?;
-        if let Ok(meta) = std::fs::symlink_metadata(dir)
-            && meta.file_type().is_symlink()
-        {
-            return Err(format!("Refusing to use symlinked directory {}", dir.display()));
+        // Before creating or modifying ACLs, reject pre-existing attacker-owned or reparse-point paths.
+        if let Ok(existing_meta) = std::fs::symlink_metadata(dir) {
+            if is_windows_reparse_point(dir) || !existing_meta.is_dir() {
+                return Err(format!(
+                    "Refusing to use symlinked or non-directory path {}",
+                    dir.display()
+                ));
+            }
+            if !is_windows_path_owned_by_privileged(dir) {
+                return Err(format!(
+                    "Refusing to use pre-existing non-admin-owned directory {}",
+                    dir.display()
+                ));
+            }
+        } else {
+            std::fs::create_dir(dir)
+                .or_else(|e| {
+                    if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        Ok(())
+                    } else {
+                        Err(e)
+                    }
+                })
+                .map_err(|e| format!("Failed to create secure directory {}: {e}", dir.display()))?;
+            if is_windows_reparse_point(dir) || !is_windows_path_owned_by_privileged(dir) {
+                return Err(format!(
+                    "Directory {} failed post-create admin ownership verification.",
+                    dir.display()
+                ));
+            }
         }
-        // Check existing ownership before touching ACLs so an attacker-owned pre-created dir is rejected.
+
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         let mut sd_size = 0u32;
         if unsafe {
@@ -1633,6 +1712,16 @@ mod tests {
                     assert!(std::path::Path::new(&found_path).is_file());
                     assert!(ver.to_ascii_lowercase().contains("openconnect"));
                 }
+
+                // Strict allowlist ACL check: System32 and Program Files\OpenConnect must pass;
+                // user-writable temp_dir must fail (proving explicit per-user SID ACEs are rejected).
+                assert!(windows_is_admin_protected_path(&windows_system32_exe("cmd.exe")));
+                if std::path::Path::new(r"C:\Program Files\OpenConnect\openconnect.exe").is_file() {
+                    assert!(windows_is_admin_protected_path(std::path::Path::new(
+                        r"C:\Program Files\OpenConnect\openconnect.exe"
+                    )));
+                }
+                assert!(!windows_is_admin_protected_path(&std::env::temp_dir()));
             }
         }
     }

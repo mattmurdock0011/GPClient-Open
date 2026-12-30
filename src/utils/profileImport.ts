@@ -71,9 +71,18 @@ function cleanServerHost(raw: string): string {
 }
 
 function friendlyNameFromHost(host: string): string {
-  const clean = cleanServerHost(host).split(":")[0];
+  const cleanedHost = cleanServerHost(host);
+  let clean: string;
+  if (cleanedHost.startsWith("[")) {
+    const end = cleanedHost.indexOf("]");
+    clean = end > 1 ? cleanedHost.slice(1, end) : cleanedHost;
+  } else if (cleanedHost.split(":").length > 2) {
+    clean = cleanedHost;
+  } else {
+    clean = cleanedHost.split(":")[0];
+  }
   const first = clean.split(".")[0] || clean;
-  return first.length > 2
+  return first.length > 2 && !clean.includes(":")
     ? `${first[0].toUpperCase()}${first.slice(1)} VPN`
     : clean || "Imported VPN";
 }
@@ -206,7 +215,7 @@ export function parseCiscoAnyConnectXml(xmlText: string): ImportedProfileDraft[]
   const doc = new DOMParser().parseFromString(trimmed, "application/xml");
   if (doc.querySelector("parsererror")) return [];
 
-  const entries = Array.from(doc.querySelectorAll("HostEntry"));
+  const entries = Array.from(doc.querySelectorAll("HostEntry")).slice(0, 256);
   const drafts: ImportedProfileDraft[] = [];
 
   for (const entry of entries) {

@@ -231,7 +231,7 @@ impl EspSession {
 
         let ct_end = datagram.len() - icv_len;
         let ct_start = 8 + IV_LEN;
-        if (ct_end - ct_start) % 16 != 0 {
+        if !(ct_end - ct_start).is_multiple_of(16) {
             return Err("Invalid ESP ciphertext block length".to_string());
         }
 
@@ -281,12 +281,9 @@ impl EspSession {
                 return Err("Invalid ESP padding bytes".to_string());
             }
         }
-        let mut out = plain[..payload_len].to_vec();
+        let out = plain[..payload_len].to_vec();
         // Ensure plaintext staging buffer is zeroized (handled automatically on drop).
         plain.zeroize();
-        if out.capacity() < payload_len {
-            out.reserve(0);
-        }
         Ok((next_hdr, out))
     }
 }
@@ -339,7 +336,7 @@ pub fn decode_hex(raw: &str) -> Option<Vec<u8>> {
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
         .unwrap_or(trimmed);
-    if clean.is_empty() || !clean.is_ascii() || clean.len() % 2 != 0 {
+    if clean.is_empty() || !clean.is_ascii() || !clean.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(clean.len() / 2);

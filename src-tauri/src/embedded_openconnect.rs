@@ -285,15 +285,37 @@ fn is_cargo_target_dir(dir: &Path) -> bool {
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn candidate_runtime_dirs() -> Vec<PathBuf> {
     let mut dirs_out = Vec::new();
-    // 1. Alongside the installed/portable executable (satisfies Program Files AppLocker/WDAC policies
-    //    and keeps Portable ZIP deployments completely self-contained).
+    let elevated = crate::models::windows_is_elevated();
+
+    if elevated {
+        // 1. Alongside the installed executable ONLY if that directory is strictly admin-protected
+        //    (e.g. `C:\Program Files\GPClient Open`), preventing Medium->High TOCTOU DLL sideloading
+        //    when launched elevated from a user-writable folder like Downloads.
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(parent) = exe.parent()
+            && !is_cargo_target_dir(parent)
+            && crate::models::windows_is_admin_protected_path(parent)
+        {
+            dirs_out.push(parent.join("runtime").join(BUNDLE_DIR_NAME));
+        }
+        // 2. Authoritative admin-only `C:\ProgramData\GPClientOpen\runtime\<bundle>` directory
+        //    (D:P SY+BA) for elevated Portable deployments and read-only Program Files fallback.
+        if let Ok(secure_rt) = crate::models::windows_secure_admin_dir("runtime") {
+            let p = secure_rt.join(BUNDLE_DIR_NAME);
+            if !dirs_out.contains(&p) {
+                dirs_out.push(p);
+            }
+        }
+        return dirs_out;
+    }
+
+    // Non-elevated (dev / unit-test) runtime locations:
     if let Ok(exe) = std::env::current_exe()
         && let Some(parent) = exe.parent()
-            && !is_cargo_target_dir(parent) {
-                dirs_out.push(parent.join("runtime").join(BUNDLE_DIR_NAME));
-            }
-    // 2. Per-user LocalAppData fallback (for read-only Program Files / dev runs).
-    // Note: %TEMP% is intentionally excluded to prevent shared-temp binary tampering.
+        && !is_cargo_target_dir(parent)
+    {
+        dirs_out.push(parent.join("runtime").join(BUNDLE_DIR_NAME));
+    }
     if let Some(local) = dirs::data_local_dir() {
         let p = local
             .join("GPClientOpen")

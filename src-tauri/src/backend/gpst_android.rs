@@ -161,13 +161,15 @@ impl AndroidVpnBackend {
     }
 
     fn emit_hip_submitted(&self, timestamp: String) {
-        if let Some(cb) = self.on_hip_submitted.lock().unwrap().as_ref() {
+        let cb = self.on_hip_submitted.lock().unwrap().clone();
+        if let Some(cb) = cb {
             cb(timestamp);
         }
     }
 
     fn emit_session_recorded(&self, entry: SessionHistoryEntry) {
-        if let Some(cb) = self.on_session_recorded.lock().unwrap().as_ref() {
+        let cb = self.on_session_recorded.lock().unwrap().clone();
+        if let Some(cb) = cb {
             cb(entry);
         }
     }
@@ -217,13 +219,15 @@ impl AndroidVpnBackend {
             }
         }
         self.storage.append_log_line(level, &scrubbed);
-        if let Some(cb) = self.on_log.lock().unwrap().as_ref() {
+        let cb = self.on_log.lock().unwrap().clone();
+        if let Some(cb) = cb {
             cb(entry);
         }
     }
 
     fn emit_state(&self, snapshot: VpnStatusSnapshot) {
-        if let Some(cb) = self.on_state.lock().unwrap().as_ref() {
+        let cb = self.on_state.lock().unwrap().clone();
+        if let Some(cb) = cb {
             cb(snapshot);
         }
     }
@@ -234,7 +238,8 @@ impl AndroidVpnBackend {
         gateways: Vec<GatewayOption>,
         preferred_gateway: Option<String>,
     ) {
-        if let Some(cb) = self.on_gateways_cached.lock().unwrap().as_ref() {
+        let cb = self.on_gateways_cached.lock().unwrap().clone();
+        if let Some(cb) = cb {
             cb(profile_id, gateways, preferred_gateway);
         }
     }

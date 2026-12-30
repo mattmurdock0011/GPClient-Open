@@ -979,10 +979,14 @@ pub fn toggle_active_vpn_from_shortcut(app: &tauri::AppHandle) {
 static SAML_WIN_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 #[cfg(desktop)]
 static ACTIVE_SAML_WIN_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(desktop)]
+static ACTIVE_SAML_URL: std::sync::LazyLock<Mutex<Option<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(None));
 
 #[cfg(desktop)]
 fn close_all_desktop_saml_windows(app: &tauri::AppHandle) {
     let active_gen = ACTIVE_SAML_WIN_GEN.swap(0, std::sync::atomic::Ordering::SeqCst);
+    *ACTIVE_SAML_URL.lock().unwrap() = None;
     for (label, win) in app.webview_windows() {
         if label.starts_with("gp-saml-login") {
             let _ = win.close();
@@ -1004,10 +1008,29 @@ fn open_desktop_saml_window(
     if parsed_url.scheme() != "https" {
         return;
     }
+    // Avoid closing and wiping an in-progress SAML login window if a duplicate state snapshot arrives.
+    let existing_gen = ACTIVE_SAML_WIN_GEN.load(std::sync::atomic::Ordering::SeqCst);
+    if existing_gen != 0 {
+        let same_url = ACTIVE_SAML_URL
+            .lock()
+            .unwrap()
+            .as_deref()
+            == Some(url_str.as_str());
+        let existing_label = format!("gp-saml-login-{existing_gen}");
+        if same_url
+            && let Some(existing_win) = app.get_webview_window(&existing_label)
+        {
+            let _ = existing_win.unminimize();
+            let _ = existing_win.show();
+            let _ = existing_win.set_focus();
+            return;
+        }
+    }
     // Use a unique window label per SAML challenge so closing the Portal SSO window
     // asynchronously never cancels a subsequent Gateway SSO window.
     let saml_gen = SAML_WIN_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let prev_gen = ACTIVE_SAML_WIN_GEN.swap(saml_gen, std::sync::atomic::Ordering::SeqCst);
+    *ACTIVE_SAML_URL.lock().unwrap() = Some(url_str);
     if prev_gen != 0 {
         let prev_label = format!("gp-saml-login-{prev_gen}");
         if let Some(prev_win) = app.get_webview_window(&prev_label) {
@@ -1048,6 +1071,14 @@ fn open_desktop_saml_window(
                     Some(expected_host_for_nav.as_str())
                 },
             ) {
+                // Disarm cancellation BEFORE closing so WindowEvent::Destroyed cannot race with submit_saml.
+                let _ = ACTIVE_SAML_WIN_GEN.compare_exchange(
+                    saml_gen,
+                    0,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                *ACTIVE_SAML_URL.lock().unwrap() = None;
                 if let Some(st) = app_for_nav.try_state::<AppState>() {
                     let _ = st.backend.submit_saml(&cookie, user.as_deref());
                 }
@@ -1063,13 +1094,28 @@ fn open_desktop_saml_window(
     {
         win.on_window_event(move |event| {
             if let WindowEvent::Destroyed = event
-                && ACTIVE_SAML_WIN_GEN.load(std::sync::atomic::Ordering::SeqCst) == saml_gen
+                && ACTIVE_SAML_WIN_GEN
+                    .compare_exchange(
+                        saml_gen,
+                        0,
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                    )
+                    .is_ok()
             {
-                ACTIVE_SAML_WIN_GEN.store(0, std::sync::atomic::Ordering::SeqCst);
+                *ACTIVE_SAML_URL.lock().unwrap() = None;
                 if let Some(st) = app_for_close.try_state::<AppState>() {
                     st.backend.cancel_saml();
                 }
             }
         });
+    } else {
+        let _ = ACTIVE_SAML_WIN_GEN.compare_exchange(
+            saml_gen,
+            0,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        *ACTIVE_SAML_URL.lock().unwrap() = None;
     }
 }

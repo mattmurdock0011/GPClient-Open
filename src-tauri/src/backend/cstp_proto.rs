@@ -263,7 +263,9 @@ pub fn parse_cstp_connect_headers(raw_headers: &str) -> Result<CstpTunnelConfig,
                     && let Ok(net_ip) = net.trim().parse::<std::net::Ipv4Addr>()
                     && let Some(prefix) = netmask_to_prefix(mask)
                 {
-                    let cidr = format!("{net_ip}/{prefix}");
+                    let mask_bits = if prefix == 0 { 0u32 } else { !0u32 << (32 - prefix) };
+                    let masked_ip = std::net::Ipv4Addr::from(u32::from(net_ip) & mask_bits);
+                    let cidr = format!("{masked_ip}/{prefix}");
                     if !include_routes.iter().any(|r| r == &cidr) {
                         include_routes.push(cidr);
                     }
@@ -274,7 +276,9 @@ pub fn parse_cstp_connect_headers(raw_headers: &str) -> Result<CstpTunnelConfig,
                     && let Ok(net_ip) = net.trim().parse::<std::net::Ipv4Addr>()
                     && let Some(prefix) = netmask_to_prefix(mask)
                 {
-                    let cidr = format!("{net_ip}/{prefix}");
+                    let mask_bits = if prefix == 0 { 0u32 } else { !0u32 << (32 - prefix) };
+                    let masked_ip = std::net::Ipv4Addr::from(u32::from(net_ip) & mask_bits);
+                    let cidr = format!("{masked_ip}/{prefix}");
                     if !exclude_routes.iter().any(|r| r == &cidr) {
                         exclude_routes.push(cidr);
                     }
@@ -303,6 +307,9 @@ pub fn parse_cstp_connect_headers(raw_headers: &str) -> Result<CstpTunnelConfig,
 /// Encodes a CSTP 8-byte `STF\x01` frame.
 #[allow(dead_code)]
 pub fn encode_cstp_frame(pkt_type: u8, payload: &[u8]) -> Vec<u8> {
+    if payload.len() > u16::MAX as usize {
+        return Vec::new();
+    }
     let mut frame = Vec::with_capacity(8 + payload.len());
     frame.extend_from_slice(&CSTP_MAGIC);
     frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
@@ -346,7 +353,7 @@ mod tests {
             }
         );
 
-        let headers = "HTTP/1.1 200 CONNECTED\r\nX-CSTP-Address: 10.90.1.55\r\nX-CSTP-MTU: 1380\r\nX-CSTP-DNS: 10.90.0.53\r\nX-CSTP-Split-Include: 10.90.0.0/255.255.0.0\r\nX-CSTP-Split-Exclude: 192.168.1.0/255.255.255.0\r\n";
+        let headers = "HTTP/1.1 200 CONNECTED\r\nX-CSTP-Address: 10.90.1.55\r\nX-CSTP-MTU: 1380\r\nX-CSTP-DNS: 10.90.0.53\r\nX-CSTP-Split-Include: 10.90.5.7/255.255.0.0\r\nX-CSTP-Split-Exclude: 192.168.1.99/255.255.255.0\r\n";
         let cfg = parse_cstp_connect_headers(headers).unwrap();
         assert_eq!(cfg.ip_address, "10.90.1.55");
         assert_eq!(cfg.mtu, 1380);
@@ -358,5 +365,6 @@ mod tests {
         assert_eq!(&frame[..4], b"STF\x01");
         assert_eq!(u16::from_be_bytes([frame[4], frame[5]]), 4);
         assert_eq!(frame[6], CSTP_PKT_DATA);
+        assert!(encode_cstp_frame(CSTP_PKT_DATA, &vec![0u8; 70_000]).is_empty());
     }
 }

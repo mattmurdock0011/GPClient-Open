@@ -323,7 +323,9 @@ fn pair_to_cidr(ip_str: &str, mask_part: &str) -> Option<String> {
     } else {
         return None;
     };
-    Some(format!("{ip}/{prefix}"))
+    let mask_bits = if prefix == 0 { 0u32 } else { !0u32 << (32 - prefix) };
+    let net = Ipv4Addr::from(u32::from(ip) & mask_bits);
+    Some(format!("{net}/{prefix}"))
 }
 
 /// Builds the F5 BIG-IP `/myvpn` HDLC-free PPP-over-TLS upgrade request.
@@ -348,6 +350,9 @@ Connection: Keep-Alive\r\n\r\n",
 /// Encodes a raw PPP frame for F5 BIG-IP `hdlc_framing=no` TLS transport:
 /// `[frame_len: u16 BE][ppp_proto: u16 BE][payload...]`
 pub fn encode_f5_ppp_frame(ppp_protocol: u16, payload: &[u8]) -> Vec<u8> {
+    if payload.len() > (u16::MAX as usize) - 2 {
+        return Vec::new();
+    }
     let frame_len = (2 + payload.len()) as u16;
     let mut out = Vec::with_capacity(2 + frame_len as usize);
     out.extend_from_slice(&frame_len.to_be_bytes());
@@ -420,8 +425,8 @@ mod tests {
     <DNS0>10.50.0.53</DNS0>
     <DNS1>10.50.0.54</DNS1>
     <MTU>1360</MTU>
-    <LAN0>10.50.0.0/255.255.0.0 172.18.0.0 255.255.0.0</LAN0>
-    <LAN_exclude>192.168.1.0/24</LAN_exclude>
+    <LAN0>10.50.3.4/255.255.0.0 172.18.9.1 255.255.0.0</LAN0>
+    <LAN_exclude>192.168.1.77/24</LAN_exclude>
   </object>
 </favorite>"#;
         let prof = parse_f5_vpn_profile_xml(xml, "fallback").unwrap();

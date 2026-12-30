@@ -394,7 +394,16 @@ class GpVpnService : VpnService() {
     }
 
     private fun subtractIpv4Cidrs(includes: List<String>, excludes: List<String>): List<Pair<String, Int>> {
-        var ranges = includes.mapNotNull { cidrToRange(it) }
+        val rawRanges = includes.mapNotNull { cidrToRange(it) }.sortedBy { it.first }
+        var ranges = ArrayList<Pair<Long, Long>>(rawRanges.size)
+        for ((s, e) in rawRanges) {
+            if (ranges.isEmpty() || s > ranges.last().second + 1L) {
+                ranges.add(Pair(s, e))
+            } else {
+                val prev = ranges[ranges.lastIndex]
+                ranges[ranges.lastIndex] = Pair(prev.first, maxOf(prev.second, e))
+            }
+        }
         val exclRanges = excludes.mapNotNull { cidrToRange(it) }
         for ((exStart, exEnd) in exclRanges) {
             val next = ArrayList<Pair<Long, Long>>(ranges.size)
@@ -455,7 +464,9 @@ class GpVpnService : VpnService() {
         val parts = cidr.split("/")
         val addr = parts[0].trim()
         if (addr.isEmpty()) return null
-        val prefix = if (parts.size > 1) parts[1].trim().toIntOrNull() ?: 32 else 32
-        return Pair(addr, prefix.coerceIn(0, 32))
+        val ipLong = ipv4ToLong(addr) ?: return null
+        val prefix = (if (parts.size > 1) parts[1].trim().toIntOrNull() ?: 32 else 32).coerceIn(0, 32)
+        val mask = if (prefix == 0) 0L else ((0xFFFF_FFFFL shl (32 - prefix)) and 0xFFFF_FFFFL)
+        return Pair(longToIpv4(ipLong and mask), prefix)
     }
 }

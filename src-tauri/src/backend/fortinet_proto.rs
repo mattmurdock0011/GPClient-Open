@@ -204,7 +204,9 @@ fn parse_forti_addr_attr(node: &roxmltree::Node<'_, '_>) -> Option<String> {
     } else {
         32
     };
-    Some(format!("{ip}/{prefix}"))
+    let mask_bits = if prefix == 0 { 0u32 } else { !0u32 << (32 - prefix) };
+    let net = Ipv4Addr::from(u32::from(ip) & mask_bits);
+    Some(format!("{net}/{prefix}"))
 }
 
 /// Encodes a PPP payload inside Fortinet's 6-byte SSL-VPN PPP framing header:
@@ -339,11 +341,11 @@ mod tests {
     <dns ip='10.0.0.53'/>
     <dns ip='1.1.1.1'/>
     <split-tunnel-info>
-      <addr ip='10.0.0.0' mask='255.0.0.0'/>
-      <addr ip='172.16.0.0' mask='255.240.0.0'/>
+      <addr ip='10.1.2.3' mask='255.0.0.0'/>
+      <addr ip='172.16.5.9' mask='255.240.0.0'/>
     </split-tunnel-info>
     <neg-split-tunnel-info>
-      <addr ip='192.168.1.0' mask='255.255.255.0'/>
+      <addr ip='192.168.1.42' mask='255.255.255.0'/>
     </neg-split-tunnel-info>
   </ipv4>
 </sslvpn-tunnel>"#;

@@ -63,7 +63,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         let _ = IosSecurityBridge.loadSecret(account: profileId)
-        let remoteAddr = Self.resolveNumericAddress(server) ?? server
+        let proxyUrl = ((parsed["proxyUrl"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let remoteAddr = proxyUrl.isEmpty ? (Self.resolveNumericAddress(server) ?? server) : server
         stateLock.lock()
         self.activeGatewayHost = server
         stateLock.unlock()
@@ -188,7 +189,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             .replacingOccurrences(of: "https://", with: "", options: .caseInsensitive)
             .replacingOccurrences(of: "http://", with: "", options: .caseInsensitive)
             .split(separator: "/").first.map(String.init) ?? server
-        let host = bare.split(separator: ":").first.map(String.init) ?? bare
+        let host: String
+        if bare.hasPrefix("["), let closeIdx = bare.firstIndex(of: "]") {
+            host = String(bare[bare.index(after: bare.startIndex)..<closeIdx])
+        } else if bare.filter({ $0 == ":" }).count > 1 {
+            host = bare
+        } else {
+            host = bare.split(separator: ":").first.map(String.init) ?? bare
+        }
         if isValidIpv4(host) { return host }
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
@@ -229,7 +237,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             prefix = 32
         }
         let maskBits: UInt32 = prefix == 0 ? 0 : (~UInt32(0) << (32 - prefix))
-        let mask = "\( (maskBits >> 24) & 0xFF ).\( (maskBits >> 16) & 0xFF ).\( (maskBits >> 8) & 0xFF ).\( maskBits & 0xFF )"
-        return NEIPv4Route(destinationAddress: ip, subnetMask: mask)
+        var addr = in_addr()
+        guard ip.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 else { return nil }
+        let ipHostOrder = UInt32(bigEndian: addr.s_addr) & maskBits
+        let dest = "\((ipHostOrder >> 24) & 0xFF).\((ipHostOrder >> 16) & 0xFF).\((ipHostOrder >> 8) & 0xFF).\(ipHostOrder & 0xFF)"
+        let mask = "\((maskBits >> 24) & 0xFF).\((maskBits >> 16) & 0xFF).\((maskBits >> 8) & 0xFF).\(maskBits & 0xFF)"
+        return NEIPv4Route(destinationAddress: dest, subnetMask: mask)
     }
 }

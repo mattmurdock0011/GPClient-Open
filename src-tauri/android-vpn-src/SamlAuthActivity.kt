@@ -113,8 +113,13 @@ class SamlAuthActivity : Activity() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     if (completed || view == null) return
-                    val pageHost = normalizeHost(url.orEmpty())
-                    if (expectedHost.isNotEmpty() && !pageHost.equals(expectedHost, ignoreCase = true)) {
+                    val pageUrl = url.orEmpty()
+                    val pageHost = normalizeHost(pageUrl)
+                    // Fail closed: require HTTPS and an exact expected VPN portal/gateway host match.
+                    if (expectedHost.isEmpty()
+                        || !pageUrl.lowercase().startsWith("https://")
+                        || !pageHost.equals(expectedHost, ignoreCase = true)
+                    ) {
                         return
                     }
                     val js = """

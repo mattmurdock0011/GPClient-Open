@@ -527,7 +527,7 @@ impl StorageManager {
         if raw.trim().is_empty() {
             return Ok(HashMap::new());
         }
-        let mut decoded = if raw.starts_with("AKS1:") {
+        let mut decoded = if raw.starts_with("AKS2:") || raw.starts_with("AKS1:") {
             crate::backend::gpst_android::jni_decrypt_vault(&raw)
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| {
@@ -564,7 +564,7 @@ impl StorageManager {
             v.zeroize();
         }
         let payload_res = crate::backend::gpst_android::jni_encrypt_vault(&json)
-            .filter(|s| s.starts_with("AKS1:") && s.len() > 16)
+            .filter(|s| (s.starts_with("AKS2:") || s.starts_with("AKS1:")) && s.len() > 16)
             .ok_or_else(|| {
                 "Hardware AndroidKeyStore encryption failed; refusing to write plaintext credentials."
                     .to_string()

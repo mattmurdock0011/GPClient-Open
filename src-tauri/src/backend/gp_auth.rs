@@ -455,24 +455,9 @@ pub fn inspect_server_certificate(
 ) -> Result<ServerCertInspection, String> {
     use sha2::{Digest, Sha256};
 
-    let bare = server
-        .trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_end_matches('/');
-    let host_port = bare.split('/').next().unwrap_or(bare);
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((h, p)) => (
-            h.trim(),
-            p.trim()
-                .parse::<u16>()
-                .map_err(|_| "Invalid server port.".to_string())?,
-        ),
-        None => (host_port.trim(), 443u16),
-    };
-    if host.is_empty() {
-        return Err("Please enter a server hostname first.".to_string());
-    }
+    let (host, port) = crate::models::parse_host_port(server, 443)
+        .ok_or_else(|| "Please enter a valid server hostname or IP address.".to_string())?;
+    let host = host.as_str();
 
     let mut tcp = connect_tcp_stream(host, port, proxy_url, Duration::from_secs(10))?;
     let _ = tcp.set_read_timeout(Some(Duration::from_secs(8)));
@@ -673,10 +658,9 @@ pub fn validate_proxy_url(raw: &str) -> Result<Option<String>, String> {
     };
     let authority = rest.split('/').next().unwrap_or("");
     let host_port = authority.rsplit_once('@').map(|(_, hp)| hp).unwrap_or(authority);
-    let host = host_port
-        .rsplit_once(':')
-        .map(|(h, _)| h)
-        .unwrap_or(host_port);
+    let Some((host, _)) = crate::models::parse_host_port(host_port, 8080) else {
+        return Err("Proxy URL must include a valid hostname or IP address.".to_string());
+    };
     if host.is_empty() {
         return Err("Proxy URL must include a valid hostname or IP address.".to_string());
     }
@@ -729,15 +713,8 @@ pub fn parse_proxy_parts(proxy_url: &str) -> Result<ParsedProxy, String> {
     } else {
         8080
     };
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((h, p)) => (
-            h.trim().to_string(),
-            p.trim()
-                .parse::<u16>()
-                .map_err(|_| "Invalid proxy port number.".to_string())?,
-        ),
-        None => (host_port.trim().to_string(), default_port),
-    };
+    let (host, port) = crate::models::parse_host_port(host_port, default_port)
+        .ok_or_else(|| "Invalid proxy host or port number.".to_string())?;
     if host.is_empty() {
         return Err("Proxy hostname cannot be empty.".to_string());
     }
@@ -845,14 +822,24 @@ pub fn connect_tcp_stream(
             return Err(format!("SOCKS5 proxy auth method 0x{:02x} unsupported.", choice[1]));
         }
 
-        // RFC 1928 CONNECT request (ATYP=0x03 domain name)
-        let hb = target_host.as_bytes();
-        if hb.len() > 255 {
-            return Err("Target host too long for SOCKS5 CONNECT.".to_string());
+        // RFC 1928 CONNECT request (ATYP=0x01 IPv4, 0x04 IPv6, 0x03 domain name)
+        let mut conn_req = Vec::with_capacity(22 + target_host.len());
+        conn_req.extend_from_slice(&[0x05, 0x01, 0x00]);
+        if let Ok(v4) = target_host.parse::<std::net::Ipv4Addr>() {
+            conn_req.push(0x01);
+            conn_req.extend_from_slice(&v4.octets());
+        } else if let Ok(v6) = target_host.parse::<std::net::Ipv6Addr>() {
+            conn_req.push(0x04);
+            conn_req.extend_from_slice(&v6.octets());
+        } else {
+            let hb = target_host.as_bytes();
+            if hb.len() > 255 {
+                return Err("Target host too long for SOCKS5 CONNECT.".to_string());
+            }
+            conn_req.push(0x03);
+            conn_req.push(hb.len() as u8);
+            conn_req.extend_from_slice(hb);
         }
-        let mut conn_req = Vec::with_capacity(7 + hb.len());
-        conn_req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, hb.len() as u8]);
-        conn_req.extend_from_slice(hb);
         conn_req.extend_from_slice(&target_port.to_be_bytes());
         stream
             .write_all(&conn_req)
@@ -894,9 +881,14 @@ pub fn connect_tcp_stream(
         } else {
             String::new()
         };
+        let connect_target = if target_host.contains(':') {
+            format!("[{target_host}]:{target_port}")
+        } else {
+            format!("{target_host}:{target_port}")
+        };
         let mut req = format!(
-            "CONNECT {target_host}:{target_port} HTTP/1.1\r\n\
-Host: {target_host}:{target_port}\r\n\
+            "CONNECT {connect_target} HTTP/1.1\r\n\
+Host: {connect_target}\r\n\
 {auth_hdr}\
 Proxy-Connection: Keep-Alive\r\n\r\n"
         );
@@ -1920,6 +1912,9 @@ pub fn parse_jnlp_gateway_cookie(xml: &str, computer: &str) -> Result<String, St
         .map(|(k, v)| format!("{k}={}", encode(v)))
         .collect::<Vec<_>>()
         .join("&");
+    for (_, v) in &mut pairs {
+        v.zeroize();
+    }
 
     Ok(cookie)
 }
@@ -1949,7 +1944,7 @@ pub fn gateway_getconfig(
     let (origin, _) = normalize_origin(gateway_host);
     let url = format!("{origin}/ssl-vpn/getconfig.esp");
 
-    let mut body = format!(
+    let body = format!(
         "client-type=1&protocol-version=p1&internal=no&app-version={}&ipv6-support=no&clientos={}&os-version={}&hmac-algo=sha1,md5,sha256&enc-algo=aes-128-cbc,aes-256-cbc&{}",
         encode(&identity.client_version),
         encode(identity.client_os),
@@ -1957,13 +1952,11 @@ pub fn gateway_getconfig(
         jnlp_cookie
     );
 
-    let send_res = client
+    let resp = client
         .post(&url)
         .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .body(body.clone())
-        .send();
-    body.zeroize();
-    let resp = send_res
+        .body(body)
+        .send()
         .map_err(|e| format_reqwest_error("Gateway getconfig request failed", gateway_host, &e))?;
 
     let status = resp.status();
@@ -2179,7 +2172,8 @@ pub fn parse_saml_callback_url_for_host(
     expected_host: Option<&str>,
 ) -> Option<(Option<String>, String)> {
     let trimmed = raw_url.trim();
-    if let Some(rest) = trimmed.strip_prefix("globalprotectcallback:") {
+    if trimmed.len() >= 22 && trimmed[..22].eq_ignore_ascii_case("globalprotectcallback:") {
+        let rest = &trimmed[22..];
         let payload = decode(rest).map(|c| c.into_owned()).unwrap_or_else(|_| rest.to_string());
         let decoded_text = decode_base64_str(&payload).unwrap_or(payload);
         if let Ok(doc) = Document::parse(&decoded_text) {
@@ -2566,7 +2560,7 @@ pub fn submit_hip_report_if_needed(
 
     if known_md5.is_none() {
         let check_url = format!("{origin}/ssl-vpn/hipreportcheck.esp");
-        let mut check_body = format!(
+        let check_body = format!(
             "client-ip={}&client-ipv6=&md5={}&computer={}&{}",
             encode(client_ip),
             encode(&md5),
@@ -2576,9 +2570,8 @@ pub fn submit_hip_report_if_needed(
         let check_res = client
             .post(&check_url)
             .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(check_body.clone())
+            .body(check_body)
             .send();
-        check_body.zeroize();
         if let Ok(resp) = check_res
         {
             let text = resp.text().unwrap_or_default();
@@ -2598,7 +2591,7 @@ pub fn submit_hip_report_if_needed(
     }
 
     let submit_url = format!("{origin}/ssl-vpn/hipreport.esp");
-    let mut submit_body = format!(
+    let submit_body = format!(
         "client-ip={}&client-ipv6=&md5={}&computer={}&report={}&{}",
         encode(client_ip),
         encode(&md5),
@@ -2607,13 +2600,11 @@ pub fn submit_hip_report_if_needed(
         jnlp_cookie
     );
 
-    let submit_res = client
+    let resp = client
         .post(&submit_url)
         .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .body(submit_body.clone())
-        .send();
-    submit_body.zeroize();
-    let resp = submit_res
+        .body(submit_body)
+        .send()
         .map_err(|e| format_reqwest_error("Failed to submit HIP report", gateway_host, &e))?;
 
     let status = resp.status();
@@ -3273,5 +3264,22 @@ thisForm.inputStr.value = "5ef64e83000119ed";"#;
         assert_eq!(format_asn1_time(0x18, b"20280115000000Z"), "2028-01-15");
         let _ = format_asn1_time(0x17, &[0xFF, 0xFE, 0xFD, 0xFC, 0xFB, 0xFA]);
         let _ = format_asn1_time(0x18, &[0xFF, b'2', b'0', b'2', b'6', 0x80, 0x81, 0x82]);
+
+        // IPv6 bracketed proxy URLs must parse cleanly without stripping brackets improperly
+        let p6 = parse_proxy_parts("http://[::1]:8080").unwrap();
+        assert_eq!(p6.host, "::1");
+        assert_eq!(p6.port, 8080);
+        let p6_auth = parse_proxy_parts("socks5://alice:pw@[2001:db8::1]:1080").unwrap();
+        assert!(p6_auth.is_socks5);
+        assert_eq!(p6_auth.host, "2001:db8::1");
+        assert_eq!(p6_auth.port, 1080);
+        assert_eq!(p6_auth.auth, Some(("alice".to_string(), "pw".to_string())));
+
+        // Case-insensitive GlobalProtectCallback scheme must parse SAML cookies
+        let cb = parse_saml_callback_url_for_host(
+            "GlobalProtectCallback:prelogin-cookie=tok123&saml-username=alice",
+            Some("vpn.example.com"),
+        );
+        assert_eq!(cb, Some((Some("alice".to_string()), "tok123".to_string())));
     }
 }

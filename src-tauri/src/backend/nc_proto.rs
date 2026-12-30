@@ -68,6 +68,9 @@ pub fn build_oncp_kmp_hello(hostname: &str) -> Vec<u8> {
 /// Encodes a single IPv4 packet inside an oNCP TLS data record:
 /// `[rec_len: u16 LE][pkt_len: u16 LE][ipv4_packet...]`
 pub fn encode_oncp_data_record(ip_packet: &[u8]) -> Vec<u8> {
+    if ip_packet.len() > (u16::MAX as usize) - 2 {
+        return Vec::new();
+    }
     let pkt_len = ip_packet.len() as u16;
     let rec_len = pkt_len.saturating_add(2);
     let mut out = Vec::with_capacity(4 + ip_packet.len());
@@ -282,7 +285,8 @@ fn bytes_to_cidr(val: &[u8]) -> Option<String> {
         return None;
     }
     let prefix = m.leading_ones() as u8;
-    Some(format!("{ip}/{prefix}"))
+    let net = Ipv4Addr::from(u32::from(ip) & m);
+    Some(format!("{net}/{prefix}"))
 }
 
 fn normalize_cidr(raw: &str) -> Option<String> {
@@ -309,7 +313,9 @@ fn normalize_cidr(raw: &str) -> Option<String> {
     } else {
         return None;
     };
-    Some(format!("{ip}/{prefix}"))
+    let mask_bits = if prefix == 0 { 0u32 } else { !0u32 << (32 - prefix) };
+    let net = Ipv4Addr::from(u32::from(ip) & mask_bits);
+    Some(format!("{net}/{prefix}"))
 }
 
 #[cfg(test)]
@@ -348,7 +354,7 @@ mod tests {
         buf.extend_from_slice(&[ONCP_KMP_GROUP_IPV4, ONCP_ATTR_NETMASK, 0x00, 0x04, 255, 255, 255, 0]);
         // DNS: 10.60.0.53
         buf.extend_from_slice(&[ONCP_KMP_GROUP_IPV4, ONCP_ATTR_DNS, 0x00, 0x04, 10, 60, 0, 53]);
-        // Include route: 10.60.0.0/16
+        // Include route: 10.60.5.9/16 -> normalized to 10.60.0.0/16
         buf.extend_from_slice(&[
             ONCP_KMP_GROUP_ROUTES,
             ONCP_ATTR_INCLUDE_ROUTE,
@@ -356,14 +362,14 @@ mod tests {
             0x08,
             10,
             60,
-            0,
-            0,
+            5,
+            9,
             255,
             255,
             0,
             0,
         ]);
-        // Exclude route: 192.168.10.0/24
+        // Exclude route: 192.168.10.42/24 -> normalized to 192.168.10.0/24
         buf.extend_from_slice(&[
             ONCP_KMP_GROUP_ROUTES,
             ONCP_ATTR_EXCLUDE_ROUTE,
@@ -372,7 +378,7 @@ mod tests {
             192,
             168,
             10,
-            0,
+            42,
             255,
             255,
             255,

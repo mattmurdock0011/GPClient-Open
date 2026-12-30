@@ -1399,11 +1399,16 @@ impl OpenConnectDesktopBackend {
             && let Some(split_ctx) = parse_split_dns_context_line(line)
         {
             let nonce_ok = {
-                let rt = self.runtime.lock().unwrap();
-                matches!(
+                let mut rt = self.runtime.lock().unwrap();
+                let matched = matches!(
                     (rt.split_dns_nonce.as_deref(), split_ctx.nonce.as_deref()),
                     (Some(expected), Some(got)) if !expected.is_empty() && expected == got
-                )
+                );
+                if matched {
+                    // Single-use nonce: consume upon first valid match for this session.
+                    rt.split_dns_nonce = None;
+                }
+                matched
             };
             if nonce_ok {
                 self.maybe_spawn_windows_post_connect_split_dns(split_ctx);
@@ -1875,11 +1880,18 @@ impl OpenConnectDesktopBackend {
                     }
             }
 
+            let gateway_ip = rt.status.gateway_ip.trim().parse::<Ipv4Addr>().ok();
             rt.used_windows_split_hostnames = true;
-            (rt.session_generation, hostnames, excluded_hosts, known_route_ips)
+            (
+                rt.session_generation,
+                hostnames,
+                excluded_hosts,
+                known_route_ips,
+                gateway_ip,
+            )
         };
 
-        let (generation, hostnames, excluded_hosts, mut known_route_ips) = setup;
+        let (generation, hostnames, excluded_hosts, mut known_route_ips, gateway_ip) = setup;
         let backend = Arc::clone(self);
         std::thread::spawn(move || {
             use std::collections::HashMap;
@@ -1992,6 +2004,17 @@ impl OpenConnectDesktopBackend {
 
                         let mut routes_updated = false;
                         for ip in resp.ips {
+                            // Never route loopback, unspecified, link-local, multicast, broadcast,
+                            // or the active VPN gateway itself into the tunnel (prevents routing loops).
+                            if ip.is_unspecified()
+                                || ip.is_loopback()
+                                || ip.is_link_local()
+                                || ip.is_multicast()
+                                || ip.is_broadcast()
+                                || Some(ip) == gateway_ip
+                            {
+                                continue;
+                            }
                             if known_route_ips.contains(&ip) {
                                 continue;
                             }
@@ -2573,7 +2596,7 @@ impl OpenConnectDesktopBackend {
                 // Live gateway RTT latency probe immediately (tick 0) and every ~10 seconds
                 // (skipped when a corporate proxy is active so we never bypass the proxy directly)
                 let mut updated_latency: Option<Option<u32>> = None;
-                if !proxy_active && (tick_count == 0 || tick_count % 5 == 0) {
+                if !proxy_active && (tick_count == 0 || tick_count.is_multiple_of(5)) {
                     let host_clean = extract_bare_host(&active_server);
                     if !host_clean.is_empty() {
                         let ms = probe_tcp_rtt(&host_clean, 443, Duration::from_millis(1200))
@@ -4154,7 +4177,14 @@ fn resolve_verified_openconnect_path(configured_raw: &str) -> Result<String, Str
         && crate::models::is_valid_openconnect_filename(configured)
         && Path::new(configured).is_file()
     {
-        return Ok(configured.to_string());
+        #[cfg(windows)]
+        let path_trusted = !crate::models::windows_is_elevated()
+            || crate::models::windows_is_admin_protected_path(Path::new(configured));
+        #[cfg(not(windows))]
+        let path_trusted = true;
+        if path_trusted {
+            return Ok(configured.to_string());
+        }
     }
     if let Some(found) = crate::models::discover_openconnect_binary(Some(configured)) {
         return Ok(found);
@@ -4245,9 +4275,12 @@ pub const LAN_BYPASS_CIDRS: &[(Ipv4Addr, u8, Ipv4Addr)] = &[
 fn resolve_default_vpnc_script(openconnect_path: &str) -> Option<String> {
     #[cfg(windows)]
     {
+        let elevated = crate::models::windows_is_elevated();
         if let Some(parent) = Path::new(openconnect_path).parent() {
             let sibling = parent.join("vpnc-script-win.js");
-            if sibling.is_file() {
+            if sibling.is_file()
+                && (!elevated || crate::models::windows_is_admin_protected_path(&sibling))
+            {
                 return Some(sibling.to_string_lossy().to_string());
             }
         }
@@ -4269,12 +4302,13 @@ fn resolve_default_vpnc_script(openconnect_path: &str) -> Option<String> {
             format!(r"{pf_w64}\OpenConnect-GUI\vpnc-script-win.js"),
             format!(r"{pf_x86}\OpenConnect-GUI\vpnc-script-win.js"),
         ];
-        if !local_app.is_empty() {
+        if !elevated && !local_app.is_empty() {
             candidates.push(format!(r"{local_app}\Programs\OpenConnect\vpnc-script-win.js"));
             candidates.push(format!(r"{local_app}\Programs\OpenConnect-GUI\vpnc-script-win.js"));
         }
         for c in candidates {
-            if Path::new(&c).is_file() {
+            let p = Path::new(&c);
+            if p.is_file() && (!elevated || crate::models::windows_is_admin_protected_path(p)) {
                 return Some(c);
             }
         }
@@ -5257,7 +5291,6 @@ fn read_desktop_vpn_counters(assigned_ip: &str) -> Option<(u64, u64)> {
 
     #[cfg(target_os = "macos")]
     {
-        let _ = assigned_ip;
         let out = std::process::Command::new("/usr/sbin/netstat")
             .args(["-ibn"])
             .output()

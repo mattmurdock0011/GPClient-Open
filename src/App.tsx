@@ -1010,7 +1010,7 @@ export function App() {
         }}
         onDuplicateActive={() => {
           const targetId = store.activeProfileId ?? store.profiles[0]?.id;
-          if (targetId) void handleDuplicateProfile(targetId);
+          if (targetId) void handleDuplicateProfile(targetId).catch(() => {});
         }}
         onAddServer={() => {
           window.location.hash = "#/connect";
