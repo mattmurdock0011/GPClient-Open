@@ -2549,7 +2549,7 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
             let mut rt = self.runtime.lock().unwrap();
             rt.tun_fd = tun_fd;
             rt.status.state = VpnState::Connected;
-            rt.status.active_server = bare.to_string();
+            rt.status.active_server = host_port.to_string();
             rt.status.assigned_ip = ip_str.clone();
             rt.status.tunnel_protocol = "Fortinet (PPP-TLS)".to_string();
             rt.status.connected_at_epoch_ms = Some(Utc::now().timestamp_millis());
@@ -3087,7 +3087,7 @@ Cookie: {}\r\n\r\n",
             let mut rt = self.runtime.lock().unwrap();
             rt.tun_fd = tun_fd;
             rt.status.state = VpnState::Connected;
-            rt.status.active_server = bare.to_string();
+            rt.status.active_server = host_port.to_string();
             rt.status.assigned_ip = pulse_cfg.ip_address.clone();
             rt.status.tunnel_protocol = "Pulse (IF-T/TLS)".to_string();
             rt.status.connected_at_epoch_ms = Some(Utc::now().timestamp_millis());
@@ -3586,7 +3586,7 @@ Cookie: {}\r\n\r\n",
             let mut rt = self.runtime.lock().unwrap();
             rt.tun_fd = tun_fd;
             rt.status.state = VpnState::Connected;
-            rt.status.active_server = bare.to_string();
+            rt.status.active_server = host_port.to_string();
             rt.status.assigned_ip = nc_cfg.ip_address.clone();
             rt.status.tunnel_protocol = "Juniper NC (oNCP TLS)".to_string();
             rt.status.connected_at_epoch_ms = Some(Utc::now().timestamp_millis());
@@ -4172,7 +4172,7 @@ Cookie: {}\r\n\r\n",
             let mut rt = self.runtime.lock().unwrap();
             rt.tun_fd = tun_fd;
             rt.status.state = VpnState::Connected;
-            rt.status.active_server = bare.to_string();
+            rt.status.active_server = host_port.to_string();
             rt.status.assigned_ip = ip_str.clone();
             rt.status.tunnel_protocol = "F5 BIG-IP (PPP-TLS)".to_string();
             rt.status.connected_at_epoch_ms = Some(Utc::now().timestamp_millis());
@@ -4665,7 +4665,7 @@ Cookie: {}\r\n\r\n",
             let mut rt = self.runtime.lock().unwrap();
             rt.tun_fd = tun_fd;
             rt.status.state = VpnState::Connected;
-            rt.status.active_server = bare.to_string();
+            rt.status.active_server = host_port.to_string();
             rt.status.assigned_ip = arr_cfg.ip_address.clone();
             rt.status.tunnel_protocol = "Array (TLS Tunnel)".to_string();
             rt.status.connected_at_epoch_ms = Some(Utc::now().timestamp_millis());

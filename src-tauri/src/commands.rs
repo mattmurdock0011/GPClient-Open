@@ -8,11 +8,12 @@ use tauri::{AppHandle, State};
 
 use crate::backend::{gp_auth, PlatformBackend, VpnBackend};
 use crate::diagnostics;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use crate::models::UpdateProgressEvent;
 use crate::models::{
     AppSettings, EnvironmentInfo, GatewayLatencyResult, GatewayOption, HipPreviewReport,
     InstalledAppInfo, LogEntry, NetworkDiagnosticsResult, PersistedStore, SaveProfileInput,
-    ServerCertInspection, TotpCodeSnapshot, UpdateCheckResult, UpdateProgressEvent, VpnProfile,
-    VpnStatusSnapshot,
+    ServerCertInspection, TotpCodeSnapshot, UpdateCheckResult, VpnProfile, VpnStatusSnapshot,
 };
 use crate::storage::StorageManager;
 use tauri::Emitter;
