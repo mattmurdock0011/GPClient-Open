@@ -230,7 +230,30 @@ class SamlAuthActivity : Activity() {
             return true
         }
         // Strictly block all non-HTTPS schemes inside corporate SSO flow
-        return !low.startsWith("https://")
+        if (!low.startsWith("https://")) {
+            return true
+        }
+        // Capture same-origin HTTPS query callbacks (e.g. https://<portal>/...?prelogin-cookie=...)
+        if (isMainFrame && expectedHost.isNotEmpty() && normalizeHost(url).equals(expectedHost, ignoreCase = true)) {
+            try {
+                val uri = android.net.Uri.parse(url)
+                val cookie = uri.getQueryParameter("prelogin-cookie")?.trim().orEmpty()
+                    .ifEmpty { uri.getQueryParameter("portal-userauthcookie")?.trim().orEmpty() }
+                if (cookie.isNotEmpty()) {
+                    val user = uri.getQueryParameter("saml-username")?.trim().orEmpty()
+                        .ifEmpty { uri.getQueryParameter("username")?.trim().orEmpty() }
+                        .ifEmpty { uri.getQueryParameter("user")?.trim().orEmpty() }
+                    if (!completed) {
+                        completed = true
+                        VpnBridge.deliverSamlCallback(cookie, user)
+                    }
+                    finish()
+                    return true
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        return false
     }
 
     override fun onDestroy() {

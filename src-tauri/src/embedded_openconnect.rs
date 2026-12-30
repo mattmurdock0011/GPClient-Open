@@ -220,7 +220,10 @@ fn verify_dir_against_authoritative(dir: &Path, expected: &[(String, u64, String
     let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
         return false;
     };
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+    if dir_meta.file_type().is_symlink()
+        || !dir_meta.is_dir()
+        || crate::models::is_windows_reparse_point(dir)
+    {
         return false;
     }
 
@@ -235,7 +238,7 @@ fn verify_dir_against_authoritative(dir: &Path, expected: &[(String, u64, String
         let Ok(ft) = entry.file_type() else {
             return false;
         };
-        if ft.is_symlink() || !ft.is_file() {
+        if ft.is_symlink() || !ft.is_file() || crate::models::is_windows_reparse_point(&entry.path()) {
             return false;
         }
         let Some(fname) = entry.file_name().to_str().map(|s| s.to_string()) else {
@@ -255,7 +258,11 @@ fn verify_dir_against_authoritative(dir: &Path, expected: &[(String, u64, String
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             return false;
         };
-        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != *expected_size {
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || crate::models::is_windows_reparse_point(&path)
+            || meta.len() != *expected_size
+        {
             return false;
         }
         let Ok(bytes) = std::fs::read(&path) else {
@@ -268,10 +275,30 @@ fn verify_dir_against_authoritative(dir: &Path, expected: &[(String, u64, String
     true
 }
 
-/// Returns true if `path` points inside GPClient Open's managed embedded runtime directory.
+/// Returns true if `path` points to GPClient Open's authoritative managed embedded `openconnect.exe`
+/// inside an expected runtime directory (blocks spoofed substring paths in user-writable folders).
 pub fn is_embedded_openconnect_path(path: &str) -> bool {
-    path.to_ascii_lowercase()
-        .contains(&BUNDLE_DIR_NAME.to_ascii_lowercase())
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        let trimmed = path.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            return false;
+        }
+        let normalized = trimmed.replace('/', "\\").to_ascii_lowercase();
+        candidate_runtime_dirs().into_iter().any(|dir| {
+            let expected_exe = dir
+                .join("openconnect.exe")
+                .to_string_lossy()
+                .replace('/', "\\")
+                .to_ascii_lowercase();
+            normalized == expected_exe
+        })
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -338,10 +365,10 @@ fn extract_bundle_into_dir(dir: &Path, archive_bytes: &[u8], expected_sha256: &s
     }
 
     if let Ok(existing_meta) = std::fs::symlink_metadata(dir)
-        && existing_meta.file_type().is_symlink()
+        && (existing_meta.file_type().is_symlink() || crate::models::is_windows_reparse_point(dir))
     {
         return Err(format!(
-            "Refusing to extract runtime into symlinked directory {}",
+            "Refusing to extract runtime into symlinked/reparse-point directory {}",
             dir.display()
         ));
     }
@@ -438,8 +465,12 @@ pub fn ensure_embedded_openconnect() -> Result<PathBuf, String> {
     let candidates = candidate_runtime_dirs();
 
     // Fast path: reuse an existing directory ONLY if every file's actual SHA-256 on disk
-    // matches the authoritative compiled-in archive digest table.
+    // matches the authoritative compiled-in archive digest table (and passes admin ACL checks when elevated).
+    let elevated = crate::models::windows_is_elevated();
     for dir in &candidates {
+        if elevated && !crate::models::windows_is_admin_protected_path(dir) {
+            continue;
+        }
         if verify_dir_against_authoritative(dir, authoritative) {
             return Ok(dir.join("openconnect.exe"));
         }
@@ -448,7 +479,16 @@ pub fn ensure_embedded_openconnect() -> Result<PathBuf, String> {
     let mut last_err = String::from("No writable runtime directory found.");
     for dir in &candidates {
         match extract_bundle_into_dir(dir, EMBEDDED_OPENCONNECT_GPOC, EMBEDDED_ARCHIVE_SHA256) {
-            Ok(exe) => return Ok(exe),
+            Ok(exe) => {
+                if elevated && !crate::models::windows_is_admin_protected_path(&exe) {
+                    last_err = format!(
+                        "Refusing to use extracted embedded runtime outside admin-protected ACL: {}",
+                        exe.display()
+                    );
+                    continue;
+                }
+                return Ok(exe);
+            }
             Err(e) => last_err = e,
         }
     }
@@ -460,8 +500,12 @@ pub fn ensure_embedded_openconnect() -> Result<PathBuf, String> {
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub fn existing_embedded_vpnc_script() -> Option<String> {
     let authoritative = AUTHORITATIVE_MANIFEST.as_ref().ok()?;
+    let elevated = crate::models::windows_is_elevated();
     for dir in candidate_runtime_dirs() {
         let script = dir.join("vpnc-script-win.js");
+        if elevated && !crate::models::windows_is_admin_protected_path(&script) {
+            continue;
+        }
         if script.is_file() && verify_dir_against_authoritative(&dir, authoritative) {
             return Some(script.to_string_lossy().to_string());
         }
@@ -524,6 +568,14 @@ mod tests {
         bad_magic[0] = b'X';
         assert!(parse_gpoc_archive(&bad_magic).is_err());
         assert!(parse_gpoc_archive(&raw[..raw.len() - 1]).is_err());
+
+        // Spoofed user-writable paths containing BUNDLE_DIR_NAME must NEVER match embedded runtime
+        assert!(!is_embedded_openconnect_path(
+            r"C:\Users\victim\Downloads\openconnect-v9.12-222-win64\openconnect.exe"
+        ));
+        assert!(!is_embedded_openconnect_path(
+            r"C:\Temp\openconnect-v9.12-222-win64\evil.exe"
+        ));
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]

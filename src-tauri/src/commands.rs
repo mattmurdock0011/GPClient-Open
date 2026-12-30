@@ -360,6 +360,7 @@ pub fn connect_vpn(
                     p.has_saved_password = true;
                 }
                 let _ = state.storage.save_store(&store);
+                let _ = app.emit("vpn://store", store.clone());
             }
             pw
         }
@@ -669,8 +670,11 @@ pub fn open_system_vpn_settings() -> Result<(), String> {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         Command::new(crate::models::windows_system32_exe("cmd.exe"))
             .args(["/C", "start", "", "ms-settings:network-vpn"])
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| format!("Failed to open system VPN settings: {e}"))?;
         Ok(())
@@ -821,294 +825,306 @@ pub async fn download_and_launch_update(
     filename: String,
     expected_sha256: Option<String>,
 ) -> Result<String, String> {
-    let parsed_url = tauri::Url::parse(url.trim())
-        .map_err(|_| "Invalid update download URL.".to_string())?;
-    let path_segments: Vec<&str> = parsed_url
-        .path_segments()
-        .map(|s| s.collect())
-        .unwrap_or_default();
-    if parsed_url.scheme() != "https"
-        || parsed_url.host_str() != Some("github.com")
-        || parsed_url.query().is_some()
-        || parsed_url.fragment().is_some()
-        || !parsed_url
-            .path()
-            .starts_with("/mattmurdock0011/GPClient-Open/releases/download/")
-        || path_segments.len() != 6
-        || path_segments.iter().any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        return Err("Only official GPClient Open GitHub Release assets can be downloaded.".to_string());
+        let _ = (&app, &state, &url, &filename, &expected_sha256);
+        Err(
+            "In-app installer launch is only supported on Desktop. Please download the update from GitHub Releases."
+                .to_string(),
+        )
     }
-    let release_tag = path_segments[4].to_string();
-    let valid_release_tag = !release_tag.is_empty()
-        && release_tag.len() <= 64
-        && !release_tag.contains("..")
-        && release_tag
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
-    if !valid_release_tag {
-        return Err("Invalid release tag in update download URL.".to_string());
-    }
-    let url_asset_name = path_segments[5];
-    let safe_name: String = filename
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        .collect();
-    let lower_name = safe_name.to_ascii_lowercase();
-    #[cfg(target_os = "windows")]
-    let allowed_ext = lower_name.ends_with(".exe") || lower_name.ends_with(".msi");
-    #[cfg(target_os = "macos")]
-    let allowed_ext = lower_name.ends_with(".dmg");
-    #[cfg(target_os = "android")]
-    let allowed_ext = lower_name.ends_with(".apk");
-    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "android")))]
-    let allowed_ext = lower_name.ends_with(".appimage")
-        || lower_name.ends_with(".deb")
-        || lower_name.ends_with(".rpm");
-    if safe_name.is_empty()
-        || safe_name.contains("..")
-        || !allowed_ext
-        || safe_name != url_asset_name
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        return Err("Invalid or unsupported update installer filename.".to_string());
-    }
-
-    let updates_base_dir = state.storage.config_dir().join("updates");
-    let proxy_url = {
-        let p = state.store.lock().unwrap().settings.proxy_url.trim().to_string();
-        if p.is_empty() { None } else { Some(p) }
-    };
-
-    tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
-        use sha2::{Digest, Sha256};
-        use std::io::{Read, Write};
-
-        const MAX_UPDATE_BYTES: u64 = 256 * 1024 * 1024;
-        let ua = format!("GPClient-Open/{}", env!("CARGO_PKG_VERSION"));
-        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 5 {
-                return attempt.error("Too many redirects during update download.");
-            }
-            let url = attempt.url();
-            let host = url.host_str().unwrap_or("");
-            let allowed_host = url.scheme() == "https"
-                && (host == "github.com"
-                    || host == "objects.githubusercontent.com"
-                    || host == "release-assets.githubusercontent.com"
-                    || host == "github-releases.githubusercontent.com");
-            if allowed_host {
-                attempt.follow()
-            } else {
-                attempt.error("Blocked redirect to untrusted update host.")
-            }
-        });
-        let mut client_builder = reqwest::blocking::Client::builder()
-            .user_agent(&ua)
-            .connect_timeout(std::time::Duration::from_secs(15))
-            .timeout(std::time::Duration::from_secs(300))
-            .redirect(redirect_policy);
-        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let parsed_url = tauri::Url::parse(url.trim())
+            .map_err(|_| "Invalid update download URL.".to_string())?;
+        let path_segments: Vec<&str> = parsed_url
+            .path_segments()
+            .map(|s| s.collect())
+            .unwrap_or_default();
+        if parsed_url.scheme() != "https"
+            || parsed_url.host_str() != Some("github.com")
+            || parsed_url.query().is_some()
+            || parsed_url.fragment().is_some()
+            || !parsed_url
+                .path()
+                .starts_with("/mattmurdock0011/GPClient-Open/releases/download/")
+            || path_segments.len() != 6
+            || path_segments.iter().any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
         {
-            client_builder = client_builder
-                .tls_backend_preconfigured(gp_auth::build_android_rustls_config_pinned(false, None)?);
+            return Err("Only official GPClient Open GitHub Release assets can be downloaded.".to_string());
         }
-        if let Some(raw_proxy) = proxy_url.as_deref()
-            && let Some(valid_proxy) = gp_auth::validate_proxy_url(raw_proxy)?
-        {
-            let proxy = reqwest::Proxy::all(&valid_proxy)
-                .map_err(|e| format!("Invalid proxy configuration for update: {e}"))?;
-            client_builder = client_builder.proxy(proxy);
+        let release_tag = path_segments[4].to_string();
+        let valid_release_tag = !release_tag.is_empty()
+            && release_tag.len() <= 64
+            && !release_tag.contains("..")
+            && release_tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+        if !valid_release_tag {
+            return Err("Invalid release tag in update download URL.".to_string());
         }
-        let client = client_builder
-            .build()
-            .map_err(|e| format!("Failed to initialize update HTTP client: {e}"))?;
-
-        // Authoritative SHA-256 lookup directly from official GitHub Release SHA256SUMS.txt
-        let sums_url = format!(
-            "https://github.com/mattmurdock0011/GPClient-Open/releases/download/{release_tag}/SHA256SUMS.txt"
-        );
-        let sums_resp = client
-            .get(&sums_url)
-            .send()
-            .map_err(|e| gp_auth::format_reqwest_error("Failed to fetch SHA256SUMS.txt", "github.com", &e))?;
-        if !sums_resp.status().is_success() {
+        if !gp_auth::compare_semver(env!("CARGO_PKG_VERSION"), &release_tag) {
             return Err(format!(
-                "Refusing to launch unverified update: official SHA256SUMS.txt unavailable (HTTP {}).",
-                sums_resp.status().as_u16()
+                "Refusing to install older or identical release '{release_tag}' over v{}.",
+                env!("CARGO_PKG_VERSION")
             ));
         }
-        let sums_text = sums_resp
-            .text()
-            .map_err(|e| format!("Failed to read SHA256SUMS.txt: {e}"))?;
-        let official_sha256 = gp_auth::parse_sha256sums_for_asset(&sums_text, &safe_name)
-            .ok_or_else(|| {
-                "Refusing to launch unverified update: asset digest missing from official SHA256SUMS.txt."
-                    .to_string()
-            })?;
+        let url_asset_name = path_segments[5];
+        let safe_name: String = filename
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            .collect();
+        let lower_name = safe_name.to_ascii_lowercase();
+        #[cfg(target_os = "windows")]
+        let allowed_ext = lower_name.ends_with(".exe") || lower_name.ends_with(".msi");
+        #[cfg(target_os = "macos")]
+        let allowed_ext = lower_name.ends_with(".dmg");
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let allowed_ext = lower_name.ends_with(".appimage")
+            || lower_name.ends_with(".deb")
+            || lower_name.ends_with(".rpm");
+        if safe_name.is_empty()
+            || safe_name.contains("..")
+            || !allowed_ext
+            || safe_name != url_asset_name
+        {
+            return Err("Invalid or unsupported update installer filename.".to_string());
+        }
 
-        if let Some(caller_sha) = expected_sha256
-            .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            && caller_sha != official_sha256 {
+        let updates_base_dir = state.storage.config_dir().join("updates");
+        let proxy_url = {
+            let p = state.store.lock().unwrap().settings.proxy_url.trim().to_string();
+            if p.is_empty() { None } else { Some(p) }
+        };
+
+        tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+            use sha2::{Digest, Sha256};
+            use std::io::{Read, Write};
+
+            const MAX_UPDATE_BYTES: u64 = 256 * 1024 * 1024;
+            let ua = format!("GPClient-Open/{}", env!("CARGO_PKG_VERSION"));
+            let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    return attempt.error("Too many redirects during update download.");
+                }
+                let url = attempt.url();
+                let host = url.host_str().unwrap_or("");
+                let allowed_host = url.scheme() == "https"
+                    && (host == "github.com"
+                        || host == "objects.githubusercontent.com"
+                        || host == "release-assets.githubusercontent.com"
+                        || host == "github-releases.githubusercontent.com");
+                if allowed_host {
+                    attempt.follow()
+                } else {
+                    attempt.error("Blocked redirect to untrusted update host.")
+                }
+            });
+            let mut client_builder = reqwest::blocking::Client::builder()
+                .user_agent(&ua)
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .timeout(std::time::Duration::from_secs(300))
+                .redirect(redirect_policy);
+            if let Some(raw_proxy) = proxy_url.as_deref()
+                && let Some(valid_proxy) = gp_auth::validate_proxy_url(raw_proxy)?
+            {
+                let proxy = reqwest::Proxy::all(&valid_proxy)
+                    .map_err(|e| format!("Invalid proxy configuration for update: {e}"))?;
+                client_builder = client_builder.proxy(proxy);
+            }
+            let client = client_builder
+                .build()
+                .map_err(|e| format!("Failed to initialize update HTTP client: {e}"))?;
+
+            // Authoritative SHA-256 lookup directly from official GitHub Release SHA256SUMS.txt
+            let sums_url = format!(
+                "https://github.com/mattmurdock0011/GPClient-Open/releases/download/{release_tag}/SHA256SUMS.txt"
+            );
+            let sums_resp = client
+                .get(&sums_url)
+                .send()
+                .map_err(|e| gp_auth::format_reqwest_error("Failed to fetch SHA256SUMS.txt", "github.com", &e))?;
+            if !sums_resp.status().is_success() {
+                return Err(format!(
+                    "Refusing to launch unverified update: official SHA256SUMS.txt unavailable (HTTP {}).",
+                    sums_resp.status().as_u16()
+                ));
+            }
+            let sums_text = sums_resp
+                .text()
+                .map_err(|e| format!("Failed to read SHA256SUMS.txt: {e}"))?;
+            let official_sha256 = gp_auth::parse_sha256sums_for_asset(&sums_text, &safe_name)
+                .ok_or_else(|| {
+                    "Refusing to launch unverified update: asset digest missing from official SHA256SUMS.txt."
+                        .to_string()
+                })?;
+
+            if let Some(caller_sha) = expected_sha256
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                && caller_sha != official_sha256
+            {
                 return Err("Update SHA-256 digest mismatch against official SHA256SUMS.txt.".to_string());
             }
 
-        let mut resp = client
-            .get(parsed_url.as_str())
-            .send()
-            .map_err(|e| gp_auth::format_reqwest_error("Update download failed", "github.com", &e))?;
-        if !resp.status().is_success() {
-            return Err(format!("Update download error (HTTP {}).", resp.status().as_u16()));
-        }
-
-        let total = resp.content_length().unwrap_or(0);
-        if total > MAX_UPDATE_BYTES {
-            return Err("Update package exceeds the 256 MB maximum size limit.".to_string());
-        }
-        // Use an admin-only protected directory on elevated Windows (eliminates %LOCALAPPDATA%
-        // Medium->High TOCTOU installer hijacking), or a private 0700 UUID folder on Unix.
-        #[cfg(windows)]
-        let run_dir = if crate::models::windows_is_elevated() {
-            crate::models::windows_secure_admin_dir("updates")?.join(uuid::Uuid::new_v4().to_string())
-        } else {
-            updates_base_dir.join(uuid::Uuid::new_v4().to_string())
-        };
-        #[cfg(not(windows))]
-        let run_dir = updates_base_dir.join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&updates_base_dir, std::fs::Permissions::from_mode(0o700));
-            let _ = std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700));
-        }
-        let dest = run_dir.join(&safe_name);
-        let mut open_opts = std::fs::OpenOptions::new();
-        open_opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            open_opts.mode(0o600);
-        }
-        let mut file = open_opts.open(&dest).map_err(|e| e.to_string())?;
-
-        let mut buf = [0u8; 32768];
-        let mut downloaded: u64 = 0;
-        let mut last_pct: u8 = 255;
-
-        loop {
-            let n = resp.read(&mut buf).map_err(|e| format!("Download read error: {e}"))?;
-            if n == 0 {
-                break;
+            let mut resp = client
+                .get(parsed_url.as_str())
+                .send()
+                .map_err(|e| gp_auth::format_reqwest_error("Update download failed", "github.com", &e))?;
+            if !resp.status().is_success() {
+                return Err(format!("Update download error (HTTP {}).", resp.status().as_u16()));
             }
-            downloaded = downloaded.saturating_add(n as u64);
-            if downloaded > MAX_UPDATE_BYTES {
-                drop(file);
+
+            let total = resp.content_length().unwrap_or(0);
+            if total > MAX_UPDATE_BYTES {
+                return Err("Update package exceeds the 256 MB maximum size limit.".to_string());
+            }
+            // Use an admin-only protected directory on elevated Windows (eliminates %LOCALAPPDATA%
+            // Medium->High TOCTOU installer hijacking), or a private 0700 UUID folder on Unix.
+            #[cfg(windows)]
+            let run_dir = if crate::models::windows_is_elevated() {
+                crate::models::windows_secure_admin_dir("updates")?.join(uuid::Uuid::new_v4().to_string())
+            } else {
+                updates_base_dir.join(uuid::Uuid::new_v4().to_string())
+            };
+            #[cfg(not(windows))]
+            let run_dir = updates_base_dir.join(uuid::Uuid::new_v4().to_string());
+            std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&updates_base_dir, std::fs::Permissions::from_mode(0o700));
+                let _ = std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700));
+            }
+            let dest = run_dir.join(&safe_name);
+            let mut open_opts = std::fs::OpenOptions::new();
+            open_opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                open_opts.mode(0o600);
+            }
+            let mut file = open_opts.open(&dest).map_err(|e| e.to_string())?;
+
+            let mut buf = [0u8; 32768];
+            let mut downloaded: u64 = 0;
+            let mut last_pct: u8 = 255;
+
+            loop {
+                let n = resp.read(&mut buf).map_err(|e| format!("Download read error: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                downloaded = downloaded.saturating_add(n as u64);
+                if downloaded > MAX_UPDATE_BYTES {
+                    drop(file);
+                    let _ = std::fs::remove_file(&dest);
+                    let _ = std::fs::remove_dir(&run_dir);
+                    return Err("Update download exceeded the 256 MB maximum size limit.".to_string());
+                }
+                file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+
+                let pct = downloaded
+                    .saturating_mul(100)
+                    .checked_div(total)
+                    .unwrap_or(0)
+                    .min(100) as u8;
+                if pct != last_pct && (pct == 100 || pct.is_multiple_of(4)) {
+                    last_pct = pct;
+                    let _ = app.emit(
+                        "vpn://update-progress",
+                        UpdateProgressEvent {
+                            downloaded_bytes: downloaded,
+                            total_bytes: total,
+                            percent: pct,
+                            stage: "downloading".to_string(),
+                        },
+                    );
+                }
+            }
+            file.sync_all().map_err(|e| e.to_string())?;
+            drop(file);
+
+            let _ = app.emit(
+                "vpn://update-progress",
+                UpdateProgressEvent {
+                    downloaded_bytes: downloaded,
+                    total_bytes: total,
+                    percent: 100,
+                    stage: "verifying".to_string(),
+                },
+            );
+            // Hash the closed file on disk immediately before launch
+            let mut verify_file = std::fs::File::open(&dest).map_err(|e| e.to_string())?;
+            let mut hasher = Sha256::new();
+            loop {
+                let n = verify_file.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            drop(verify_file);
+            let digest = hasher.finalize();
+            let actual: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            if actual != official_sha256 {
                 let _ = std::fs::remove_file(&dest);
                 let _ = std::fs::remove_dir(&run_dir);
-                return Err("Update download exceeded the 256 MB maximum size limit.".to_string());
+                return Err("SHA-256 integrity verification failed for downloaded update.".to_string());
             }
-            file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
 
-            let pct = downloaded
-                .saturating_mul(100)
-                .checked_div(total)
-                .unwrap_or(0)
-                .min(100) as u8;
-            if pct != last_pct && (pct == 100 || pct.is_multiple_of(4)) {
-                last_pct = pct;
-                let _ = app.emit(
-                    "vpn://update-progress",
-                    UpdateProgressEvent {
-                        downloaded_bytes: downloaded,
-                        total_bytes: total,
-                        percent: pct,
-                        stage: "downloading".to_string(),
-                    },
-                );
+            let _ = app.emit(
+                "vpn://update-progress",
+                UpdateProgressEvent {
+                    downloaded_bytes: downloaded,
+                    total_bytes: total,
+                    percent: 100,
+                    stage: "launching".to_string(),
+                },
+            );
+
+            #[cfg(windows)]
+            {
+                if safe_name.to_ascii_lowercase().ends_with(".msi") {
+                    Command::new(crate::models::windows_system32_exe("msiexec.exe"))
+                        .args(["/i", &dest.to_string_lossy()])
+                        .spawn()
+                        .map_err(|e| format!("Failed to launch MSI installer: {e}"))?;
+                } else {
+                    Command::new(&dest)
+                        .spawn()
+                        .map_err(|e| format!("Failed to launch installer: {e}"))?;
+                }
             }
-        }
-        file.sync_all().map_err(|e| e.to_string())?;
-        drop(file);
-
-        let _ = app.emit(
-            "vpn://update-progress",
-            UpdateProgressEvent {
-                downloaded_bytes: downloaded,
-                total_bytes: total,
-                percent: 100,
-                stage: "verifying".to_string(),
-            },
-        );
-        // Hash the closed file on disk immediately before launch
-        let mut verify_file = std::fs::File::open(&dest).map_err(|e| e.to_string())?;
-        let mut hasher = Sha256::new();
-        loop {
-            let n = verify_file.read(&mut buf).map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        drop(verify_file);
-        let digest = hasher.finalize();
-        let actual: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        if actual != official_sha256 {
-            let _ = std::fs::remove_file(&dest);
-            let _ = std::fs::remove_dir(&run_dir);
-            return Err("SHA-256 integrity verification failed for downloaded update.".to_string());
-        }
-
-        let _ = app.emit(
-            "vpn://update-progress",
-            UpdateProgressEvent {
-                downloaded_bytes: downloaded,
-                total_bytes: total,
-                percent: 100,
-                stage: "launching".to_string(),
-            },
-        );
-
-        #[cfg(windows)]
-        {
-            if safe_name.to_ascii_lowercase().ends_with(".msi") {
-                Command::new(crate::models::windows_system32_exe("msiexec.exe"))
-                    .args(["/i", &dest.to_string_lossy()])
+            #[cfg(target_os = "macos")]
+            {
+                Command::new("/usr/bin/open")
+                    .arg(&dest)
                     .spawn()
-                    .map_err(|e| format!("Failed to launch MSI installer: {e}"))?;
-            } else {
-                Command::new(&dest)
-                    .spawn()
-                    .map_err(|e| format!("Failed to launch installer: {e}"))?;
+                    .map_err(|e| format!("Failed to open update package: {e}"))?;
             }
-        }
-        #[cfg(target_os = "macos")]
-        {
-            Command::new("/usr/bin/open")
-                .arg(&dest)
-                .spawn()
-                .map_err(|e| format!("Failed to open update package: {e}"))?;
-        }
-        #[cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios"))))]
-        {
-            let _ = Command::new("xdg-open").arg(&dest).spawn();
-        }
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios"))))]
+            {
+                let _ = Command::new("xdg-open").arg(&dest).spawn();
+            }
 
-        let _ = app.emit(
-            "vpn://update-progress",
-            UpdateProgressEvent {
-                downloaded_bytes: downloaded,
-                total_bytes: total,
-                percent: 100,
-                stage: "done".to_string(),
-            },
-        );
+            let _ = app.emit(
+                "vpn://update-progress",
+                UpdateProgressEvent {
+                    downloaded_bytes: downloaded,
+                    total_bytes: total,
+                    percent: 100,
+                    stage: "done".to_string(),
+                },
+            );
 
-        Ok(dest.to_string_lossy().to_string())
-    })
-    .await
-    .map_err(|e| format!("Update task failed: {e}"))?
+            Ok(dest.to_string_lossy().to_string())
+        })
+        .await
+        .map_err(|e| format!("Update task failed: {e}"))?
+    }
 }
 
 #[tauri::command]

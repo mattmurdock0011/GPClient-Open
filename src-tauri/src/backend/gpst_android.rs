@@ -602,11 +602,18 @@ impl AndroidVpnBackend {
                             chosen.name, chosen.host
                         ),
                     );
-                    let cached_gw_pin = if extract_bare_host_android(&chosen.host)
-                        .eq_ignore_ascii_case(&extract_bare_host_android(&profile.server))
-                    {
+                    let same_host = extract_bare_host_android(&chosen.host)
+                        .eq_ignore_ascii_case(&extract_bare_host_android(&profile.server));
+                    let cached_gw_pin = if same_host {
                         pin_opt
                     } else {
+                        if pin_opt.is_some() && settings.ignore_cert_errors {
+                            self.fail_with(
+                                "Gateway host differs from pinned portal host while Ignore Certificate Errors is enabled; refusing unpinned downgrade."
+                                    .to_string(),
+                            );
+                            return;
+                        }
                         None
                     };
                     let cached_gw_client = match gp_auth::build_http_client_pinned_with_proxy(
@@ -878,7 +885,7 @@ impl AndroidVpnBackend {
 
                     self.emit_gateways_cached(
                         profile.id.clone(),
-                        policy.gateways.clone(),
+                        safe_gateways.clone(),
                         Some(chosen.name.clone()),
                     );
 
@@ -1156,6 +1163,9 @@ impl AndroidVpnBackend {
             let mut rt = self.runtime.lock().unwrap();
             rt.tun_fd = -1;
             rt.active = false;
+            rt.active_gateway_host.clear();
+            rt.active_cert_pin.clear();
+            rt.active_identity = None;
             rt.active_jnlp_cookie.zeroize();
             rt.active_proxy_url.zeroize();
         }
@@ -1546,16 +1556,10 @@ impl AndroidVpnBackend {
         total_tx: &mut u64,
         latency_atomic: &Arc<AtomicI32>,
     ) -> Result<GpstExitReason, String> {
-        let bare_host = gateway
-            .host
-            .trim()
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .trim_end_matches('/');
-        let (host_only, port) = match bare_host.rsplit_once(':') {
-            Some((h, p)) => (h, p.parse::<u16>().unwrap_or(443)),
-            None => (bare_host, 443),
+        let Some((host_only, port)) = crate::models::parse_host_port(&gateway.host, 443) else {
+            return Err("Invalid GlobalProtect gateway host.".to_string());
         };
+        let host_only = host_only.as_str();
 
         let active_proxy = {
             let p = self.runtime.lock().unwrap().active_proxy_url.clone();
@@ -1779,13 +1783,22 @@ impl AndroidVpnBackend {
             }
         };
 
-        let bare = profile
-            .server
-            .trim()
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .trim_end_matches('/');
-        let host_port = bare.split('/').next().unwrap_or(bare);
+        let Some((host_only_str, port)) = crate::models::parse_host_port(&profile.server, 443) else {
+            self.fail_with("Invalid AnyConnect server address.".to_string());
+            return;
+        };
+        let host_only = host_only_str.as_str();
+        let host_fmt = if host_only.contains(':') {
+            format!("[{host_only}]")
+        } else {
+            host_only.to_string()
+        };
+        let host_port = if port == 443 {
+            host_fmt
+        } else {
+            format!("{host_fmt}:{port}")
+        };
+        let bare = host_port.as_str();
         let origin = format!("https://{host_port}");
         self.emit_log("INFO", format!("[GPClient Open] Connecting to Cisco AnyConnect: {host_port}"));
 
@@ -1838,7 +1851,7 @@ impl AndroidVpnBackend {
                             self.fail_with("Connection cancelled.".to_string());
                             return;
                         };
-                        Some(code)
+                        Some(Zeroizing::new(code))
                     } else {
                         None
                     };
@@ -1850,23 +1863,23 @@ impl AndroidVpnBackend {
                         }
                     };
                     let secret = if is_challenge {
-                        otp_opt.as_deref().unwrap_or("")
+                        otp_opt.as_deref().map(|s| s.as_str()).unwrap_or("")
                     } else {
                         &password
                     };
-                    let reply_xml = cstp_proto::build_auth_reply_xml(
+                    let reply_xml = Zeroizing::new(cstp_proto::build_auth_reply_xml(
                         &opaque_xml,
                         &group,
                         &username,
                         secret,
-                        otp_opt.as_deref(),
-                    );
+                        otp_opt.as_deref().map(|s| s.as_str()),
+                    ));
                     let next_body = match client
                         .post(&post_url)
                         .header("X-Transcend-Version", "1")
                         .header("X-Aggregate-Auth", "1")
                         .header(reqwest::header::CONTENT_TYPE, "application/xml; charset=utf-8")
-                        .body(reply_xml)
+                        .body((*reply_xml).clone())
                         .send()
                     {
                         Ok(r) => r.text().unwrap_or_default(),
@@ -1889,10 +1902,6 @@ impl AndroidVpnBackend {
             return;
         };
 
-        let (host_only, port) = match host_port.rsplit_once(':') {
-            Some((h, p)) => (h, p.parse::<u16>().unwrap_or(443)),
-            None => (host_port, 443),
-        };
         let proxy_opt = {
             let p = settings.proxy_url.trim();
             if p.is_empty() { None } else { Some(p) }
@@ -2205,13 +2214,22 @@ X-CSTP-Address-Type: IPv4\r\n\r\n",
             }
         };
 
-        let bare = profile
-            .server
-            .trim()
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .trim_end_matches('/');
-        let host_port = bare.split('/').next().unwrap_or(bare);
+        let Some((host_only_str, port)) = crate::models::parse_host_port(&profile.server, 443) else {
+            self.fail_with("Invalid FortiGate server address.".to_string());
+            return;
+        };
+        let host_only = host_only_str.as_str();
+        let host_fmt = if host_only.contains(':') {
+            format!("[{host_only}]")
+        } else {
+            host_only.to_string()
+        };
+        let host_port = if port == 443 {
+            host_fmt
+        } else {
+            format!("{host_fmt}:{port}")
+        };
+        let bare = host_port.as_str();
         let origin = format!("https://{host_port}");
         self.emit_log("INFO", format!("[GPClient Open] Fortinet FortiGate SSL VPN connecting: {host_port}"));
 
@@ -2255,7 +2273,7 @@ X-CSTP-Address-Type: IPv4\r\n\r\n",
                 magic,
                 tokeninfo,
             } => {
-                let Some(otp) = self.wait_for_sms(&prompt) else {
+                let Some(otp) = self.wait_for_sms(&prompt).map(Zeroizing::new) else {
                     self.fail_with("Connection cancelled.".to_string());
                     return;
                 };
@@ -2350,10 +2368,6 @@ X-CSTP-Address-Type: IPv4\r\n\r\n",
             !settings.proxy_url.trim().is_empty(),
         );
 
-        let (host_only, port) = match host_port.rsplit_once(':') {
-            Some((h, p)) => (h, p.parse::<u16>().unwrap_or(443)),
-            None => (host_port, 443),
-        };
         let proxy_opt = {
             let p = settings.proxy_url.trim();
             if p.is_empty() { None } else { Some(p) }
@@ -2721,17 +2735,22 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
         let password = Zeroizing::new(password);
         let stop_flag = self.runtime.lock().unwrap().stop_flag.clone();
 
-        let bare = profile
-            .server
-            .trim()
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .trim_end_matches('/');
-        let host_port = bare.split('/').next().unwrap_or(bare);
-        let (host_only, port) = match host_port.rsplit_once(':') {
-            Some((h, p)) => (h, p.parse::<u16>().unwrap_or(443)),
-            None => (host_port, 443),
+        let Some((host_only_str, port)) = crate::models::parse_host_port(&profile.server, 443) else {
+            self.fail_with("Invalid Ivanti / Pulse server address.".to_string());
+            return;
         };
+        let host_only = host_only_str.as_str();
+        let host_fmt = if host_only.contains(':') {
+            format!("[{host_only}]")
+        } else {
+            host_only.to_string()
+        };
+        let host_port_str = if port == 443 {
+            host_fmt
+        } else {
+            format!("{host_fmt}:{port}")
+        };
+        let host_port = host_port_str.as_str();
         let origin = format!("https://{host_port}");
 
         self.emit_log(
@@ -2834,7 +2853,11 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
                 if !cookie_hdr.is_empty() {
                     req_b = req_b.header(reqwest::header::COOKIE, &cookie_hdr);
                 }
-                let resp2 = match req_b.send() {
+                let resp2_res = req_b.send();
+                for (_, v) in &mut chal_form {
+                    v.zeroize();
+                }
+                let resp2 = match resp2_res {
                     Ok(r) => r,
                     Err(e) => {
                         self.fail_with(gp_auth::format_reqwest_error(
@@ -3241,17 +3264,22 @@ Cookie: {}\r\n\r\n",
             return;
         }
         let stop_flag = self.runtime.lock().unwrap().stop_flag.clone();
-        let bare = profile
-            .server
-            .trim()
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .trim_end_matches('/');
-        let host_port = bare.split('/').next().unwrap_or(bare);
-        let (host_only, port) = match host_port.rsplit_once(':') {
-            Some((h, p)) => (h, p.parse::<u16>().unwrap_or(443)),
-            None => (host_port, 443),
+        let Some((host_only_str, port)) = crate::models::parse_host_port(&profile.server, 443) else {
+            self.fail_with("Invalid Juniper NC server address.".to_string());
+            return;
         };
+        let host_only = host_only_str.as_str();
+        let host_fmt = if host_only.contains(':') {
+            format!("[{host_only}]")
+        } else {
+            host_only.to_string()
+        };
+        let host_port_str = if port == 443 {
+            host_fmt
+        } else {
+            format!("{host_fmt}:{port}")
+        };
+        let host_port = host_port_str.as_str();
         let origin = format!("https://{host_port}");
 
         self.emit_log(
@@ -3350,7 +3378,11 @@ Cookie: {}\r\n\r\n",
                 if !cookie_hdr.is_empty() {
                     req_b = req_b.header(reqwest::header::COOKIE, &cookie_hdr);
                 }
-                let resp2 = match req_b.send() {
+                let resp2_res = req_b.send();
+                for (_, v) in &mut chal_form {
+                    v.zeroize();
+                }
+                let resp2 = match resp2_res {
                     Ok(r) => r,
                     Err(e) => {
                         self.fail_with(gp_auth::format_reqwest_error(
@@ -3720,17 +3752,22 @@ Cookie: {}\r\n\r\n",
             return;
         }
         let stop_flag = self.runtime.lock().unwrap().stop_flag.clone();
-        let bare = profile
-            .server
-            .trim()
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .trim_end_matches('/');
-        let host_port = bare.split('/').next().unwrap_or(bare);
-        let (host_only, port) = match host_port.rsplit_once(':') {
-            Some((h, p)) => (h, p.parse::<u16>().unwrap_or(443)),
-            None => (host_port, 443),
+        let Some((host_only_str, port)) = crate::models::parse_host_port(&profile.server, 443) else {
+            self.fail_with("Invalid F5 BIG-IP server address.".to_string());
+            return;
         };
+        let host_only = host_only_str.as_str();
+        let host_fmt = if host_only.contains(':') {
+            format!("[{host_only}]")
+        } else {
+            host_only.to_string()
+        };
+        let host_port_str = if port == 443 {
+            host_fmt
+        } else {
+            format!("{host_fmt}:{port}")
+        };
+        let host_port = host_port_str.as_str();
         let origin = format!("https://{host_port}");
 
         self.emit_log(
@@ -3846,7 +3883,11 @@ Cookie: {}\r\n\r\n",
                 if let Some(ref s) = cur_sess {
                     req2 = req2.header(reqwest::header::COOKIE, format!("MRHSession={s}"));
                 }
-                let resp2 = match req2.send() {
+                let resp2_res = req2.send();
+                for (_, v) in &mut chal_form {
+                    v.zeroize();
+                }
+                let resp2 = match resp2_res {
                     Ok(r) => r,
                     Err(e) => {
                         self.fail_with(gp_auth::format_reqwest_error(
@@ -4326,17 +4367,22 @@ Cookie: {}\r\n\r\n",
             return;
         }
         let stop_flag = self.runtime.lock().unwrap().stop_flag.clone();
-        let bare = profile
-            .server
-            .trim()
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .trim_end_matches('/');
-        let host_port = bare.split('/').next().unwrap_or(bare);
-        let (host_only, port) = match host_port.rsplit_once(':') {
-            Some((h, p)) => (h, p.parse::<u16>().unwrap_or(443)),
-            None => (host_port, 443),
+        let Some((host_only_str, port)) = crate::models::parse_host_port(&profile.server, 443) else {
+            self.fail_with("Invalid Array VPN server address.".to_string());
+            return;
         };
+        let host_only = host_only_str.as_str();
+        let host_fmt = if host_only.contains(':') {
+            format!("[{host_only}]")
+        } else {
+            host_only.to_string()
+        };
+        let host_port_str = if port == 443 {
+            host_fmt
+        } else {
+            format!("{host_fmt}:{port}")
+        };
+        let host_port = host_port_str.as_str();
         let origin = format!("https://{host_port}");
 
         self.emit_log(
@@ -4434,7 +4480,11 @@ Cookie: {}\r\n\r\n",
                 if !cookie_hdr.is_empty() {
                     req2 = req2.header(reqwest::header::COOKIE, &cookie_hdr);
                 }
-                let resp2 = match req2.send() {
+                let resp2_res = req2.send();
+                for (_, v) in &mut chal_form {
+                    v.zeroize();
+                }
+                let resp2 = match resp2_res {
                     Ok(r) => r,
                     Err(e) => {
                         self.fail_with(gp_auth::format_reqwest_error(
@@ -5061,7 +5111,13 @@ fn normalize_valid_cidr(raw: &str) -> Option<String> {
         return None;
     }
     let ip: Ipv4Addr = ip_str.parse().ok()?;
-    Some(format!("{ip}/{prefix}"))
+    let mask_u32 = if prefix == 0 {
+        0u32
+    } else {
+        !0u32 << (32 - prefix)
+    };
+    let network_ip = Ipv4Addr::from(u32::from(ip) & mask_u32);
+    Some(format!("{network_ip}/{prefix}"))
 }
 
 fn resolve_route_entry_android(raw: &str, skip_local_dns: bool) -> Vec<String> {
@@ -5105,7 +5161,16 @@ fn resolve_route_entry_android(raw: &str, skip_local_dns: bool) -> Vec<String> {
     if let Ok(addrs) = (trimmed, 443u16).to_socket_addrs() {
         for sock in addrs {
             if let std::net::SocketAddr::V4(v4) = sock {
-                let cidr = format!("{}/32", v4.ip());
+                let ip = *v4.ip();
+                if ip.is_unspecified()
+                    || ip.is_loopback()
+                    || ip.is_link_local()
+                    || ip.is_multicast()
+                    || ip.is_broadcast()
+                {
+                    continue;
+                }
+                let cidr = format!("{ip}/32");
                 if !out.contains(&cidr) {
                     out.push(cidr);
                 }
@@ -5174,14 +5239,8 @@ fn spawn_android_latency_probe(
     }
     let lat_clone = Arc::clone(&latency);
     std::thread::spawn(move || {
-        let bare = host
-            .trim()
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .trim_end_matches('/');
-        let (host_only, port) = match bare.rsplit_once(':') {
-            Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(443)),
-            None => (bare.to_string(), 443),
+        let Some((host_only, port)) = crate::models::parse_host_port(&host, 443) else {
+            return;
         };
         while !stop_flag.load(Ordering::SeqCst) {
             if let Some(addr) = (host_only.as_str(), port)
@@ -5215,6 +5274,12 @@ fn read_atomic_latency(lat: &Arc<AtomicI32>) -> Option<u32> {
     }
 }
 
+fn clear_jni_exception(env: &mut JNIEnv<'_>) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
+
 /// Calls Kotlin `org.gpclientopen.desktop.VpnBridge.establishTunnel(...)` via JNI using
 /// the Android `JavaVM` + `Context` registered by Tauri (`ndk_context`).
 #[allow(clippy::too_many_arguments)]
@@ -5237,45 +5302,45 @@ fn jni_establish_vpn_tunnel(
         .map_err(|e| format!("Failed to attach JNI thread: {e}"))?;
 
     let context_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
-    let class_loader = env
-        .call_method(&context_obj, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
-        .map_err(|e| format!("Failed to acquire ClassLoader: {e}"))?
-        .l()
-        .map_err(|e| format!("Failed to resolve ClassLoader object: {e}"))?;
+    let res = (|| -> Result<i32, String> {
+        let class_loader = env
+            .call_method(&context_obj, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
+            .map_err(|e| format!("Failed to acquire ClassLoader: {e}"))?
+            .l()
+            .map_err(|e| format!("Failed to resolve ClassLoader object: {e}"))?;
 
-    let class_name = env
-        .new_string("org.gpclientopen.desktop.VpnBridge")
-        .map_err(|e| e.to_string())?;
-    let bridge_class_obj = env
-        .call_method(
-            class_loader,
-            "loadClass",
-            "(Ljava/lang/String;)Ljava/lang/Class;",
-            &[JValue::Object(&class_name)],
-        )
-        .map_err(|e| format!("Failed to load VpnBridge class: {e}"))?
-        .l()
-        .map_err(|e| e.to_string())?;
-    let bridge_class: jni::objects::JClass<'_> = bridge_class_obj.into();
+        let class_name = env
+            .new_string("org.gpclientopen.desktop.VpnBridge")
+            .map_err(|e| e.to_string())?;
+        let bridge_class_obj = env
+            .call_method(
+                class_loader,
+                "loadClass",
+                "(Ljava/lang/String;)Ljava/lang/Class;",
+                &[JValue::Object(&class_name)],
+            )
+            .map_err(|e| format!("Failed to load VpnBridge class: {e}"))?
+            .l()
+            .map_err(|e| e.to_string())?;
+        let bridge_class: jni::objects::JClass<'_> = bridge_class_obj.into();
 
-    let j_ip = env.new_string(ip_address).map_err(|e| e.to_string())?;
-    let j_dns = env
-        .new_string(dns_servers.join(","))
-        .map_err(|e| e.to_string())?;
-    let j_inc = env
-        .new_string(include_routes.join(","))
-        .map_err(|e| e.to_string())?;
-    let j_exc = env
-        .new_string(exclude_routes.join(","))
-        .map_err(|e| e.to_string())?;
-    let j_srv = env.new_string(server_name).map_err(|e| e.to_string())?;
-    let j_split_mode = env.new_string(split_mode).map_err(|e| e.to_string())?;
-    let j_split_apps = env
-        .new_string(split_apps.join(","))
-        .map_err(|e| e.to_string())?;
+        let j_ip = env.new_string(ip_address).map_err(|e| e.to_string())?;
+        let j_dns = env
+            .new_string(dns_servers.join(","))
+            .map_err(|e| e.to_string())?;
+        let j_inc = env
+            .new_string(include_routes.join(","))
+            .map_err(|e| e.to_string())?;
+        let j_exc = env
+            .new_string(exclude_routes.join(","))
+            .map_err(|e| e.to_string())?;
+        let j_srv = env.new_string(server_name).map_err(|e| e.to_string())?;
+        let j_split_mode = env.new_string(split_mode).map_err(|e| e.to_string())?;
+        let j_split_apps = env
+            .new_string(split_apps.join(","))
+            .map_err(|e| e.to_string())?;
 
-    let fd = env
-        .call_static_method(
+        env.call_static_method(
             bridge_class,
             "establishTunnel",
             "(Landroid/content/Context;Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)I",
@@ -5294,10 +5359,13 @@ fn jni_establish_vpn_tunnel(
         )
         .map_err(|e| format!("VpnBridge.establishTunnel call failed: {e}"))?
         .i()
-        .map_err(|e| e.to_string())?;
-
+        .map_err(|e| e.to_string())
+    })();
+    if res.is_err() {
+        clear_jni_exception(&mut env);
+    }
     let _ = &context_obj;
-    Ok(fd)
+    res
 }
 
 pub fn jni_get_system_language() -> String {
@@ -5320,6 +5388,7 @@ pub fn jni_get_system_language() -> String {
         env.get_string(&j_str).ok().map(|s| s.to_string_lossy().into_owned())
     })()
     .unwrap_or_else(|| "en".to_string());
+    clear_jni_exception(&mut env);
     let _ = &context_obj;
     lang
 }
@@ -5349,6 +5418,7 @@ pub fn jni_get_active_dns_servers() -> Vec<String> {
         env.get_string(&j_str).ok().map(|s| s.to_string_lossy().into_owned())
     })()
     .unwrap_or_default();
+    clear_jni_exception(&mut env);
     let _ = &context_obj;
     csv.split(',')
         .map(|s| s.trim().to_string())
@@ -5372,6 +5442,7 @@ pub fn jni_open_system_vpn_settings() -> Result<(), String> {
             &[JValue::Object(&context_obj)],
         );
     }
+    clear_jni_exception(&mut env);
     let _ = &context_obj;
     Ok(())
 }
@@ -5385,35 +5456,39 @@ fn jni_stop_vpn_service() -> Result<(), String> {
         .map_err(|e| format!("Failed to attach JNI thread: {e}"))?;
 
     let context_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
-    let class_loader = env
-        .call_method(&context_obj, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
-        .map_err(|e| e.to_string())?
-        .l()
-        .map_err(|e| e.to_string())?;
+    let res = (|| -> Result<(), String> {
+        let class_loader = env
+            .call_method(&context_obj, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
+            .map_err(|e| e.to_string())?
+            .l()
+            .map_err(|e| e.to_string())?;
 
-    let class_name = env
-        .new_string("org.gpclientopen.desktop.VpnBridge")
-        .map_err(|e| e.to_string())?;
-    let bridge_class_obj = env
-        .call_method(
-            class_loader,
-            "loadClass",
-            "(Ljava/lang/String;)Ljava/lang/Class;",
-            &[JValue::Object(&class_name)],
-        )
-        .map_err(|e| e.to_string())?
-        .l()
-        .map_err(|e| e.to_string())?;
-    let bridge_class: jni::objects::JClass<'_> = bridge_class_obj.into();
+        let class_name = env
+            .new_string("org.gpclientopen.desktop.VpnBridge")
+            .map_err(|e| e.to_string())?;
+        let bridge_class_obj = env
+            .call_method(
+                class_loader,
+                "loadClass",
+                "(Ljava/lang/String;)Ljava/lang/Class;",
+                &[JValue::Object(&class_name)],
+            )
+            .map_err(|e| e.to_string())?
+            .l()
+            .map_err(|e| e.to_string())?;
+        let bridge_class: jni::objects::JClass<'_> = bridge_class_obj.into();
 
-    let _ = env.call_static_method(
-        bridge_class,
-        "stopTunnel",
-        "(Landroid/content/Context;)V",
-        &[JValue::Object(&context_obj)],
-    );
+        let _ = env.call_static_method(
+            bridge_class,
+            "stopTunnel",
+            "(Landroid/content/Context;)V",
+            &[JValue::Object(&context_obj)],
+        );
+        Ok(())
+    })();
+    clear_jni_exception(&mut env);
     let _ = &context_obj;
-    Ok(())
+    res
 }
 
 static SMS_OTP_APP_HANDLE: LazyLock<Mutex<Option<tauri::AppHandle>>> =
@@ -5473,6 +5548,7 @@ pub fn jni_encrypt_vault(plaintext: &str) -> Option<String> {
         let j_str = JString::from(out_obj);
         env.get_string(&j_str).ok().map(|s| s.to_string_lossy().into_owned())
     })();
+    clear_jni_exception(&mut env);
     let _ = &context_obj;
     res
 }
@@ -5498,6 +5574,7 @@ pub fn jni_decrypt_vault(stored: &str) -> Option<String> {
         let j_str = JString::from(out_obj);
         env.get_string(&j_str).ok().map(|s| s.to_string_lossy().into_owned())
     })();
+    clear_jni_exception(&mut env);
     let _ = &context_obj;
     res
 }
@@ -5524,6 +5601,7 @@ pub fn jni_is_biometric_available() -> bool {
         .ok()
     })()
     .unwrap_or(false);
+    clear_jni_exception(&mut env);
     let _ = &context_obj;
     res
 }
@@ -5552,6 +5630,7 @@ pub fn jni_authenticate_biometric(title: &str, subtitle: &str) -> bool {
         .ok()
     })()
     .unwrap_or(false);
+    clear_jni_exception(&mut env);
     let _ = &context_obj;
     res
 }
@@ -5581,6 +5660,7 @@ pub fn jni_list_installed_apps() -> Vec<InstalledAppInfo> {
         env.get_string(&j_str).ok().map(|s| s.to_string_lossy().into_owned())
     })()
     .unwrap_or_default();
+    clear_jni_exception(&mut env);
     let _ = &context_obj;
     serde_json::from_str(&raw).unwrap_or_default()
 }
@@ -5608,6 +5688,7 @@ pub fn jni_get_current_wifi_ssid() -> Option<String> {
             .map(|s| s.to_string_lossy().into_owned())
             .filter(|s| !s.trim().is_empty())
     })();
+    clear_jni_exception(&mut env);
     let _ = &context_obj;
     res
 }
@@ -5650,6 +5731,7 @@ pub fn jni_update_tile_state(state_code: i32, subtitle: &str) {
                                 ],
                             );
                         }
+    clear_jni_exception(&mut env);
     let _ = &context_obj;
 }
 
@@ -5890,6 +5972,7 @@ pub fn jni_start_sms_consent() {
     })()
     .unwrap_or(false);
 
+    clear_jni_exception(&mut env);
     let _ = &context_obj;
     SMS_CONSENT_ACTIVE.store(started, Ordering::SeqCst);
 }
@@ -5926,6 +6009,7 @@ pub fn jni_stop_sms_consent() {
                             &[JValue::Object(&context_obj)],
                         );
                     }
+    clear_jni_exception(&mut env);
     let _ = &context_obj;
 }
 
@@ -5939,7 +6023,10 @@ pub extern "system" fn Java_org_gpclientopen_desktop_SmsConsentBridge_nativeOnSm
 ) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         SMS_CONSENT_ACTIVE.store(false, Ordering::SeqCst);
-        let Ok(sms_text) = env.get_string(&message).map(|s| s.to_string_lossy().into_owned()) else {
+        let Ok(sms_text) = env
+            .get_string(&message)
+            .map(|s| Zeroizing::new(s.to_string_lossy().into_owned()))
+        else {
             return;
         };
 
@@ -5951,7 +6038,7 @@ pub extern "system" fn Java_org_gpclientopen_desktop_SmsConsentBridge_nativeOnSm
             return;
         };
 
-        match gp_auth::extract_otp_from_sms(&sms_text) {
+        match gp_auth::extract_otp_from_sms(&sms_text).map(Zeroizing::new) {
             Some(code) => {
                 if let Some(st) = app_handle.try_state::<crate::commands::AppState>() {
                     st.backend.emit_external_log(
@@ -5959,7 +6046,7 @@ pub extern "system" fn Java_org_gpclientopen_desktop_SmsConsentBridge_nativeOnSm
                         "[GPClient Open] SMS OTP captured and pre-filled.".to_string(),
                     );
                 }
-                let _ = app_handle.emit("vpn://sms-otp", code);
+                let _ = app_handle.emit("vpn://sms-otp", code.as_str());
             }
             None => {
                 if let Some(st) = app_handle.try_state::<crate::commands::AppState>() {

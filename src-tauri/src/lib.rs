@@ -472,7 +472,7 @@ pub fn run() {
                         match action {
                             managed_policy::CliLaunchAction::ConnectByQuery(query) => {
                                 let q_low = query.trim().to_ascii_lowercase();
-                                let (prof_opt, sets) = {
+                                let (prof_opt, sets, store_snap) = {
                                     let mut store = st.store.lock().unwrap();
                                     let found = store
                                         .profiles
@@ -488,9 +488,10 @@ pub fn run() {
                                         store.active_profile_id = Some(p.id.clone());
                                         let _ = st.storage.save_store(&store);
                                     }
-                                    (found, store.settings.clone())
+                                    (found, store.settings.clone(), store.clone())
                                 };
                                 if let Some(profile) = prof_opt {
+                                    let _ = handle_cli.emit("vpn://store", store_snap);
                                     let pw_opt = st.storage.get_password(&profile.id).or_else(|| {
                                         (profile.protocol == models::VpnProtocol::Gp)
                                             .then(String::new)
@@ -898,7 +899,13 @@ fn handle_tray_profile_click(app: &tauri::AppHandle, profile_id: String) {
     let cur = st.backend.status();
     let already_this = matches!(
         cur.state,
-        VpnState::Connected | VpnState::Connecting | VpnState::WaitingForSms | VpnState::VerifyingSms
+        VpnState::Connected
+            | VpnState::Connecting
+            | VpnState::WaitingForSms
+            | VpnState::VerifyingSms
+            | VpnState::WaitingForSaml
+            | VpnState::WaitingForGatewaySelection
+            | VpnState::WaitingForCertApproval
     ) && cur.active_profile_id.as_deref() == Some(profile.id.as_str());
 
     if already_this {
@@ -1063,7 +1070,8 @@ fn open_desktop_saml_window(
 
     if let Ok(win) = builder
         .on_navigation(move |nav_url| {
-            if let Some((user, cookie)) = backend::gp_auth::parse_saml_callback_url_for_host(
+            use zeroize::Zeroize;
+            if let Some((mut user, mut cookie)) = backend::gp_auth::parse_saml_callback_url_for_host(
                 nav_url.as_str(),
                 if expected_host_for_nav.trim().is_empty() {
                     None
@@ -1081,6 +1089,10 @@ fn open_desktop_saml_window(
                 *ACTIVE_SAML_URL.lock().unwrap() = None;
                 if let Some(st) = app_for_nav.try_state::<AppState>() {
                     let _ = st.backend.submit_saml(&cookie, user.as_deref());
+                }
+                cookie.zeroize();
+                if let Some(ref mut u) = user {
+                    u.zeroize();
                 }
                 if let Some(w) = app_for_nav.get_webview_window(&label_for_nav) {
                     let _ = w.close();

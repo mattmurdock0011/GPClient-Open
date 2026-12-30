@@ -743,6 +743,7 @@ impl OpenConnectDesktopBackend {
         original_portal_profile: Option<VpnProfile>,
         selected_gateway_name: Option<String>,
     ) -> Result<(), String> {
+        let password = zeroize::Zeroizing::new(password);
         let oc_path = resolve_verified_openconnect_path(&settings.openconnect_path)?;
         let proxy_env_val =
             proxy_env_for_openconnect(&settings.proxy_url)?.map(zeroize::Zeroizing::new);
@@ -791,8 +792,8 @@ impl OpenConnectDesktopBackend {
             rt.session_generation = rt.session_generation.wrapping_add(1);
             let cur_gen = rt.session_generation;
 
-            rt.pending_password = password.clone();
-            rt.session_password = password;
+            rt.pending_password = (*password).clone();
+            rt.session_password = (*password).clone();
             rt.pending_cert_password = self
                 .storage
                 .get_client_cert_password(&profile.id)
@@ -2461,13 +2462,14 @@ impl OpenConnectDesktopBackend {
     }
 
     fn start_desktop_telemetry_loop(self: &Arc<Self>, assigned_ip: String) {
-        {
+        let session_gen = {
             let mut rt = self.runtime.lock().unwrap();
             if rt.telemetry_running {
                 return;
             }
             rt.telemetry_running = true;
-        }
+            rt.session_generation
+        };
         let backend = Arc::clone(self);
         std::thread::spawn(move || {
             let mut baseline: Option<(u64, u64)> = None;
@@ -2480,7 +2482,10 @@ impl OpenConnectDesktopBackend {
                 std::thread::sleep(Duration::from_secs(2));
                 let (active_server, auto_wake_enabled, proxy_active, proc_running) = {
                     let rt = backend.runtime.lock().unwrap();
-                    if rt.status.state != VpnState::Connected || !rt.telemetry_running {
+                    if rt.session_generation != session_gen
+                        || rt.status.state != VpnState::Connected
+                        || !rt.telemetry_running
+                    {
                         break;
                     }
                     (
@@ -2519,17 +2524,21 @@ impl OpenConnectDesktopBackend {
                         // Give NIC / Wi-Fi a short moment to come back up, then check gateway reachability.
                         // Never bypass a configured corporate proxy with direct TCP probes.
                         let mut reachable = proxy_active && proc_running;
-                        if !proxy_active {
-                            let host_clean = extract_bare_host(&active_server);
+                        if !proxy_active
+                            && let Some((host_clean, port)) =
+                                crate::models::parse_host_port(&active_server, 443)
+                        {
                             for _ in 0..4 {
                                 std::thread::sleep(Duration::from_secs(2));
                                 if let Some(rtt) =
-                                    probe_tcp_rtt(&host_clean, 443, Duration::from_millis(1500))
+                                    probe_tcp_rtt(&host_clean, port, Duration::from_millis(1500))
                                 {
                                     let ms = rtt.as_millis().max(1) as u32;
                                     let snap_opt = {
                                         let mut rt = backend.runtime.lock().unwrap();
-                                        if rt.status.state == VpnState::Connected {
+                                        if rt.session_generation == session_gen
+                                            && rt.status.state == VpnState::Connected
+                                        {
                                             rt.status.latency_ms = Some(ms);
                                             Some(rt.status.clone())
                                         } else {
@@ -2548,7 +2557,8 @@ impl OpenConnectDesktopBackend {
                         // If the tunnel process died or gateway timed out across sleep (>120s), trigger clean auto-recovery
                         let should_recover = (!proc_running || (!reachable && secs >= 60)) && {
                             let rt = backend.runtime.lock().unwrap();
-                            rt.status.state == VpnState::Connected
+                            rt.session_generation == session_gen
+                                && rt.status.state == VpnState::Connected
                                 && !rt.user_requested_disconnect
                                 && rt
                                     .last_wake_reconnect_at
@@ -2596,13 +2606,14 @@ impl OpenConnectDesktopBackend {
                 // Live gateway RTT latency probe immediately (tick 0) and every ~10 seconds
                 // (skipped when a corporate proxy is active so we never bypass the proxy directly)
                 let mut updated_latency: Option<Option<u32>> = None;
-                if !proxy_active && (tick_count == 0 || tick_count.is_multiple_of(5)) {
-                    let host_clean = extract_bare_host(&active_server);
-                    if !host_clean.is_empty() {
-                        let ms = probe_tcp_rtt(&host_clean, 443, Duration::from_millis(1200))
-                            .map(|d| d.as_millis().max(1) as u32);
-                        updated_latency = Some(ms);
-                    }
+                if !proxy_active
+                    && (tick_count == 0 || tick_count.is_multiple_of(5))
+                    && let Some((host_clean, port)) =
+                        crate::models::parse_host_port(&active_server, 443)
+                {
+                    let ms = probe_tcp_rtt(&host_clean, port, Duration::from_millis(1200))
+                        .map(|d| d.as_millis().max(1) as u32);
+                    updated_latency = Some(ms);
                 }
                 tick_count = tick_count.wrapping_add(1);
 
@@ -2627,7 +2638,9 @@ impl OpenConnectDesktopBackend {
 
                     let snap_opt = {
                         let mut rt = backend.runtime.lock().unwrap();
-                        if rt.status.state == VpnState::Connected {
+                        if rt.session_generation == session_gen
+                            && rt.status.state == VpnState::Connected
+                        {
                             if has_counters {
                                 rt.status.rx_bytes = total_rx;
                                 rt.status.tx_bytes = total_tx;
@@ -2647,7 +2660,10 @@ impl OpenConnectDesktopBackend {
                     }
                 }
             }
-            backend.runtime.lock().unwrap().telemetry_running = false;
+            let mut rt = backend.runtime.lock().unwrap();
+            if rt.session_generation == session_gen {
+                rt.telemetry_running = false;
+            }
         });
     }
 
@@ -3010,11 +3026,18 @@ impl OpenConnectDesktopBackend {
                 ),
             );
 
-            let cached_gw_pin = if extract_bare_host(&chosen.host)
-                .eq_ignore_ascii_case(&extract_bare_host(&portal_profile.server))
-            {
+            let same_host = extract_bare_host(&chosen.host)
+                .eq_ignore_ascii_case(&extract_bare_host(&portal_profile.server));
+            let cached_gw_pin = if same_host {
                 portal_pin_opt
             } else {
+                if portal_pin_opt.is_some() && settings.ignore_cert_errors {
+                    self.fail_native_auth(
+                        "Gateway host differs from pinned portal host while Ignore Certificate Errors is enabled; refusing unpinned downgrade."
+                            .to_string(),
+                    );
+                    return;
+                }
                 None
             };
             let cached_gw_client = match gp_auth::build_http_client_pinned_with_proxy(
@@ -3118,19 +3141,21 @@ impl OpenConnectDesktopBackend {
                 }
                 Ok(GpHttpOutcome::SamlRequired(saml)) => {
                     if let Some(url) = saml.login_url
-                        && let Some((saml_user, prelogin_cookie)) = self.wait_for_native_saml(&url) {
-                            let prelogin_cookie = zeroize::Zeroizing::new(prelogin_cookie);
-                            let eff_user = saml_user.unwrap_or_else(|| username.clone());
-                            if let Ok(GpHttpOutcome::Ready(jnlp_cookie)) = gp_auth::gateway_login(
-                                &cached_gw_client,
-                                &chosen,
-                                &eff_user,
-                                GatewayLoginAuth::PreloginCookie { cookie: &prelogin_cookie },
-                                sel_type,
-                                None,
-                                &identity,
-                                skip_local_dns,
-                            ) {
+                        && let Some((saml_user, prelogin_cookie)) = self.wait_for_native_saml(&url)
+                    {
+                        let prelogin_cookie = zeroize::Zeroizing::new(prelogin_cookie);
+                        let eff_user = saml_user.unwrap_or_else(|| username.clone());
+                        match gp_auth::gateway_login(
+                            &cached_gw_client,
+                            &chosen,
+                            &eff_user,
+                            GatewayLoginAuth::PreloginCookie { cookie: &prelogin_cookie },
+                            sel_type,
+                            None,
+                            &identity,
+                            skip_local_dns,
+                        ) {
+                            Ok(GpHttpOutcome::Ready(jnlp_cookie)) => {
                                 if let Err(err) = self.start_tunnel_with_cookie(
                                     &portal_profile,
                                     &chosen,
@@ -3142,8 +3167,19 @@ impl OpenConnectDesktopBackend {
                                 }
                                 return;
                             }
+                            Ok(_) => {
+                                self.fail_native_auth(
+                                    "SAML gateway authentication did not complete.".to_string(),
+                                );
+                                return;
+                            }
+                            Err(err) => {
+                                self.fail_native_auth(err);
+                                return;
+                            }
                         }
-                    self.fail_native_auth("SAML gateway authentication did not complete.".to_string());
+                    }
+                    self.fail_native_auth("SAML gateway sign-in cancelled.".to_string());
                     return;
                 }
                 Ok(GpHttpOutcome::MfaChallenge { .. }) => {}
@@ -3372,11 +3408,18 @@ impl OpenConnectDesktopBackend {
             best
         };
 
-        let gw_pin_opt = if extract_bare_host(&chosen.host)
-            .eq_ignore_ascii_case(&extract_bare_host(&portal_profile.server))
-        {
+        let same_host = extract_bare_host(&chosen.host)
+            .eq_ignore_ascii_case(&extract_bare_host(&portal_profile.server));
+        let gw_pin_opt = if same_host {
             portal_pin_opt
         } else {
+            if portal_pin_opt.is_some() && settings.ignore_cert_errors {
+                self.fail_native_auth(
+                    "Gateway host differs from pinned portal host while Ignore Certificate Errors is enabled; refusing unpinned downgrade."
+                        .to_string(),
+                );
+                return;
+            }
             None
         };
         let gw_client = match gp_auth::build_http_client_pinned_with_proxy(
@@ -3605,6 +3648,9 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
                     return Err("A VPN connection is already active.".to_string());
                 }
                 rt.native_auth_active = true;
+                rt.session_generation = rt.session_generation.wrapping_add(1);
+                rt.process = None;
+                rt.telemetry_running = false;
                 rt.native_sms_tx = None;
                 rt.native_gw_tx = None;
                 rt.native_saml_tx = None;
@@ -3847,7 +3893,7 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
     }
 
     fn disconnect(&self) -> Result<(), String> {
-        let (sms_tx, gw_tx, saml_tx, proc_opt, snap_opt, cleanup_nrpt, wrapper_opt) = {
+        let (sms_tx, gw_tx, saml_tx, proc_opt, disconnect_gen, snap_opt, cleanup_nrpt, wrapper_opt) = {
             let mut rt = self.runtime.lock().unwrap();
             rt.pending_password.zeroize();
             rt.session_password.zeroize();
@@ -3858,38 +3904,42 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
             rt.native_auth_active = false;
             rt.telemetry_running = false;
             rt.user_requested_disconnect = true;
-            rt.session_generation = rt.session_generation.wrapping_add(1);
             let sms_tx = rt.native_sms_tx.take();
             let gw_tx = rt.native_gw_tx.take();
             let saml_tx = rt.native_saml_tx.take();
             let proc = rt.process.clone();
+            let is_running = proc.as_ref().is_some_and(|p| p.is_running());
             rt.status.pending_sms_prompt = None;
             rt.status.pending_saml_url = None;
             rt.status.pending_gateways.clear();
             rt.status.latency_ms = None;
-            let (wrapper_cleanup, cleanup_nrpt_flag) = if proc.as_ref().map(|p| p.is_running()).unwrap_or(false) {
+
+            if is_running {
+                // Keep `rt.session_generation` unchanged while stopping the active process so
+                // `handle_exit(disconnect_gen, code)` runs cleanly, records session history,
+                // executes post-disconnect hooks, zeroizes HIP cookies, and transitions to Disconnected.
+                let cur_gen = rt.session_generation;
                 rt.status.state = VpnState::Disconnecting;
                 rt.status.message = "Disconnecting cleanly...".to_string();
-                let w = rt.active_vpnc_wrapper_path.take();
-                let nrpt = rt.used_windows_split_hostnames;
-                rt.used_windows_split_hostnames = false;
-                rt.split_dns_nonce = None;
-                (w, nrpt)
+                (sms_tx, gw_tx, saml_tx, proc, Some(cur_gen), Some(rt.status.clone()), false, None)
             } else {
+                rt.session_generation = rt.session_generation.wrapping_add(1);
+                if let Some((_, ref mut cookie, _, _)) = rt.active_gp_hip_ctx {
+                    cookie.zeroize();
+                }
+                rt.active_gp_hip_ctx = None;
+                rt.process = None;
                 let cleanup = rt.used_windows_split_hostnames;
                 rt.used_windows_split_hostnames = false;
                 rt.split_dns_nonce = None;
                 let w = rt.active_vpnc_wrapper_path.take();
                 rt.status.state = VpnState::Disconnected;
                 rt.status.message = "".to_string();
-                (w, cleanup)
-            };
-            let proc_to_stop = if proc.as_ref().map(|p| p.is_running()).unwrap_or(false) {
-                proc
-            } else {
-                None
-            };
-            (sms_tx, gw_tx, saml_tx, proc_to_stop, Some(rt.status.clone()), cleanup_nrpt_flag, wrapper_cleanup)
+                rt.status.assigned_ip.clear();
+                rt.status.tunnel_protocol.clear();
+                rt.status.connected_at_epoch_ms = None;
+                (sms_tx, gw_tx, saml_tx, None, None, Some(rt.status.clone()), cleanup, w)
+            }
         };
 
         #[cfg(windows)]
@@ -3924,17 +3974,67 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
                     "[GPClient Open] Process terminated after timeout.".to_string()
                 },
             );
+
+            // Wait briefly for the PTY waiter thread's `handle_exit(disconnect_gen, code)` callback
+            // to finalize state transition & cleanup; fall back safely if it never arrives.
+            if let Some(expected_gen) = disconnect_gen {
+                let wait_start = Instant::now();
+                while wait_start.elapsed() < Duration::from_millis(1500) {
+                    let done = {
+                        let rt = self.runtime.lock().unwrap();
+                        rt.session_generation != expected_gen
+                            || rt.status.state != VpnState::Disconnecting
+                    };
+                    if done {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+
+                let (fallback_snap, fallback_nrpt, fallback_wrapper) = {
+                    let mut rt = self.runtime.lock().unwrap();
+                    if rt.session_generation == expected_gen
+                        && rt.status.state == VpnState::Disconnecting
+                    {
+                        rt.session_generation = rt.session_generation.wrapping_add(1);
+                        if let Some((_, ref mut cookie, _, _)) = rt.active_gp_hip_ctx {
+                            cookie.zeroize();
+                        }
+                        rt.active_gp_hip_ctx = None;
+                        rt.process = None;
+                        rt.telemetry_running = false;
+                        let nrpt = rt.used_windows_split_hostnames;
+                        rt.used_windows_split_hostnames = false;
+                        rt.split_dns_nonce = None;
+                        let w = rt.active_vpnc_wrapper_path.take();
+                        rt.status.state = VpnState::Disconnected;
+                        rt.status.message = "".to_string();
+                        rt.status.assigned_ip.clear();
+                        rt.status.tunnel_protocol.clear();
+                        rt.status.connected_at_epoch_ms = None;
+                        (Some(rt.status.clone()), nrpt, w)
+                    } else {
+                        (None, false, rt.active_vpnc_wrapper_path.take())
+                    }
+                };
+                if let Some(wrapper_path) = fallback_wrapper {
+                    let _ = std::fs::remove_file(wrapper_path);
+                }
+                #[cfg(windows)]
+                if fallback_nrpt {
+                    spawn_windows_nrpt_cleanup();
+                }
+                #[cfg(not(windows))]
+                let _ = fallback_nrpt;
+                if let Some(snap) = fallback_snap {
+                    self.emit_state(snap);
+                }
+            }
         }
         // Remove wrapper script only after OpenConnect has exited so disconnect script runs cleanly.
         if let Some(wrapper_path) = wrapper_opt {
             let _ = std::fs::remove_file(wrapper_path);
         }
-        #[cfg(windows)]
-        if cleanup_nrpt {
-            spawn_windows_nrpt_cleanup();
-        }
-        #[cfg(not(windows))]
-        let _ = cleanup_nrpt;
         Ok(())
     }
 }
@@ -4255,7 +4355,16 @@ pub fn resolve_route_entry_to_cidrs(raw: &str) -> Vec<(Ipv4Addr, u8, Ipv4Addr)> 
     if let Ok(addrs) = (host.as_str(), 443u16).to_socket_addrs() {
         for sock in addrs {
             if let std::net::SocketAddr::V4(v4) = sock {
-                let entry = (*v4.ip(), 32u8, Ipv4Addr::new(255, 255, 255, 255));
+                let ip = *v4.ip();
+                if ip.is_unspecified()
+                    || ip.is_loopback()
+                    || ip.is_link_local()
+                    || ip.is_multicast()
+                    || ip.is_broadcast()
+                {
+                    continue;
+                }
+                let entry = (ip, 32u8, Ipv4Addr::new(255, 255, 255, 255));
                 if !resolved.contains(&entry) {
                     resolved.push(entry);
                 }
@@ -5969,5 +6078,39 @@ mod tests {
         assert!(ps.contains("Add-DnsClientNrptRule -Namespace 'jira.corp.example' -NameServers @('10.0.0.53','10.0.0.54') -Comment 'GPClientOpen'"));
         assert!(ps.contains("Clear-DnsClientCache"));
         assert!(!ps.contains("calc.exe"));
+    }
+
+    #[test]
+    fn handle_exit_transitions_disconnecting_to_disconnected_for_matching_generation() {
+        let storage = Arc::new(StorageManager::new());
+        let backend = OpenConnectDesktopBackend::new(storage);
+        let active_gen = {
+            let mut rt = backend.runtime.lock().unwrap();
+            rt.session_generation = 7;
+            rt.user_requested_disconnect = true;
+            rt.status.state = VpnState::Disconnecting;
+            rt.status.assigned_ip = "10.44.1.10".to_string();
+            rt.status.connected_at_epoch_ms = Some(Utc::now().timestamp_millis() - 5000);
+            rt.active_gp_hip_ctx = Some((
+                "gw.example.com".to_string(),
+                "authcookie=secret".to_string(),
+                gp_auth::GpClientIdentity::from_settings(&AppSettings::default()),
+                false,
+            ));
+            rt.session_generation
+        };
+
+        // Stale generation must be ignored without clearing current state
+        backend.handle_exit(active_gen - 1, 0);
+        assert_eq!(backend.status().state, VpnState::Disconnecting);
+
+        // Matching generation must complete cleanup and transition cleanly to Disconnected
+        backend.handle_exit(active_gen, 0);
+        let final_status = backend.status();
+        assert_eq!(final_status.state, VpnState::Disconnected);
+        assert!(final_status.assigned_ip.is_empty());
+        let rt = backend.runtime.lock().unwrap();
+        assert!(rt.active_gp_hip_ctx.is_none());
+        assert_eq!(rt.session_generation, active_gen + 1);
     }
 }

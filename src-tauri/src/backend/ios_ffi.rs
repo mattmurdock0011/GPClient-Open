@@ -365,7 +365,10 @@ mod ios_runtime {
 }
 
 #[cfg(target_os = "ios")]
-pub use ios_runtime::{ios_keychain_delete, ios_keychain_get, ios_keychain_set, IosVpnBackend};
+pub use ios_runtime::{
+    ios_authenticate_biometric, ios_is_biometric_available, ios_keychain_delete, ios_keychain_get,
+    ios_keychain_set, IosVpnBackend,
+};
 
 #[cfg(test)]
 mod tests {

@@ -222,7 +222,7 @@ export function App() {
               st.profiles.find((p) => p.id === st.activeProfileId) ?? st.profiles[0];
             if (target && (target.hasSavedPassword || target.protocol === "gp")) {
               window.location.hash = "#/connect";
-              void vpnApi.connectVpn(target.id);
+              void vpnApi.connectVpn(target.id).catch(() => {});
             }
           },
           (prog) => {

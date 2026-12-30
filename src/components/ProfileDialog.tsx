@@ -649,7 +649,14 @@ export function ProfileDialog({
                   <button
                     type="button"
                     className="inline-link-btn"
-                    onClick={() => onClearGatewayCache(editing.id)}
+                    onClick={async () => {
+                      setError(null);
+                      try {
+                        await onClearGatewayCache(editing.id);
+                      } catch (err) {
+                        setError(String(err));
+                      }
+                    }}
                   >
                     {t.clearGatewayCache}
                   </button>
@@ -682,7 +689,14 @@ export function ProfileDialog({
                   <button
                     type="button"
                     className="inline-link-btn"
-                    onClick={() => onClearPassword(editing.id)}
+                    onClick={async () => {
+                      setError(null);
+                      try {
+                        await onClearPassword(editing.id);
+                      } catch (err) {
+                        setError(String(err));
+                      }
+                    }}
                   >
                     {t.clearSavedPassword}
                   </button>
@@ -727,7 +741,14 @@ export function ProfileDialog({
                     <button
                       type="button"
                       className="inline-link-btn"
-                      onClick={() => onClearTotp(editing.id)}
+                      onClick={async () => {
+                        setError(null);
+                        try {
+                          await onClearTotp(editing.id);
+                        } catch (err) {
+                          setError(String(err));
+                        }
+                      }}
                     >
                       {t.clearTotpSecret}
                     </button>
@@ -917,7 +938,14 @@ export function ProfileDialog({
                       <button
                         type="button"
                         className="inline-link-btn"
-                        onClick={() => void onClearCertPassword(editing.id)}
+                        onClick={async () => {
+                          setError(null);
+                          try {
+                            await onClearCertPassword(editing.id);
+                          } catch (err) {
+                            setError(String(err));
+                          }
+                        }}
                       >
                         {t.clearSavedPassword}
                       </button>

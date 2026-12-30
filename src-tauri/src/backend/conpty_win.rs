@@ -8,7 +8,7 @@ use std::os::windows::io::FromRawHandle;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{mpsc, Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -311,6 +311,8 @@ impl ConPtyProcess {
                 running: running.clone(),
             });
 
+            let (reader_done_tx, reader_done_rx) = mpsc::channel::<()>();
+
             // Reader thread (UTF-8 aware with Windows CP_ACP fallback for MinGW/MSVCRT ANSI output)
             thread::spawn(move || {
                 let mut buf = [0u8; 4096];
@@ -339,6 +341,7 @@ impl ConPtyProcess {
                         Err(_) => break,
                     }
                 }
+                let _ = reader_done_tx.send(());
             });
 
             // Waiter thread
@@ -351,9 +354,10 @@ impl ConPtyProcess {
                     GetExitCodeProcess(h_proc, &mut exit_code);
                     waiter_session.running.store(false, Ordering::SeqCst);
 
-                    // Drain final PTY output before closing ConPTY
-                    thread::sleep(Duration::from_millis(140));
+                    // Close ConPTY first so Windows flushes buffered PTY output and sends EOF to the
+                    // reader pipe, then wait for the reader thread to finish delivering tail lines.
                     waiter_session.close_pseudo_console();
+                    let _ = reader_done_rx.recv_timeout(Duration::from_secs(1));
                     on_exit(exit_code as i32);
                 }
             });

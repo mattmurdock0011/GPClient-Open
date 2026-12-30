@@ -585,6 +585,7 @@ export function QrImportDialog({
                 id="inp-qr-pin"
                 type="text"
                 inputMode="numeric"
+                autoComplete="off"
                 maxLength={12}
                 className="text-input mono"
                 value={pin}

@@ -28,12 +28,23 @@ export interface BackupProfileItem {
 
 interface EncryptedVaultEnvelope {
   format: "gpclient-backup";
-  version: 1;
+  version: 1 | 2;
   kdf: "pbkdf2-sha256";
   iter: number;
   salt: string;
   iv: string;
   ct: string;
+}
+
+function buildVaultAad(
+  version: 2,
+  kdf: "pbkdf2-sha256",
+  iter: number
+): Uint8Array<ArrayBuffer> {
+  const encoded = new TextEncoder().encode(`gpclient-backup:v${version}:${kdf}:${iter}`);
+  const out = new Uint8Array(new ArrayBuffer(encoded.byteLength));
+  out.set(encoded);
+  return out;
 }
 
 interface DecryptedBackupPayload {
@@ -110,15 +121,16 @@ export async function createEncryptedBackupFile(
   };
 
   const key = await deriveVaultKey(passphrase, salt, iter);
+  const additionalData = buildVaultAad(2, "pbkdf2-sha256", iter);
   const cipher = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv },
+    { name: "AES-GCM", iv, additionalData },
     key,
     new TextEncoder().encode(JSON.stringify(payload))
   );
 
   const envelope: EncryptedVaultEnvelope = {
     format: "gpclient-backup",
-    version: 1,
+    version: 2,
     kdf: "pbkdf2-sha256",
     iter,
     salt: bytesToBase64(salt),
@@ -155,7 +167,8 @@ export async function decryptBackupFile(
 
   if (
     envelope.format !== "gpclient-backup" ||
-    envelope.version !== 1 ||
+    (envelope.version !== 1 && envelope.version !== 2) ||
+    (envelope.version === 2 && (envelope.kdf !== "pbkdf2-sha256" || typeof envelope.iter !== "number")) ||
     (envelope.kdf !== undefined && envelope.kdf !== "pbkdf2-sha256") ||
     typeof envelope.salt !== "string" ||
     typeof envelope.iv !== "string" ||
@@ -194,11 +207,11 @@ export async function decryptBackupFile(
   let plainBytes: ArrayBuffer;
   try {
     const key = await deriveVaultKey(passphrase, saltBytes, iter);
-    plainBytes = await crypto.subtle.decrypt(
-      { name: "AES-GCM", iv: ivBytes },
-      key,
-      ctBytes
-    );
+    const decryptParams: AesGcmParams =
+      envelope.version === 2
+        ? { name: "AES-GCM", iv: ivBytes, additionalData: buildVaultAad(2, "pbkdf2-sha256", iter) }
+        : { name: "AES-GCM", iv: ivBytes };
+    plainBytes = await crypto.subtle.decrypt(decryptParams, key, ctBytes);
   } catch {
     throw new Error("WRONG_PASSPHRASE");
   }

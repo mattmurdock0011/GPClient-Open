@@ -837,14 +837,32 @@ export function ConnectView({
             <button
               type="button"
               className="btn btn-primary"
-              onClick={() => onRespondCert(true, saveCertPin, status.pendingCertPin)}
+              onClick={async () => {
+                setActionError(null);
+                try {
+                  await onRespondCert(
+                    true,
+                    !selectedProfile?.managed && saveCertPin,
+                    status.pendingCertPin
+                  );
+                } catch (err) {
+                  setActionError(String(err));
+                }
+              }}
             >
               {dict.common.confirm}
             </button>
             <button
               type="button"
               className="btn"
-              onClick={() => onRespondCert(false, false, null)}
+              onClick={async () => {
+                setActionError(null);
+                try {
+                  await onRespondCert(false, false, null);
+                } catch (err) {
+                  setActionError(String(err));
+                }
+              }}
             >
               {dict.common.reject}
             </button>

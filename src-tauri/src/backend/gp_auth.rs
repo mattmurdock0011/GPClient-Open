@@ -1092,10 +1092,25 @@ pub fn sanitize_http_header_token(raw: &str) -> String {
 }
 
 fn normalize_origin(host: &str) -> (String, String) {
+    if let Some((bare_host, port)) = crate::models::parse_host_port(host, 443) {
+        let host_fmt = if bare_host.contains(':') {
+            format!("[{bare_host}]")
+        } else {
+            bare_host.clone()
+        };
+        let authority = if port == 443 {
+            host_fmt
+        } else {
+            format!("{host_fmt}:{port}")
+        };
+        return (format!("https://{authority}"), authority);
+    }
     let clean = host
         .trim()
         .trim_start_matches("https://")
+        .trim_start_matches("HTTPS://")
         .trim_start_matches("http://")
+        .trim_start_matches("HTTP://")
         .trim_end_matches('/')
         .to_string();
     (format!("https://{clean}"), clean)
@@ -2192,12 +2207,13 @@ pub fn parse_saml_callback_url_for_host(
     if !lower.starts_with("https://") {
         return None;
     }
-    if let Some(exp) = expected_host.map(str::trim).filter(|s| !s.is_empty()) {
-        let (nav_host, _) = crate::models::parse_host_port(trimmed, 443)?;
-        let (exp_bare, _) = crate::models::parse_host_port(exp, 443)?;
-        if !nav_host.eq_ignore_ascii_case(&exp_bare) {
-            return None;
-        }
+    // Fail closed: HTTPS query-string callbacks require a known expected host (portal/gateway)
+    // so an attacker-controlled third-party redirect cannot inject a forged cookie when host is unknown.
+    let exp = expected_host.map(str::trim).filter(|s| !s.is_empty())?;
+    let (nav_host, _) = crate::models::parse_host_port(trimmed, 443)?;
+    let (exp_bare, _) = crate::models::parse_host_port(exp, 443)?;
+    if !nav_host.eq_ignore_ascii_case(&exp_bare) {
+        return None;
     }
     if let Some((_, query)) = trimmed.split_once('?') {
         return parse_cookie_from_query(query);
@@ -2257,8 +2273,8 @@ fn find_descendant_text_ci(doc: &Document<'_>, tag: &str) -> Option<String> {
 }
 
 fn resolve_ipv4(host: &str) -> Option<String> {
-    let bare = host.split(':').next().unwrap_or(host);
-    (bare, 443)
+    let (bare, port) = crate::models::parse_host_port(host, 443)?;
+    (bare.as_str(), port)
         .to_socket_addrs()
         .ok()?
         .find_map(|addr| match addr.ip() {
@@ -3281,5 +3297,35 @@ thisForm.inputStr.value = "5ef64e83000119ed";"#;
             Some("vpn.example.com"),
         );
         assert_eq!(cb, Some((Some("alice".to_string()), "tok123".to_string())));
+
+        // Fail-closed HTTPS query SAML callback: must reject when expected_host is None or mismatched
+        assert_eq!(
+            parse_saml_callback_url_for_host("https://evil.example/?prelogin-cookie=tok123", None),
+            None
+        );
+        assert_eq!(
+            parse_saml_callback_url_for_host(
+                "https://evil.example/?prelogin-cookie=tok123",
+                Some("vpn.example.com")
+            ),
+            None
+        );
+        assert_eq!(
+            parse_saml_callback_url_for_host(
+                "https://vpn.example.com/global-protect/login.esp?prelogin-cookie=tok456&saml-username=bob",
+                Some("vpn.example.com")
+            ),
+            Some((Some("bob".to_string()), "tok456".to_string()))
+        );
+
+        // normalize_origin must handle uppercase schemes and bracketed IPv6 hosts
+        assert_eq!(
+            normalize_origin("HTTPS://vpn.example.com:8443/"),
+            ("https://vpn.example.com:8443".to_string(), "vpn.example.com:8443".to_string())
+        );
+        assert_eq!(
+            normalize_origin("https://[2001:db8::1]:4443/"),
+            ("https://[2001:db8::1]:4443".to_string(), "[2001:db8::1]:4443".to_string())
+        );
     }
 }

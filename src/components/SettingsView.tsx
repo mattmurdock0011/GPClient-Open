@@ -559,6 +559,7 @@ export function SettingsView({
                 title={dict.settings.connection.forceTcpTitle}
                 description={dict.settings.connection.forceTcpDesc}
                 checked={settings.forceTcpTransport}
+                disabled={lockedSet.has("forceTcpTransport")}
                 onLabel={dict.common.on}
                 offLabel={dict.common.off}
                 onChange={(v) => patch({ forceTcpTransport: v })}
@@ -633,6 +634,7 @@ export function SettingsView({
                     <div className="setting-control">
                       <AppSelect<string>
                         id="sel-expiry-warn"
+                        disabled={lockedSet.has("sessionExpiryWarnMinutes")}
                         value={String(settings.sessionExpiryWarnMinutes ?? 10)}
                         onChange={(v) => patch({ sessionExpiryWarnMinutes: Number(v) })}
                         options={[
@@ -651,6 +653,7 @@ export function SettingsView({
                     title={dict.settings.connection.desktopHooksTitle}
                     description={dict.settings.connection.desktopHooksDesc}
                     checked={Boolean(settings.allowDesktopHooks)}
+                    disabled={lockedSet.has("allowDesktopHooks")}
                     onLabel={dict.common.on}
                     offLabel={dict.common.off}
                     onChange={(v) => patch({ allowDesktopHooks: v })}
@@ -910,6 +913,7 @@ export function SettingsView({
                 title={dict.settings.hip.submitTitle}
                 description={dict.settings.hip.submitDesc}
                 checked={settings.hipEnabled}
+                disabled={lockedSet.has("hipEnabled")}
                 onLabel={dict.common.on}
                 offLabel={dict.common.off}
                 onChange={(v) => patch({ hipEnabled: v })}
@@ -1173,6 +1177,7 @@ export function SettingsView({
                 title={dict.settings.tls.ignoreCertTitle}
                 description={dict.settings.tls.ignoreCertDesc}
                 checked={settings.ignoreCertErrors}
+                disabled={lockedSet.has("ignoreCertErrors")}
                 onLabel={dict.common.on}
                 offLabel={dict.common.off}
                 onChange={(v) => patch({ ignoreCertErrors: v })}
@@ -1465,6 +1470,7 @@ export function SettingsView({
                       <button
                         type="button"
                         className="inline-link-btn"
+                        disabled={lockedSet.has("openconnectPath")}
                         onClick={async () => {
                           const filters =
                             envInfo?.os === "windows"

@@ -77,6 +77,32 @@ impl StorageManager {
                 if needs_save {
                     let _ = self.save_store(&parsed);
                 }
+                #[cfg(target_os = "android")]
+                {
+                    let vault_res = {
+                        let _guard = self.io_lock.lock().unwrap();
+                        self.load_mobile_vault_strict()
+                    };
+                    if let Ok(mut map) = vault_res {
+                        for p in &mut parsed.profiles {
+                            p.has_saved_password = map
+                                .get(&p.id)
+                                .is_some_and(|v| !v.is_empty());
+                            p.has_totp_secret = map
+                                .get(&format!("{}:totp_secret", p.id))
+                                .is_some_and(|v| !v.is_empty());
+                            p.has_client_cert_password = map
+                                .get(&format!("{}:cert_pass", p.id))
+                                .is_some_and(|v| !v.is_empty());
+                        }
+                        for v in map.values_mut() {
+                            v.zeroize();
+                        }
+                    }
+                    // If the hardware Keystore is transiently locked (e.g. Direct Boot / locked screen),
+                    // preserve the persisted boolean flags instead of resetting all profiles to `false`.
+                }
+                #[cfg(not(target_os = "android"))]
                 for p in &mut parsed.profiles {
                     p.has_saved_password = self.has_password(&p.id);
                     p.has_totp_secret = self.has_totp_secret(&p.id);
@@ -204,35 +230,70 @@ impl StorageManager {
                 .collect()
         };
 
-        let profile = VpnProfile {
-            id: id.clone(),
-            name,
-            server,
-            protocol: input.protocol,
-            use_direct_gateway: input.use_direct_gateway,
-            auth_group: input.auth_group.trim().to_string(),
-            username: if store.settings.remember_usernames {
-                input.username.trim().to_string()
-            } else {
-                String::new()
-            },
-            has_saved_password: has_saved,
-            has_totp_secret: has_totp,
-            pinned,
-            environment: input.environment.trim().to_ascii_lowercase(),
-            server_cert_pin: input.server_cert_pin.trim().to_string(),
-            notes: input.notes.trim().to_string(),
-            last_connected_at: existing_last,
-            cached_gateways,
-            preferred_gateway,
-            custom_include_routes: clean_vec(input.custom_include_routes),
-            custom_exclude_routes: clean_vec(input.custom_exclude_routes),
-            custom_dns: clean_vec(input.custom_dns),
-            post_connect_hook: input.post_connect_hook.trim().to_string(),
-            post_disconnect_hook: input.post_disconnect_hook.trim().to_string(),
-            client_cert_path: input.client_cert_path.trim().to_string(),
-            has_client_cert_password: has_cert_pw,
-            managed: is_managed,
+        let profile = if let Some(existing) = existing_profile.filter(|p| p.managed) {
+            // Preserve all IT-owned attributes on managed profiles even if managed-profiles.json
+            // is transiently unavailable; only user-owned credentials, username, and pin flag update.
+            VpnProfile {
+                id: existing.id.clone(),
+                name: existing.name.clone(),
+                server: existing.server.clone(),
+                protocol: existing.protocol.clone(),
+                use_direct_gateway: existing.use_direct_gateway,
+                auth_group: existing.auth_group.clone(),
+                username: if store.settings.remember_usernames {
+                    input.username.trim().to_string()
+                } else {
+                    String::new()
+                },
+                has_saved_password: has_saved,
+                has_totp_secret: has_totp,
+                pinned,
+                environment: existing.environment.clone(),
+                server_cert_pin: existing.server_cert_pin.clone(),
+                notes: existing.notes.clone(),
+                last_connected_at: existing_last,
+                cached_gateways,
+                preferred_gateway,
+                custom_include_routes: existing.custom_include_routes.clone(),
+                custom_exclude_routes: existing.custom_exclude_routes.clone(),
+                custom_dns: existing.custom_dns.clone(),
+                post_connect_hook: String::new(),
+                post_disconnect_hook: String::new(),
+                client_cert_path: existing.client_cert_path.clone(),
+                has_client_cert_password: has_cert_pw,
+                managed: true,
+            }
+        } else {
+            VpnProfile {
+                id: id.clone(),
+                name,
+                server,
+                protocol: input.protocol,
+                use_direct_gateway: input.use_direct_gateway,
+                auth_group: input.auth_group.trim().to_string(),
+                username: if store.settings.remember_usernames {
+                    input.username.trim().to_string()
+                } else {
+                    String::new()
+                },
+                has_saved_password: has_saved,
+                has_totp_secret: has_totp,
+                pinned,
+                environment: input.environment.trim().to_ascii_lowercase(),
+                server_cert_pin: input.server_cert_pin.trim().to_string(),
+                notes: input.notes.trim().to_string(),
+                last_connected_at: existing_last,
+                cached_gateways,
+                preferred_gateway,
+                custom_include_routes: clean_vec(input.custom_include_routes),
+                custom_exclude_routes: clean_vec(input.custom_exclude_routes),
+                custom_dns: clean_vec(input.custom_dns),
+                post_connect_hook: input.post_connect_hook.trim().to_string(),
+                post_disconnect_hook: input.post_disconnect_hook.trim().to_string(),
+                client_cert_path: input.client_cert_path.trim().to_string(),
+                has_client_cert_password: has_cert_pw,
+                managed: false,
+            }
         };
 
         if let Some(pos) = store.profiles.iter().position(|p| p.id == id) {
@@ -245,12 +306,19 @@ impl StorageManager {
             crate::managed_policy::apply_managed_policy(store, &policy);
         }
 
+        let effective = store
+            .profiles
+            .iter()
+            .find(|p| p.id == id)
+            .cloned()
+            .unwrap_or(profile);
+
         if store.active_profile_id.is_none() {
             store.active_profile_id = Some(id);
         }
 
         self.save_store(store)?;
-        Ok(profile)
+        Ok(effective)
     }
 
     pub fn delete_profile(&self, store: &mut PersistedStore, profile_id: &str) -> Result<(), String> {

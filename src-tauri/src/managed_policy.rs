@@ -137,6 +137,18 @@ fn is_policy_file_trusted(path: &Path) -> bool {
     #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
     {
         use std::os::unix::fs::MetadataExt;
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        let Ok(parent_meta) = fs::symlink_metadata(parent) else {
+            return false;
+        };
+        if parent_meta.file_type().is_symlink()
+            || !parent_meta.is_dir()
+            || (parent_meta.mode() & 0o022) != 0
+        {
+            return false;
+        }
         if let Ok(meta) = fs::symlink_metadata(path) {
             if meta.file_type().is_symlink() || !meta.is_file() {
                 return false;
@@ -242,7 +254,6 @@ pub fn apply_managed_policy(store: &mut PersistedStore, policy: &ManagedPolicy) 
         let valid = !p.is_empty()
             && crate::models::is_valid_openconnect_filename(p)
             && (!crate::models::windows_is_elevated()
-                || crate::embedded_openconnect::is_embedded_openconnect_path(p)
                 || crate::models::windows_is_admin_protected_path(Path::new(p)));
         #[cfg(all(not(windows), not(any(target_os = "android", target_os = "ios"))))]
         let valid = !p.is_empty() && crate::models::is_valid_openconnect_filename(p);

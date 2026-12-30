@@ -867,7 +867,7 @@ fn is_sid_privileged_writer(sid: windows_sys::Win32::Security::PSID) -> bool {
 }
 
 #[cfg(windows)]
-fn is_windows_reparse_point(path: &std::path::Path) -> bool {
+pub(crate) fn is_windows_reparse_point(path: &std::path::Path) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     match std::fs::symlink_metadata(path) {
@@ -1433,13 +1433,11 @@ pub fn collect_openconnect_candidates(configured: Option<&str>) -> Vec<String> {
         if let Ok(proc_path) = std::env::var("PATH") {
             for dir in proc_path.split(':') {
                 let clean = dir.trim();
-                if !clean.is_empty() {
+                let p = std::path::Path::new(clean);
+                if !clean.is_empty() && p.is_absolute() {
                     push_unique_candidate(
                         &mut candidates,
-                        std::path::Path::new(clean)
-                            .join(bin_name)
-                            .to_string_lossy()
-                            .to_string(),
+                        p.join(bin_name).to_string_lossy().to_string(),
                     );
                 }
             }
@@ -1460,13 +1458,11 @@ pub fn collect_openconnect_candidates(configured: Option<&str>) -> Vec<String> {
         if let Ok(proc_path) = std::env::var("PATH") {
             for dir in proc_path.split(':') {
                 let clean = dir.trim();
-                if !clean.is_empty() {
+                let p = std::path::Path::new(clean);
+                if !clean.is_empty() && p.is_absolute() {
                     push_unique_candidate(
                         &mut candidates,
-                        std::path::Path::new(clean)
-                            .join(bin_name)
-                            .to_string_lossy()
-                            .to_string(),
+                        p.join(bin_name).to_string_lossy().to_string(),
                     );
                 }
             }
@@ -1512,10 +1508,31 @@ pub fn probe_openconnect_binary(path: &str) -> Option<String> {
     }
     #[cfg(windows)]
     if windows_is_elevated()
-        && !crate::embedded_openconnect::is_embedded_openconnect_path(trimmed)
         && (!has_sep || !windows_is_admin_protected_path(std::path::Path::new(trimmed)))
     {
         return None;
+    }
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    if has_sep {
+        use std::os::unix::fs::MetadataExt;
+        let p = std::path::Path::new(trimmed);
+        if !p.is_absolute() {
+            return None;
+        }
+        let Ok(meta) = std::fs::metadata(p) else {
+            return None;
+        };
+        if !meta.is_file() || (meta.mode() & 0o002) != 0 {
+            return None;
+        }
+        if let Some(parent) = p.parent() {
+            let Ok(parent_meta) = std::fs::metadata(parent) else {
+                return None;
+            };
+            if (parent_meta.mode() & 0o002) != 0 {
+                return None;
+            }
+        }
     }
 
     let mut cmd = std::process::Command::new(trimmed);
