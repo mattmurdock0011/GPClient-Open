@@ -60,7 +60,8 @@ impl Drop for F5TunnelProfile {
 /// Extracts `MRHSession=<token>` from HTTP `Set-Cookie` headers.
 pub fn extract_mrh_session(set_cookies: &[String]) -> Option<String> {
     for raw in set_cookies {
-        if let Some(cap) = MRHSESSION_RE.captures(raw)
+        let first_pair = raw.split(';').next().unwrap_or("");
+        if let Some(cap) = MRHSESSION_RE.captures(first_pair)
             && let Some(val) = cap.get(1) {
                 let s = val.as_str().trim();
                 if !s.is_empty() && !s.eq_ignore_ascii_case("deleted") && s != "0" {
@@ -330,21 +331,24 @@ fn pair_to_cidr(ip_str: &str, mask_part: &str) -> Option<String> {
 
 /// Builds the F5 BIG-IP `/myvpn` HDLC-free PPP-over-TLS upgrade request.
 pub fn build_f5_myvpn_request(host_port: &str, session_id: &str, resource_z: &str) -> String {
+    use zeroize::Zeroize;
     let clean_host = crate::backend::gp_auth::sanitize_http_header_token(host_port);
-    let clean_sess = crate::backend::gp_auth::sanitize_http_header_token(session_id);
+    let mut clean_sess = crate::backend::gp_auth::sanitize_http_header_token(session_id);
     let z_param = if resource_z.trim().is_empty() {
         String::new()
     } else {
         format!("&Z={}", urlencoding::encode(resource_z.trim()))
     };
-    format!(
+    let req = format!(
         "GET /myvpn?sess={}&hdlc_framing=no&ipv4=1&ipv6=0{z_param} HTTP/1.1\r\n\
 Host: {clean_host}\r\n\
 Cookie: MRHSession={clean_sess}\r\n\
 User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\
 Connection: Keep-Alive\r\n\r\n",
         urlencoding::encode(&clean_sess)
-    )
+    );
+    clean_sess.zeroize();
+    req
 }
 
 /// Encodes a raw PPP frame for F5 BIG-IP `hdlc_framing=no` TLS transport:

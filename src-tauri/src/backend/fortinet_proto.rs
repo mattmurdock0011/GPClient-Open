@@ -113,13 +113,13 @@ where
     I: IntoIterator<Item = &'a str>,
 {
     for raw in set_cookies {
-        for part in raw.split(';') {
-            let trimmed = part.trim();
-            if let Some(val) = trimmed.strip_prefix("SVPNCOOKIE=") {
-                let v = val.trim();
-                if !v.is_empty() && v != "0" {
-                    return Some(v.to_string());
-                }
+        let first_pair = raw.split(';').next().unwrap_or("").trim();
+        if let Some((k, v)) = first_pair.split_once('=')
+            && k.trim().eq_ignore_ascii_case("SVPNCOOKIE")
+        {
+            let val = v.trim();
+            if !val.is_empty() && val != "0" && !val.eq_ignore_ascii_case("deleted") {
+                return Some(val.to_string());
             }
         }
     }
@@ -140,13 +140,19 @@ pub fn parse_fortisslvpn_xml(xml: &str) -> Result<FortiTunnelConfig, String> {
     for node in doc.descendants().filter(|n| n.is_element()) {
         match node.tag_name().name() {
             "assigned-ip" => {
-                if let Some(ip) = node.attribute("ip").filter(|s| !s.trim().is_empty()) {
-                    ip_address = ip.trim().to_string();
+                if let Some(ip) = node
+                    .attribute("ip")
+                    .and_then(|s| s.trim().parse::<Ipv4Addr>().ok())
+                {
+                    ip_address = ip.to_string();
                 }
             }
             "dns" => {
-                if let Some(ip) = node.attribute("ip").filter(|s| !s.trim().is_empty()) {
-                    let s = ip.trim().to_string();
+                if let Some(ip) = node
+                    .attribute("ip")
+                    .and_then(|s| s.trim().parse::<Ipv4Addr>().ok())
+                {
+                    let s = ip.to_string();
                     if !dns_servers.contains(&s) {
                         dns_servers.push(s);
                     }
@@ -257,6 +263,9 @@ pub fn build_lcp_conf_req(id: u8, mru: u16) -> Vec<u8> {
 
 #[allow(dead_code)]
 pub fn build_ppp_ctrl_packet(code: u8, id: u8, body: &[u8]) -> Vec<u8> {
+    if body.len() > (u16::MAX as usize) - 4 {
+        return Vec::new();
+    }
     let len = (4 + body.len()) as u16;
     let mut pkt = Vec::with_capacity(len as usize);
     pkt.push(code);
@@ -368,5 +377,28 @@ mod tests {
         assert_eq!(inner_len, 2 + ipcp.len());
         assert_eq!(u16::from_be_bytes([frame[6], frame[7]]), PPP_PROTO_IPCP);
         assert_eq!(&frame[8..], ipcp.as_slice());
+
+        // Oversized PPP control packet body must not silently truncate u16 length
+        assert!(build_ppp_ctrl_packet(LCP_CONF_REQ, 1, &vec![0u8; 65532]).is_empty());
+
+        // Cookie matching must be case-insensitive, reject 'deleted', and ignore non-first pairs
+        assert_eq!(
+            extract_svpn_cookie(["svpncookie=abc123; path=/; secure"]).as_deref(),
+            Some("abc123")
+        );
+        assert_eq!(
+            extract_svpn_cookie(["SVPNCOOKIE=deleted; path=/"]),
+            None
+        );
+        assert_eq!(
+            extract_svpn_cookie(["OTHER=1; SVPNCOOKIE=spoofed"]),
+            None
+        );
+
+        // XML parser must ignore invalid IP/DNS attributes rather than storing arbitrary strings
+        let bad_xml = "<sslvpn-tunnel><ipv4><assigned-ip ip='not-ip'/><dns ip='bad'/></ipv4></sslvpn-tunnel>";
+        let bad_cfg = parse_fortisslvpn_xml(bad_xml).unwrap();
+        assert!(bad_cfg.ip_address.is_empty());
+        assert!(bad_cfg.dns_servers.is_empty());
     }
 }

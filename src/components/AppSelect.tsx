@@ -194,6 +194,9 @@ export function AppSelect<T extends string>({
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-controls={listboxId}
+        aria-activedescendant={
+          open && options[highlightedIdx] ? `${listboxId}-opt-${highlightedIdx}` : undefined
+        }
         aria-label={ariaLabel}
         disabled={disabled}
         className={`app-select-trigger ${open ? "open" : ""}`}
@@ -229,6 +232,7 @@ export function AppSelect<T extends string>({
             return (
               <button
                 key={opt.value}
+                id={`${listboxId}-opt-${idx}`}
                 type="button"
                 role="option"
                 aria-selected={isSelected}

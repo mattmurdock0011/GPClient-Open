@@ -194,7 +194,7 @@ export async function decryptPasswordWithPin(
   const key = await deriveAesKey(pin, salt, iterations);
   const algo: AesGcmParams = aad ? { name: "AES-GCM", iv, additionalData: aad } : { name: "AES-GCM", iv };
   const plain = await crypto.subtle.decrypt(algo, key, ct);
-  return new TextDecoder().decode(plain);
+  return new TextDecoder("utf-8", { fatal: true }).decode(plain);
 }
 
 export async function encodeProfileToQrUri(
@@ -279,6 +279,15 @@ export function parseProfileFromQrUri(rawInput: string): ParsedQrProfile {
     typeof data.enc.iv === "string" &&
     typeof data.enc.ct === "string"
   ) {
+    if (
+      data.v === 2 &&
+      (typeof data.enc.it !== "number" ||
+        !Number.isSafeInteger(data.enc.it) ||
+        data.enc.it < 50_000 ||
+        data.enc.it > 1_000_000)
+    ) {
+      throw new Error("INVALID_QR");
+    }
     encryptedPassword = {
       s: data.enc.s,
       iv: data.enc.iv,

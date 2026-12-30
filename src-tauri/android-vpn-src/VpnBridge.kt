@@ -171,50 +171,62 @@ object VpnBridge {
     }
 
     private val tunnelLock = Any()
+    private val pfdLock = Any()
 
     fun deliverTunnelPfd(pfd: android.os.ParcelFileDescriptor?) {
-        val latch = fdLatch
-        if (latch == null || latch.count == 0L) {
-            // Timed-out or abandoned establish(): close PFD immediately to prevent a zombie TUN.
-            try {
-                pfd?.close()
-            } catch (_: Throwable) {
+        var toClosePfd: android.os.ParcelFileDescriptor? = null
+        var toCloseFd = -1
+        val latchToRelease: CountDownLatch? = synchronized(pfdLock) {
+            val latch = fdLatch
+            if (latch == null || latch.count == 0L) {
+                // Timed-out or abandoned establish(): close PFD immediately to prevent a zombie TUN.
+                toClosePfd = pfd
+                null
+            } else if (pfd == null) {
+                deliveredFd.set(-1)
+                latch
+            } else {
+                val fd = try {
+                    pfd.detachFd()
+                } catch (_: Throwable) {
+                    -1
+                }
+                toCloseFd = deliveredFd.getAndSet(fd)
+                latch
             }
-            return
         }
-        if (pfd == null) {
-            deliveredFd.set(-1)
-            latch.countDown()
-            return
-        }
-        val fd = try {
-            pfd.detachFd()
+        try {
+            toClosePfd?.close()
         } catch (_: Throwable) {
-            -1
         }
-        val prev = deliveredFd.getAndSet(fd)
-        if (prev >= 0) {
+        if (toCloseFd >= 0) {
             try {
-                android.os.ParcelFileDescriptor.adoptFd(prev).close()
+                android.os.ParcelFileDescriptor.adoptFd(toCloseFd).close()
             } catch (_: Throwable) {
             }
         }
-        latch.countDown()
+        latchToRelease?.countDown()
     }
 
     fun deliverTunnelFd(fd: Int) {
-        val latch = fdLatch
-        if (latch == null || latch.count == 0L) {
-            if (fd >= 0) {
-                try {
-                    android.os.ParcelFileDescriptor.adoptFd(fd).close()
-                } catch (_: Throwable) {
-                }
+        var toCloseFd = -1
+        val latchToRelease: CountDownLatch? = synchronized(pfdLock) {
+            val latch = fdLatch
+            if (latch == null || latch.count == 0L) {
+                toCloseFd = fd
+                null
+            } else {
+                toCloseFd = deliveredFd.getAndSet(fd)
+                latch
             }
-            return
         }
-        deliveredFd.set(fd)
-        latch.countDown()
+        if (toCloseFd >= 0) {
+            try {
+                android.os.ParcelFileDescriptor.adoptFd(toCloseFd).close()
+            } catch (_: Throwable) {
+            }
+        }
+        latchToRelease?.countDown()
     }
 
     @JvmStatic
@@ -349,8 +361,17 @@ object VpnBridge {
                 }
 
                 val latch = CountDownLatch(1)
-                deliveredFd.set(-1)
-                fdLatch = latch
+                val staleFd = synchronized(pfdLock) {
+                    val prev = deliveredFd.getAndSet(-1)
+                    fdLatch = latch
+                    prev
+                }
+                if (staleFd >= 0) {
+                    try {
+                        android.os.ParcelFileDescriptor.adoptFd(staleFd).close()
+                    } catch (_: Throwable) {
+                    }
+                }
 
                 val svcIntent = Intent(context, GpVpnService::class.java).apply {
                     action = GpVpnService.ACTION_START
@@ -367,12 +388,14 @@ object VpnBridge {
                 ContextCompat.startForegroundService(context, svcIntent)
 
                 val ok = latch.await(15, TimeUnit.SECONDS)
-                fdLatch = null
+                val resultFd = synchronized(pfdLock) {
+                    fdLatch = null
+                    deliveredFd.getAndSet(-1)
+                }
                 if (!ok) {
-                    val lateFd = deliveredFd.getAndSet(-1)
-                    if (lateFd >= 0) {
+                    if (resultFd >= 0) {
                         try {
-                            android.os.ParcelFileDescriptor.adoptFd(lateFd).close()
+                            android.os.ParcelFileDescriptor.adoptFd(resultFd).close()
                         } catch (_: Throwable) {
                         }
                     }
@@ -380,9 +403,18 @@ object VpnBridge {
                     Log.e(TAG, "Timed out waiting for GpVpnService TUN fd")
                     return@synchronized -1
                 }
-                deliveredFd.getAndSet(-1)
+                resultFd
             } catch (e: Exception) {
-                fdLatch = null
+                val leakedFd = synchronized(pfdLock) {
+                    fdLatch = null
+                    deliveredFd.getAndSet(-1)
+                }
+                if (leakedFd >= 0) {
+                    try {
+                        android.os.ParcelFileDescriptor.adoptFd(leakedFd).close()
+                    } catch (_: Throwable) {
+                    }
+                }
                 Log.e(TAG, "establishTunnel failed", e)
                 -1
             }
@@ -397,7 +429,12 @@ object VpnBridge {
             }
             context.startService(svcIntent)
         } catch (e: Exception) {
-            Log.w(TAG, "stopTunnel warning: ${e.message}")
+            Log.w(TAG, "stopTunnel startService warning: ${e.message}")
+            try {
+                context.stopService(Intent(context, GpVpnService::class.java))
+            } catch (e2: Exception) {
+                Log.w(TAG, "stopTunnel stopService fallback warning: ${e2.message}")
+            }
         }
     }
 }

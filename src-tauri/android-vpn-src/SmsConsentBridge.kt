@@ -164,10 +164,12 @@ object SmsConsentBridge {
         if (resultCode != Activity.RESULT_OK || data == null) return
         val message = data.getStringExtra(SmsRetriever.EXTRA_SMS_MESSAGE) ?: return
         if (message.isBlank()) return
-        try {
-            nativeOnSmsMessageReceived(message)
-        } catch (e: Throwable) {
-            Log.e(TAG, "Failed to deliver SMS OTP to native Rust bridge", e)
-        }
+        Thread {
+            try {
+                nativeOnSmsMessageReceived(message)
+            } catch (e: Throwable) {
+                Log.e(TAG, "Failed to deliver SMS OTP to native Rust bridge", e)
+            }
+        }.start()
     }
 }

@@ -67,7 +67,7 @@ function cleanServerHost(raw: string): string {
   return raw
     .trim()
     .replace(/^https?:\/\//i, "")
-    .replace(/\/.*$/, "");
+    .replace(/[/?#].*$/, "");
 }
 
 function friendlyNameFromHost(host: string): string {
@@ -179,6 +179,17 @@ export function parseOpenConnectCliCommand(input: string): ImportedProfileDraft 
           "--sslkey",
           "--key-password",
           "--resolve",
+          "--server",
+          "--pid-file",
+          "--interface",
+          "-i",
+          "--token-mode",
+          "--token-secret",
+          "--config",
+          "--base-mtu",
+          "--dtls-ciphers",
+          "--ciphers",
+          "--gnutls-priority",
         ].includes(tok) &&
         next &&
         !next.startsWith("-")

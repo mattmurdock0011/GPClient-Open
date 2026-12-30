@@ -311,7 +311,11 @@ impl AndroidVpnBackend {
         self.emit_state(snap);
     }
 
-    fn wait_for_saml(&self, login_url: &str) -> Option<(Option<String>, String)> {
+    fn wait_for_saml(
+        &self,
+        login_url: &str,
+        expected_host: &str,
+    ) -> Option<(Option<String>, String)> {
         let (tx, rx) = mpsc::channel::<Option<(Option<String>, String)>>();
         let snap = {
             let mut rt = self.runtime.lock().unwrap();
@@ -319,6 +323,9 @@ impl AndroidVpnBackend {
                 return None;
             }
             rt.saml_tx = Some(tx);
+            if !expected_host.trim().is_empty() {
+                rt.status.active_server = expected_host.trim().to_string();
+            }
             rt.status.state = VpnState::WaitingForSaml;
             rt.status.message = "Waiting for corporate SSO (SAML) sign-in...".to_string();
             rt.status.pending_saml_url = Some(login_url.to_string());
@@ -546,7 +553,7 @@ impl AndroidVpnBackend {
                         self.fail_with("Failed to parse SAML redirect URL.".to_string());
                         return;
                     };
-                    let Some((saml_user, prelogin_cookie)) = self.wait_for_saml(&url) else {
+                    let Some((saml_user, prelogin_cookie)) = self.wait_for_saml(&url, &gw.host) else {
                         self.fail_with("SAML sign-in cancelled.".to_string());
                         return;
                     };
@@ -665,7 +672,8 @@ impl AndroidVpnBackend {
                         }
                         Ok(GpHttpOutcome::SamlRequired(saml)) => {
                             if let Some(url) = saml.login_url
-                                && let Some((saml_user, prelogin_cookie)) = self.wait_for_saml(&url)
+                                && let Some((saml_user, prelogin_cookie)) =
+                                    self.wait_for_saml(&url, &chosen.host)
                             {
                                 let prelogin_cookie = Zeroizing::new(prelogin_cookie);
                                 let eff_user = saml_user.unwrap_or_else(|| username.clone());
@@ -717,7 +725,9 @@ impl AndroidVpnBackend {
                                 self.fail_with("Failed to parse portal SAML redirect URL.".to_string());
                                 return;
                             };
-                            let Some((saml_user, prelogin_cookie)) = self.wait_for_saml(&url) else {
+                            let Some((saml_user, prelogin_cookie)) =
+                                self.wait_for_saml(&url, &profile.server)
+                            else {
                                 self.fail_with("SAML sign-in cancelled.".to_string());
                                 return;
                             };
@@ -926,7 +936,8 @@ impl AndroidVpnBackend {
                             Ok((chosen, jnlp_cookie, identity))
                         } else if let Some(saml) = gw_saml_required {
                             if let Some(url) = saml.login_url
-                                && let Some((saml_user, prelogin_cookie)) = self.wait_for_saml(&url)
+                                && let Some((saml_user, prelogin_cookie)) =
+                                    self.wait_for_saml(&url, &chosen.host)
                             {
                                 let prelogin_cookie = Zeroizing::new(prelogin_cookie);
                                 let eff_user = saml_user.unwrap_or_else(|| effective_user.clone());
@@ -956,7 +967,8 @@ impl AndroidVpnBackend {
                         }
                     } else if let Some(saml) = gw_saml_required {
                         if let Some(url) = saml.login_url
-                            && let Some((saml_user, prelogin_cookie)) = self.wait_for_saml(&url)
+                            && let Some((saml_user, prelogin_cookie)) =
+                                self.wait_for_saml(&url, &chosen.host)
                         {
                             let prelogin_cookie = Zeroizing::new(prelogin_cookie);
                             let eff_user = saml_user.unwrap_or_else(|| effective_user.clone());

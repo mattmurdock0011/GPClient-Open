@@ -28,6 +28,9 @@ pub fn sync_autostart(at_login: &str) -> Result<(), String> {
             return Ok(());
         }
 
+        if exe_str.contains('"') || exe_str.chars().any(char::is_control) {
+            return Err("Refusing to register autostart for executable path with invalid characters.".to_string());
+        }
         let cmd_val = if at_login == "start_minimized" {
             format!("\"{exe_str}\" --minimized")
         } else {
@@ -86,7 +89,17 @@ pub fn sync_autostart(at_login: &str) -> Result<(), String> {
 </dict>\n\
 </plist>\n"
         );
+        if let Ok(meta) = std::fs::symlink_metadata(&plist_path)
+            && meta.file_type().is_symlink()
+        {
+            return Err("Refusing to overwrite symlinked LaunchAgent plist.".to_string());
+        }
         std::fs::write(&plist_path, plist).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&plist_path, std::fs::Permissions::from_mode(0o600));
+        }
         Ok(())
     }
 
@@ -117,7 +130,17 @@ Exec={exec_line}\n\
 Terminal=false\n\
 X-GNOME-Autostart-enabled=true\n"
         );
+        if let Ok(meta) = std::fs::symlink_metadata(&desktop_file)
+            && meta.file_type().is_symlink()
+        {
+            return Err("Refusing to overwrite symlinked XDG autostart desktop file.".to_string());
+        }
         std::fs::write(&desktop_file, entry).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&desktop_file, std::fs::Permissions::from_mode(0o600));
+        }
         Ok(())
     }
 }
@@ -178,7 +201,12 @@ pub fn copy_to_desktop_clipboard(text: &str) -> Result<(), String> {
                 .write_all(text.as_bytes())
                 .map_err(|e| format!("Failed to write to clipboard: {e}"))?;
         }
-        let _ = child.wait();
+        let status = child
+            .wait()
+            .map_err(|e| format!("Failed waiting for clipboard utility: {e}"))?;
+        if !status.success() {
+            return Err("Windows clipboard utility returned an error.".to_string());
+        }
         Ok(())
     }
 
@@ -193,7 +221,12 @@ pub fn copy_to_desktop_clipboard(text: &str) -> Result<(), String> {
                 .write_all(text.as_bytes())
                 .map_err(|e| format!("Failed to write to clipboard: {e}"))?;
         }
-        let _ = child.wait();
+        let status = child
+            .wait()
+            .map_err(|e| format!("Failed waiting for clipboard utility: {e}"))?;
+        if !status.success() {
+            return Err("macOS clipboard utility returned an error.".to_string());
+        }
         Ok(())
     }
 

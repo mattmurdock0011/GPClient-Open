@@ -64,7 +64,8 @@ pub struct PulseTunnelConfig {
 /// Extracts `DSID=<token>` from HTTP `Set-Cookie` headers.
 pub fn extract_dsid_from_cookies(set_cookies: &[String]) -> Option<String> {
     for raw in set_cookies {
-        if let Some(cap) = DSID_COOKIE_RE.captures(raw)
+        let first_pair = raw.split(';').next().unwrap_or("");
+        if let Some(cap) = DSID_COOKIE_RE.captures(first_pair)
             && let Some(val) = cap.get(1) {
                 let s = val.as_str().trim();
                 if !s.is_empty() && !s.eq_ignore_ascii_case("deleted") {
@@ -186,6 +187,9 @@ pub fn parse_pulse_login_response(
 /// Encodes a 16-byte IF-T/TLS framing header followed by `payload`.
 /// Header format (big-endian): `[vendor_id: u32][msg_type: u32][total_len: u32][seq_id: u32]`
 pub fn encode_ift_frame(vendor_id: u32, msg_type: u32, seq_id: u32, payload: &[u8]) -> Vec<u8> {
+    if payload.len() > 65520 {
+        return Vec::new();
+    }
     let total_len = (16 + payload.len()) as u32;
     let mut out = Vec::with_capacity(16 + payload.len());
     out.extend_from_slice(&vendor_id.to_be_bytes());
@@ -414,5 +418,8 @@ mod tests {
         let auth_body = std::str::from_utf8(&auth_frame[16..]).unwrap();
         assert!(auth_body.contains("cookie=DSID=tokevil=1\n"));
         assert!(!auth_body.contains('\r'));
+
+        // Oversized IF-T/TLS payload must return empty instead of emitting unparseable frame
+        assert!(encode_ift_frame(IFT_VENDOR_JUNIPER, IFT_TYPE_IP_PACKET, 1, &vec![0u8; 65521]).is_empty());
     }
 }

@@ -58,7 +58,8 @@ pub struct ArrayTunnelConfig {
 /// Extracts `AN_global_var_cookie` / `an_session` from HTTP `Set-Cookie` headers or response body.
 pub fn extract_array_session_cookie(set_cookies: &[String], body: &str) -> Option<String> {
     for raw in set_cookies {
-        if let Some(cap) = ARRAY_COOKIE_RE.captures(raw)
+        let first_pair = raw.split(';').next().unwrap_or("");
+        if let Some(cap) = ARRAY_COOKIE_RE.captures(first_pair)
             && let Some(val) = cap.get(1) {
                 let s = val.as_str().trim();
                 if !s.is_empty() && !s.eq_ignore_ascii_case("deleted") && s != "0" {
@@ -305,8 +306,9 @@ fn normalize_route(raw: &str) -> Option<String> {
 
 /// Builds the Array Networks TLS tunnel HTTP handshake request (`GET /vpntunnel`).
 pub fn build_array_tunnel_request(host_port: &str, tunnel_path: &str, session_cookie: &str) -> String {
+    use zeroize::Zeroize;
     let clean_host = crate::backend::gp_auth::sanitize_http_header_token(host_port);
-    let clean_cookie = crate::backend::gp_auth::sanitize_http_header_token(session_cookie);
+    let mut clean_cookie = crate::backend::gp_auth::sanitize_http_header_token(session_cookie);
     let path = if tunnel_path.starts_with('/')
         && !tunnel_path.chars().any(|c| c.is_whitespace() || c.is_control())
     {
@@ -314,14 +316,16 @@ pub fn build_array_tunnel_request(host_port: &str, tunnel_path: &str, session_co
     } else {
         "/vpntunnel"
     };
-    format!(
+    let req = format!(
         "GET {path} HTTP/1.1\r\n\
 Host: {clean_host}\r\n\
 Cookie: AN_global_var_cookie={clean_cookie}\r\n\
 X-AN-Session: {clean_cookie}\r\n\
 User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\
 Connection: Keep-Alive\r\n\r\n"
-    )
+    );
+    clean_cookie.zeroize();
+    req
 }
 
 /// Encodes an Array Networks framed TLS tunnel packet:

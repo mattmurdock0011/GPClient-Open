@@ -96,8 +96,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             settings.ipv6Settings = ipv6
         }
 
-        if !customDns.isEmpty {
-            let dns = NEDNSSettings(servers: customDns)
+        let validCustomDns = customDns.filter { Self.isValidIpv4($0) || Self.isValidIpv6($0) }
+        if !validCustomDns.isEmpty {
+            let dns = NEDNSSettings(servers: validCustomDns)
             dns.matchDomains = [""]
             settings.dnsSettings = dns
         }
@@ -184,6 +185,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return ip.withCString { inet_pton(AF_INET, $0, &addr) } == 1
     }
 
+    private static func isValidIpv6(_ ip: String) -> Bool {
+        var addr = in6_addr()
+        return ip.withCString { inet_pton(AF_INET6, $0, &addr) } == 1
+    }
+
     private static func resolveNumericAddress(_ server: String) -> String? {
         let bare = server
             .replacingOccurrences(of: "https://", with: "", options: .caseInsensitive)
@@ -197,7 +203,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         } else {
             host = bare.split(separator: ":").first.map(String.init) ?? bare
         }
-        if isValidIpv4(host) { return host }
+        if isValidIpv4(host) || isValidIpv6(host) { return host }
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
         hints.ai_socktype = SOCK_STREAM

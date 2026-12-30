@@ -32,14 +32,24 @@ impl GpClientIdentity {
             _ => ("Windows", "Microsoft Windows 11 Pro , 64-bit".to_string()),
         };
 
-        let client_version = if settings.client_version.trim().is_empty() {
+        let raw_client_ver: String = settings
+            .client_version
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        let client_version = if raw_client_ver.trim().is_empty() {
             DEFAULT_GP_CLIENT_VERSION.to_string()
         } else {
-            settings.client_version.trim().to_string()
+            raw_client_ver.trim().to_string()
         };
 
-        let computer = if !settings.custom_hostname.trim().is_empty() {
-            settings.custom_hostname.trim().to_string()
+        let raw_custom_host: String = settings
+            .custom_hostname
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        let computer = if !raw_custom_host.trim().is_empty() {
+            raw_custom_host.trim().to_string()
         } else {
             std::env::var("COMPUTERNAME")
                 .or_else(|_| std::env::var("HOSTNAME"))
@@ -65,7 +75,8 @@ impl GpClientIdentity {
     }
 
     pub fn with_version(&self, version: &str) -> Self {
-        let trimmed = version.trim();
+        let cleaned: String = version.chars().filter(|c| !c.is_control()).collect();
+        let trimmed = cleaned.trim();
         if trimmed.is_empty() {
             return self.clone();
         }
@@ -1896,9 +1907,11 @@ pub fn parse_jnlp_gateway_cookie(xml: &str, computer: &str) -> Result<String, St
     let mut pairs: Vec<(&str, String)> = Vec::new();
     let push_arg = |pairs: &mut Vec<(&str, String)>, idx: usize, key: &'static str, required: bool| -> Result<(), String> {
         let raw = args.get(idx).copied().unwrap_or("");
-        let decoded = decode(raw)
-            .map_err(|e| format!("Failed to decode gateway argument ({key}): {e}"))?
-            .into_owned();
+        let decoded = zeroize::Zeroizing::new(
+            decode(raw)
+                .map_err(|e| format!("Failed to decode gateway argument ({key}): {e}"))?
+                .into_owned(),
+        );
         let cleaned = decoded.trim().to_string();
         if cleaned.is_empty() || cleaned == "(null)" || cleaned == "-1" {
             if required {
@@ -1959,20 +1972,21 @@ pub fn gateway_getconfig(
     let (origin, _) = normalize_origin(gateway_host);
     let url = format!("{origin}/ssl-vpn/getconfig.esp");
 
-    let body = format!(
+    let body = zeroize::Zeroizing::new(format!(
         "client-type=1&protocol-version=p1&internal=no&app-version={}&ipv6-support=no&clientos={}&os-version={}&hmac-algo=sha1,md5,sha256&enc-algo=aes-128-cbc,aes-256-cbc&{}",
         encode(&identity.client_version),
         encode(identity.client_os),
         encode(&identity.os_version),
         jnlp_cookie
-    );
+    ));
 
     let resp = client
         .post(&url)
         .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .body(body)
+        .body((*body).clone())
         .send()
         .map_err(|e| format_reqwest_error("Gateway getconfig request failed", gateway_host, &e))?;
+    drop(body);
 
     let status = resp.status();
     let text = resp.text().unwrap_or_default();
@@ -1991,19 +2005,38 @@ pub fn gateway_getconfig(
 pub fn gateway_logout(client: &Client, gateway_host: &str, jnlp_cookie: &str) {
     let (origin, _) = normalize_origin(gateway_host);
     let url = format!("{origin}/ssl-vpn/logout.esp");
+    let body = zeroize::Zeroizing::new(jnlp_cookie.to_string());
     let _ = client
         .post(&url)
         .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .body(jnlp_cookie.to_string())
+        .body((*body).clone())
         .send();
+}
+
+fn normalize_gp_ipv4_cidr(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(':') {
+        return None;
+    }
+    let (ip_str, prefix) = match trimmed.split_once('/') {
+        Some((ip, p)) => (ip.trim(), p.trim().parse::<u8>().ok()?),
+        None => (trimmed, 32u8),
+    };
+    if prefix > 32 {
+        return None;
+    }
+    let ip: std::net::Ipv4Addr = ip_str.parse().ok()?;
+    let mask_bits = if prefix == 0 { 0u32 } else { !0u32 << (32 - prefix) };
+    let net = std::net::Ipv4Addr::from(u32::from(ip) & mask_bits);
+    Some(format!("{net}/{prefix}"))
 }
 
 pub fn parse_gateway_config_xml(xml: &str) -> Result<GatewayTunnelConfig, String> {
     let doc = Document::parse(xml).map_err(|e| format!("Gateway configuration XML error: {e}"))?;
 
     let ip_address = find_descendant_text_ci(&doc, "ip-address")
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Gateway configuration did not include a VPN IP address (ip-address).".to_string())?;
+        .and_then(|s| s.trim().parse::<std::net::Ipv4Addr>().ok().map(|ip| ip.to_string()))
+        .ok_or_else(|| "Gateway configuration did not include a valid IPv4 VPN address (ip-address).".to_string())?;
 
     let mtu = find_descendant_text_ci(&doc, "mtu")
         .and_then(|s| s.parse::<u32>().ok())
@@ -2019,20 +2052,23 @@ pub fn parse_gateway_config_xml(xml: &str) -> Result<GatewayTunnelConfig, String
     let mut dns_servers = Vec::new();
     for node in doc.descendants().filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("dns")) {
         for member in node.children().filter(|c| c.is_element() && c.tag_name().name().eq_ignore_ascii_case("member")) {
-            if let Some(val) = member.text().map(|s| s.trim()).filter(|s| !s.is_empty() && !s.contains(':'))
-                && !dns_servers.iter().any(|d| d == val) {
-                    dns_servers.push(val.to_string());
+            if let Some(ip) = member.text().and_then(|s| s.trim().parse::<std::net::Ipv4Addr>().ok()) {
+                let s = ip.to_string();
+                if !dns_servers.iter().any(|d| d == &s) {
+                    dns_servers.push(s);
                 }
+            }
         }
     }
 
     let mut include_routes = Vec::new();
     for node in doc.descendants().filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("access-routes")) {
         for member in node.children().filter(|c| c.is_element() && c.tag_name().name().eq_ignore_ascii_case("member")) {
-            if let Some(val) = member.text().map(|s| s.trim()).filter(|s| !s.is_empty() && !s.contains(':'))
-                && !include_routes.iter().any(|r| r == val) {
-                    include_routes.push(val.to_string());
-                }
+            if let Some(cidr) = member.text().and_then(normalize_gp_ipv4_cidr)
+                && !include_routes.iter().any(|r| r == &cidr)
+            {
+                include_routes.push(cidr);
+            }
         }
     }
     if include_routes.is_empty() {
@@ -2045,10 +2081,11 @@ pub fn parse_gateway_config_xml(xml: &str) -> Result<GatewayTunnelConfig, String
         .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("exclude-access-routes"))
     {
         for member in node.children().filter(|c| c.is_element() && c.tag_name().name().eq_ignore_ascii_case("member")) {
-            if let Some(val) = member.text().map(|s| s.trim()).filter(|s| !s.is_empty() && !s.contains(':'))
-                && !exclude_routes.iter().any(|r| r == val) {
-                    exclude_routes.push(val.to_string());
-                }
+            if let Some(cidr) = member.text().and_then(normalize_gp_ipv4_cidr)
+                && !exclude_routes.iter().any(|r| r == &cidr)
+            {
+                exclude_routes.push(cidr);
+            }
         }
     }
 
@@ -2576,18 +2613,19 @@ pub fn submit_hip_report_if_needed(
 
     if known_md5.is_none() {
         let check_url = format!("{origin}/ssl-vpn/hipreportcheck.esp");
-        let check_body = format!(
+        let check_body = zeroize::Zeroizing::new(format!(
             "client-ip={}&client-ipv6=&md5={}&computer={}&{}",
             encode(client_ip),
             encode(&md5),
             encode(&identity.computer),
             jnlp_cookie
-        );
+        ));
         let check_res = client
             .post(&check_url)
             .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(check_body)
+            .body((*check_body).clone())
             .send();
+        drop(check_body);
         if let Ok(resp) = check_res
         {
             let text = resp.text().unwrap_or_default();
@@ -2607,21 +2645,22 @@ pub fn submit_hip_report_if_needed(
     }
 
     let submit_url = format!("{origin}/ssl-vpn/hipreport.esp");
-    let submit_body = format!(
+    let submit_body = zeroize::Zeroizing::new(format!(
         "client-ip={}&client-ipv6=&md5={}&computer={}&report={}&{}",
         encode(client_ip),
         encode(&md5),
         encode(&identity.computer),
         encode(&xml),
         jnlp_cookie
-    );
+    ));
 
     let resp = client
         .post(&submit_url)
         .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .body(submit_body)
+        .body((*submit_body).clone())
         .send()
         .map_err(|e| format_reqwest_error("Failed to submit HIP report", gateway_host, &e))?;
+    drop(submit_body);
 
     let status = resp.status();
     let body_text = resp.text().unwrap_or_default();
@@ -2697,6 +2736,7 @@ pub fn check_github_latest_release(
     let release_url = json
         .get("html_url")
         .and_then(|v| v.as_str())
+        .filter(|u| u.starts_with("https://github.com/mattmurdock0011/GPClient-Open/"))
         .unwrap_or("https://github.com/mattmurdock0011/GPClient-Open/releases/latest")
         .to_string();
     let published_at = json
@@ -2766,7 +2806,8 @@ pub fn check_github_latest_release(
                 asset_name.as_deref(),
                 pick(&|n| n.eq_ignore_ascii_case("SHA256SUMS.txt"))
                     .and_then(|a| a.get("browser_download_url"))
-                    .and_then(|v| v.as_str()),
+                    .and_then(|v| v.as_str())
+                    .filter(|u| u.starts_with("https://github.com/mattmurdock0011/GPClient-Open/releases/download/")),
             )
                 && let Ok(sums_resp) = client.get(sums_url).send()
                     && sums_resp.status().is_success()
@@ -3327,5 +3368,28 @@ thisForm.inputStr.value = "5ef64e83000119ed";"#;
             normalize_origin("https://[2001:db8::1]:4443/"),
             ("https://[2001:db8::1]:4443".to_string(), "[2001:db8::1]:4443".to_string())
         );
+
+        // parse_gateway_config_xml must reject non-IPv4 <ip-address> and sanitize/mask DNS & routes
+        assert!(parse_gateway_config_xml("<response><ip-address>not-an-ip</ip-address></response>").is_err());
+        let route_xml = r#"<response>
+            <ip-address>10.50.0.2</ip-address>
+            <dns><member>10.50.0.53</member><member>bad;dns</member></dns>
+            <access-routes><member>10.50.1.99/16</member><member>bad/24</member></access-routes>
+            <exclude-access-routes><member>192.168.1.77/24</member></exclude-access-routes>
+        </response>"#;
+        let parsed_routes = parse_gateway_config_xml(route_xml).unwrap();
+        assert_eq!(parsed_routes.dns_servers, vec!["10.50.0.53"]);
+        assert_eq!(parsed_routes.include_routes, vec!["10.50.0.0/16"]);
+        assert_eq!(parsed_routes.exclude_routes, vec!["192.168.1.0/24"]);
+
+        // GpClientIdentity must strip control chars from client_version & custom_hostname
+        let s = AppSettings {
+            client_version: "6.2.8\r\nX-Inject: 1".to_string(),
+            custom_hostname: "workstation\n01".to_string(),
+            ..AppSettings::default()
+        };
+        let ident = GpClientIdentity::from_settings(&s);
+        assert!(!ident.client_version.contains('\r') && !ident.client_version.contains('\n'));
+        assert!(!ident.computer.contains('\n'));
     }
 }

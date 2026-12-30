@@ -30,15 +30,18 @@ pub struct NcTunnelConfig {
 
 /// Builds the HTTP request used to start a Juniper Network Connect (oNCP) TLS session.
 pub fn build_oncp_tunnel_request(host_port: &str, dsid: &str) -> String {
+    use zeroize::Zeroize;
     let clean_host = crate::backend::gp_auth::sanitize_http_header_token(host_port);
-    let clean_dsid = crate::backend::gp_auth::sanitize_http_header_token(dsid);
-    format!(
+    let mut clean_dsid = crate::backend::gp_auth::sanitize_http_header_token(dsid);
+    let req = format!(
         "GET /dana/na?prot=1&svc=4 HTTP/1.1\r\n\
 Host: {clean_host}\r\n\
 User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\
 Cookie: DSID={clean_dsid}\r\n\
 Connection: Keep-Alive\r\n\r\n"
-    )
+    );
+    clean_dsid.zeroize();
+    req
 }
 
 /// Builds the initial oNCP KMP client capability / hostname negotiation packet.
@@ -49,7 +52,7 @@ pub fn build_oncp_kmp_hello(hostname: &str) -> Vec<u8> {
     } else {
         hostname.trim()
     };
-    let host_bytes = clean_host.as_bytes();
+    let host_bytes = &clean_host.as_bytes()[..clean_host.len().min(255)];
     let mut body = Vec::with_capacity(16 + host_bytes.len());
     // KMP v1 client-hello header: version=1, flags=0, msg_type=0x0001
     body.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);

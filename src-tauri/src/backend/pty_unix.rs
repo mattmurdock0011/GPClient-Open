@@ -3,7 +3,7 @@
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -102,7 +102,8 @@ impl UnixPtyProcess {
             running: running.clone(),
         });
 
-        let out_handle = stdout.map(|mut out| {
+        let out_done_rx = stdout.map(|mut out| {
+            let (tx, rx) = mpsc::channel::<()>();
             let cb = on_chunk.clone();
             thread::spawn(move || {
                 let mut buf = [0u8; 4096];
@@ -120,10 +121,13 @@ impl UnixPtyProcess {
                 if !carry.is_empty() {
                     cb(String::from_utf8_lossy(&carry).to_string());
                 }
-            })
+                let _ = tx.send(());
+            });
+            rx
         });
 
-        let err_handle = stderr.map(|mut err| {
+        let err_done_rx = stderr.map(|mut err| {
+            let (tx, rx) = mpsc::channel::<()>();
             let cb = on_chunk;
             thread::spawn(move || {
                 let mut buf = [0u8; 4096];
@@ -141,7 +145,9 @@ impl UnixPtyProcess {
                 if !carry.is_empty() {
                     cb(String::from_utf8_lossy(&carry).to_string());
                 }
-            })
+                let _ = tx.send(());
+            });
+            rx
         });
 
         let waiter = Arc::clone(&session);
@@ -165,11 +171,16 @@ impl UnixPtyProcess {
                 }
                 thread::sleep(Duration::from_millis(120));
             }
-            if let Some(h) = out_handle {
-                let _ = h.join();
+            if let Ok(mut stdin_guard) = waiter.stdin.lock() {
+                *stdin_guard = None;
             }
-            if let Some(h) = err_handle {
-                let _ = h.join();
+            // Wait up to 1s per stream for tail output without blocking forever if a grandchild
+            // (e.g. vpnc-script) inherited stdout/stderr descriptors.
+            if let Some(rx) = out_done_rx {
+                let _ = rx.recv_timeout(Duration::from_secs(1));
+            }
+            if let Some(rx) = err_done_rx {
+                let _ = rx.recv_timeout(Duration::from_secs(1));
             }
             waiter.running.store(false, Ordering::SeqCst);
             on_exit(exit_code);
@@ -223,10 +234,20 @@ impl UnixPtyProcess {
             thread::sleep(Duration::from_millis(100));
         }
 
+        if let Ok(mut stdin_guard) = self.stdin.lock() {
+            *stdin_guard = None;
+        }
         if let Ok(mut guard) = self.child.lock()
             && let Some(c) = guard.as_mut()
         {
             let _ = c.kill();
+        }
+        let kill_wait = Instant::now();
+        while kill_wait.elapsed() < Duration::from_millis(300) {
+            if !self.is_running() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
         }
         false
     }

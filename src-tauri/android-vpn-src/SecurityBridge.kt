@@ -1,6 +1,7 @@
 package org.gpclientopen.desktop
 
 import android.app.Activity
+import android.app.KeyguardManager
 import android.content.Context
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
@@ -121,8 +122,21 @@ object SecurityBridge {
     @JvmStatic
     fun isBiometricAvailable(context: Context): Boolean {
         return try {
-            BiometricManager.from(context).canAuthenticate(strongAuthenticators()) ==
-                BiometricManager.BIOMETRIC_SUCCESS
+            val bm = BiometricManager.from(context)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                bm.canAuthenticate(strongAuthenticators()) == BiometricManager.BIOMETRIC_SUCCESS
+            } else {
+                // On API 26-29, BIOMETRIC_STRONG | DEVICE_CREDENTIAL returns BIOMETRIC_ERROR_UNSUPPORTED.
+                // Check BIOMETRIC_STRONG and fall back to KeyguardManager.isDeviceSecure to match authenticateBiometric().
+                val bioOk = bm.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) ==
+                    BiometricManager.BIOMETRIC_SUCCESS
+                if (bioOk) {
+                    true
+                } else {
+                    val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                    km?.isDeviceSecure == true
+                }
+            }
         } catch (e: Throwable) {
             Log.w(TAG, "isBiometricAvailable warning: ${e.message}")
             false

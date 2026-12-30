@@ -203,7 +203,7 @@ impl OpenConnectDesktopBackend {
         if username.is_empty() || !SAFE_TOKEN_REGEX.is_match(username) {
             return Err("Please enter a valid username.".to_string());
         }
-        if !cert_pin.is_empty() && !SAFE_TOKEN_REGEX.is_match(cert_pin) {
+        if !cert_pin.is_empty() && (cert_pin.starts_with('-') || !SAFE_TOKEN_REGEX.is_match(cert_pin)) {
             return Err("Invalid certificate fingerprint format.".to_string());
         }
         if !auth_group.is_empty() && !SAFE_TOKEN_REGEX.is_match(auth_group) {
@@ -271,7 +271,7 @@ impl OpenConnectDesktopBackend {
         if settings.hip_enabled
             && settings.allow_desktop_hooks
             && settings.hip_generation_mode == "custom_script"
-            && is_safe_file_arg(&settings.hip_script_path)
+            && is_trusted_csd_wrapper(&settings.hip_script_path)
         {
             args.push("--csd-wrapper".to_string());
             args.push(settings.hip_script_path.trim().to_string());
@@ -327,6 +327,7 @@ impl OpenConnectDesktopBackend {
         }
 
         if !portal_profile.server_cert_pin.trim().is_empty()
+            && !portal_profile.server_cert_pin.trim().starts_with('-')
             && extract_bare_host(gw)
                 .eq_ignore_ascii_case(&extract_bare_host(&portal_profile.server))
             && SAFE_TOKEN_REGEX.is_match(portal_profile.server_cert_pin.trim())
@@ -371,7 +372,7 @@ impl OpenConnectDesktopBackend {
         if settings.hip_enabled
             && settings.allow_desktop_hooks
             && settings.hip_generation_mode == "custom_script"
-            && is_safe_file_arg(&settings.hip_script_path)
+            && is_trusted_csd_wrapper(&settings.hip_script_path)
         {
             args.push("--csd-wrapper".to_string());
             args.push(settings.hip_script_path.trim().to_string());
@@ -2252,10 +2253,12 @@ impl OpenConnectDesktopBackend {
                 return;
             };
 
-            // Drain stdout & stderr concurrently (capped at 64 KB each) so chatty hooks never deadlock.
+            // Drain stdout & stderr concurrently (capped at 64 KB each) via bounded channels so
+            // timed-out hooks whose grandchildren keep pipes open never hang the worker thread.
             fn spawn_capped_drain<R: std::io::Read + Send + 'static>(
                 mut reader: R,
-            ) -> std::thread::JoinHandle<String> {
+            ) -> mpsc::Receiver<String> {
+                let (tx, rx) = mpsc::channel::<String>();
                 std::thread::spawn(move || {
                     const MAX_HOOK_OUT: usize = 64 * 1024;
                     let mut collected = Vec::new();
@@ -2269,11 +2272,12 @@ impl OpenConnectDesktopBackend {
                             collected.extend_from_slice(&buf[..n.min(rem)]);
                         }
                     }
-                    String::from_utf8_lossy(&collected).into_owned()
-                })
+                    let _ = tx.send(String::from_utf8_lossy(&collected).into_owned());
+                });
+                rx
             }
-            let out_handle = child.stdout.take().map(spawn_capped_drain);
-            let err_handle = child.stderr.take().map(spawn_capped_drain);
+            let out_rx = child.stdout.take().map(spawn_capped_drain);
+            let err_rx = child.stderr.take().map(spawn_capped_drain);
 
             let deadline = Instant::now() + Duration::from_secs(30);
             let mut timed_out = false;
@@ -2297,8 +2301,17 @@ impl OpenConnectDesktopBackend {
                 }
             }
 
-            let stdout_str = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-            let stderr_str = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+            let drain_wait = if timed_out {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_millis(1000)
+            };
+            let stdout_str = out_rx
+                .and_then(|rx| rx.recv_timeout(drain_wait).ok())
+                .unwrap_or_default();
+            let stderr_str = err_rx
+                .and_then(|rx| rx.recv_timeout(drain_wait).ok())
+                .unwrap_or_default();
 
             if timed_out {
                 backend.emit_log(
@@ -2443,7 +2456,11 @@ impl OpenConnectDesktopBackend {
             .or_else(|| gateways.first().cloned())
     }
 
-    fn wait_for_native_saml(&self, login_url: &str) -> Option<(Option<String>, String)> {
+    fn wait_for_native_saml(
+        &self,
+        login_url: &str,
+        expected_host: &str,
+    ) -> Option<(Option<String>, String)> {
         let (tx, rx) = mpsc::channel::<Option<(Option<String>, String)>>();
         let snap = {
             let mut rt = self.runtime.lock().unwrap();
@@ -2451,6 +2468,9 @@ impl OpenConnectDesktopBackend {
                 return None;
             }
             rt.native_saml_tx = Some(tx);
+            if !expected_host.trim().is_empty() {
+                rt.status.active_server = expected_host.trim().to_string();
+            }
             rt.status.state = VpnState::WaitingForSaml;
             rt.status.message = "Waiting for corporate SSO (SAML) sign-in...".to_string();
             rt.status.pending_saml_url = Some(login_url.to_string());
@@ -2839,7 +2859,9 @@ impl OpenConnectDesktopBackend {
                     self.fail_native_auth("Failed to parse gateway SAML redirect URL.".to_string());
                     return;
                 };
-                let Some((saml_user, prelogin_cookie)) = self.wait_for_native_saml(&url) else {
+                let Some((saml_user, prelogin_cookie)) =
+                    self.wait_for_native_saml(&url, &gw.host)
+                else {
                     self.fail_native_auth("SAML sign-in cancelled.".to_string());
                     return;
                 };
@@ -3141,7 +3163,8 @@ impl OpenConnectDesktopBackend {
                 }
                 Ok(GpHttpOutcome::SamlRequired(saml)) => {
                     if let Some(url) = saml.login_url
-                        && let Some((saml_user, prelogin_cookie)) = self.wait_for_native_saml(&url)
+                        && let Some((saml_user, prelogin_cookie)) =
+                            self.wait_for_native_saml(&url, &chosen.host)
                     {
                         let prelogin_cookie = zeroize::Zeroizing::new(prelogin_cookie);
                         let eff_user = saml_user.unwrap_or_else(|| username.clone());
@@ -3211,7 +3234,9 @@ impl OpenConnectDesktopBackend {
             Ok(GpHttpOutcome::Ready(r)) => (r, None),
             Ok(GpHttpOutcome::SamlRequired(saml)) => {
                 if let Some(url) = saml.login_url {
-                    let Some((saml_user, prelogin_cookie)) = self.wait_for_native_saml(&url) else {
+                    let Some((saml_user, prelogin_cookie)) =
+                        self.wait_for_native_saml(&url, &portal_profile.server)
+                    else {
                         self.fail_native_auth("SAML sign-in cancelled.".to_string());
                         return;
                     };
@@ -3539,7 +3564,8 @@ impl OpenConnectDesktopBackend {
         // Gateway login attempt 1b: If gateway requires separate SAML and override cookie wasn't accepted
         if let Some(saml) = gw_saml_required {
             if let Some(url) = saml.login_url
-                && let Some((saml_user, prelogin_cookie)) = self.wait_for_native_saml(&url)
+                && let Some((saml_user, prelogin_cookie)) =
+                    self.wait_for_native_saml(&url, &chosen.host)
             {
                 let prelogin_cookie = zeroize::Zeroizing::new(prelogin_cookie);
                 let eff_user = saml_user.unwrap_or_else(|| effective_user.clone());
@@ -4248,6 +4274,48 @@ pub fn is_safe_file_arg(raw: &str) -> bool {
         && !t.contains('\n')
 }
 
+/// Validates a custom OpenConnect `--csd-wrapper` HIP script path before execution.
+/// When running elevated on Windows, strictly requires an admin-protected path (prevents
+/// Medium->High LPE via user-writable scripts); on Unix rejects relative or world-writable paths.
+fn is_trusted_csd_wrapper(raw: &str) -> bool {
+    if !is_safe_file_arg(raw) {
+        return false;
+    }
+    let p = Path::new(raw.trim());
+    if !p.is_file() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        if crate::models::windows_is_elevated() {
+            return crate::models::windows_is_admin_protected_path(p);
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if !p.is_absolute() {
+            return false;
+        }
+        let Ok(meta) = std::fs::metadata(p) else {
+            return false;
+        };
+        if !meta.is_file() || (meta.mode() & 0o002) != 0 {
+            return false;
+        }
+        if let Some(parent) = p.parent() {
+            let Ok(pm) = std::fs::metadata(parent) else {
+                return false;
+            };
+            if (pm.mode() & 0o002) != 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 fn proxy_has_credentials(valid_proxy_url: &str) -> bool {
     valid_proxy_url
         .split_once("://")
@@ -4873,7 +4941,11 @@ pub fn build_custom_vpnc_wrapper_content_ex(
         .filter_map(|s| parse_valid_ipv4(s))
         .collect();
 
-    let has_custom_inc = !inc.is_empty() || !inc_hostnames.is_empty();
+    let has_custom_inc = if is_windows {
+        !inc.is_empty() || !inc_hostnames.is_empty()
+    } else {
+        !inc.is_empty()
+    };
     if !has_custom_inc && exc.is_empty() && dns.is_empty() {
         return None;
     }
@@ -6112,5 +6184,53 @@ mod tests {
         let rt = backend.runtime.lock().unwrap();
         assert!(rt.active_gp_hip_ctx.is_none());
         assert_eq!(rt.session_generation, active_gen + 1);
+    }
+
+    #[test]
+    fn rejects_leading_dash_cert_pin_and_unix_proxy_hostname_only_include() {
+        let mut profile = VpnProfile {
+            id: "test-pin".into(),
+            name: "Pin Test".into(),
+            server: "vpn.example.com".into(),
+            protocol: VpnProtocol::Gp,
+            use_direct_gateway: false,
+            auth_group: String::new(),
+            username: "alice".into(),
+            has_saved_password: false,
+            has_totp_secret: false,
+            pinned: false,
+            environment: String::new(),
+            server_cert_pin: "--script=/tmp/evil.sh".into(),
+            notes: String::new(),
+            last_connected_at: None,
+            cached_gateways: Vec::new(),
+            preferred_gateway: None,
+            custom_include_routes: Vec::new(),
+            custom_exclude_routes: Vec::new(),
+            custom_dns: Vec::new(),
+            post_connect_hook: String::new(),
+            post_disconnect_hook: String::new(),
+            client_cert_path: String::new(),
+            has_client_cert_password: false,
+            managed: false,
+        };
+        let settings = AppSettings::default();
+        let err = OpenConnectDesktopBackend::build_cli_args(&profile, &settings).unwrap_err();
+        assert!(err.contains("certificate fingerprint"));
+
+        profile.server_cert_pin = "pin-sha256:AAAA1111bbbb2222".into();
+        assert!(OpenConnectDesktopBackend::build_cli_args(&profile, &settings).is_ok());
+
+        // Unix with skip_local_dns=true and only hostname custom_include_routes must NOT emit CISCO_SPLIT_INC=0
+        profile.custom_include_routes = vec!["jira.corp.example".to_string()];
+        let unix_wrapper = build_custom_vpnc_wrapper_content_ex(
+            &profile,
+            false,
+            "/etc/vpnc/vpnc-script",
+            false,
+            true,
+            None,
+        );
+        assert!(unix_wrapper.is_none());
     }
 }

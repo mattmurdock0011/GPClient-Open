@@ -861,7 +861,7 @@ export function App() {
                   type="button"
                   className="btn"
                   onClick={() => {
-                    void vpnApi.clearLogs();
+                    void vpnApi.clearLogs().catch(() => {});
                     setLogs([]);
                   }}
                 >
@@ -979,18 +979,18 @@ export function App() {
         onSelectAndConnectProfile={(profileId) => {
           window.location.hash = "#/connect";
           void (async () => {
-            await handleSelectProfile(profileId);
-            const prof = store.profiles.find((p) => p.id === profileId);
-            if (
-              prof &&
-              (prof.hasSavedPassword || prof.protocol === "gp") &&
-              (status.state === "disconnected" || status.state === "error")
-            ) {
-              try {
+            try {
+              await handleSelectProfile(profileId);
+              const prof = store.profiles.find((p) => p.id === profileId);
+              if (
+                prof &&
+                (prof.hasSavedPassword || prof.protocol === "gp") &&
+                (status.state === "disconnected" || status.state === "error")
+              ) {
                 await handleConnect(profileId);
-              } catch {
-                // Error state is emitted by backend into ConnectView
               }
+            } catch {
+              // Error state is emitted by backend into ConnectView
             }
           })();
         }}
@@ -1001,7 +1001,7 @@ export function App() {
           void handleConnect(targetId).catch(() => {});
         }}
         onDisconnect={() => {
-          void vpnApi.disconnectVpn();
+          void vpnApi.disconnectVpn().catch(() => {});
         }}
         onCopyVpnIp={() => {
           if (status.assignedIp) {
@@ -1037,7 +1037,7 @@ export function App() {
         dict={dict}
         onClose={() => setLogsDialogOpen(false)}
         onClear={() => {
-          void vpnApi.clearLogs();
+          void vpnApi.clearLogs().catch(() => {});
           setLogs([]);
         }}
       />
