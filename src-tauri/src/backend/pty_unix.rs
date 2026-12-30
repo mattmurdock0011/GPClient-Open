@@ -85,6 +85,18 @@ impl UnixPtyProcess {
         for &(k, v) in extra_env {
             cmd.env(k, v);
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Place openconnect and its vpnc-script children in an isolated process group
+            // so SIGINT/SIGKILL reaches child scripts without leaking into our own process group.
+            unsafe {
+                cmd.pre_exec(|| {
+                    let _ = libc::setpgid(0, 0);
+                    Ok(())
+                });
+            }
+        }
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to launch openconnect ({exe_path}): {e}"))?;
@@ -155,7 +167,7 @@ impl UnixPtyProcess {
             let mut exit_code = -1;
             loop {
                 {
-                    let mut guard = waiter.child.lock().unwrap();
+                    let mut guard = waiter.child.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(c) = guard.as_mut() {
                         match c.try_wait() {
                             Ok(Some(status)) => {
@@ -169,20 +181,29 @@ impl UnixPtyProcess {
                         break;
                     }
                 }
-                thread::sleep(Duration::from_millis(120));
+                thread::sleep(Duration::from_millis(80));
             }
+            // Mark process exited immediately once reaped so stop_gracefully() does not escalate
+            // to SIGKILL while waiting on inherited grandchild pipe descriptors.
+            waiter.running.store(false, Ordering::SeqCst);
             if let Ok(mut stdin_guard) = waiter.stdin.lock() {
                 *stdin_guard = None;
             }
-            // Wait up to 1s per stream for tail output without blocking forever if a grandchild
-            // (e.g. vpnc-script) inherited stdout/stderr descriptors.
+            // Share a single 400ms total deadline across stdout/stderr drain so disconnect()'s
+            // 1500ms wait reliably observes on_exit() even if a grandchild keeps pipes open.
+            let drain_deadline = Instant::now() + Duration::from_millis(400);
             if let Some(rx) = out_done_rx {
-                let _ = rx.recv_timeout(Duration::from_secs(1));
+                let rem = drain_deadline.saturating_duration_since(Instant::now());
+                if !rem.is_zero() {
+                    let _ = rx.recv_timeout(rem);
+                }
             }
             if let Some(rx) = err_done_rx {
-                let _ = rx.recv_timeout(Duration::from_secs(1));
+                let rem = drain_deadline.saturating_duration_since(Instant::now());
+                if !rem.is_zero() {
+                    let _ = rx.recv_timeout(rem);
+                }
             }
-            waiter.running.store(false, Ordering::SeqCst);
             on_exit(exit_code);
         });
 
@@ -194,7 +215,7 @@ impl UnixPtyProcess {
     }
 
     pub fn send_line(&self, text: &str) -> Result<(), String> {
-        let mut guard = self.stdin.lock().unwrap();
+        let mut guard = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(stdin) = guard.as_mut() {
             let mut payload = format!("{text}\n");
             let res = stdin
@@ -211,8 +232,8 @@ impl UnixPtyProcess {
         if !self.is_running() {
             return true;
         }
-        // Send SIGINT directly via libc while holding the Child lock and verifying it has not
-        // yet been reaped, avoiding external PATH `kill` lookup and PID-reuse races.
+        // Send SIGINT to the isolated process group (-pid) while holding the Child lock and
+        // verifying it has not yet been reaped, avoiding PID-reuse races and orphaned children.
         {
             if let Ok(mut guard) = self.child.lock()
                 && let Some(c) = guard.as_mut()
@@ -221,7 +242,9 @@ impl UnixPtyProcess {
                 && pid > 0
             {
                 unsafe {
-                    libc::kill(pid as libc::pid_t, libc::SIGINT);
+                    if libc::kill(-(pid as libc::pid_t), libc::SIGINT) != 0 {
+                        libc::kill(pid as libc::pid_t, libc::SIGINT);
+                    }
                 }
             }
         }
@@ -231,7 +254,7 @@ impl UnixPtyProcess {
             if !self.is_running() {
                 return true;
             }
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(80));
         }
 
         if let Ok(mut stdin_guard) = self.stdin.lock() {
@@ -240,6 +263,13 @@ impl UnixPtyProcess {
         if let Ok(mut guard) = self.child.lock()
             && let Some(c) = guard.as_mut()
         {
+            if let Ok(pid) = i32::try_from(self.pid)
+                && pid > 0
+            {
+                unsafe {
+                    let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                }
+            }
             let _ = c.kill();
         }
         let kill_wait = Instant::now();
@@ -250,5 +280,26 @@ impl UnixPtyProcess {
             thread::sleep(Duration::from_millis(25));
         }
         false
+    }
+}
+
+impl Drop for UnixPtyProcess {
+    fn drop(&mut self) {
+        if let Ok(mut stdin_guard) = self.stdin.lock() {
+            *stdin_guard = None;
+        }
+        if self.is_running()
+            && let Ok(mut guard) = self.child.lock()
+            && let Some(c) = guard.as_mut()
+        {
+            if let Ok(pid) = i32::try_from(self.pid)
+                && pid > 0
+            {
+                unsafe {
+                    let _ = libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
+                }
+            }
+            let _ = c.kill();
+        }
     }
 }

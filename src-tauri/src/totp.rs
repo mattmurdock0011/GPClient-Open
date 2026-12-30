@@ -22,21 +22,43 @@ pub fn normalize_totp_secret(raw: &str) -> Result<String, String> {
             .split_once('?')
             .map(|(_, q)| q.split('#').next().unwrap_or(""))
             .ok_or_else(|| "Invalid otpauth:// URI (missing query parameters).".to_string())?;
-        query
-            .split('&')
-            .find_map(|pair| {
-                let (k, v) = pair.split_once('=')?;
-                if k.eq_ignore_ascii_case("secret") {
-                    Some(
-                        urlencoding::decode(v)
-                            .map(|c| c.into_owned())
-                            .unwrap_or_else(|_| v.to_string()),
-                    )
-                } else {
-                    None
-                }
-            })
-            .ok_or_else(|| "Missing `secret` parameter in otpauth:// URI.".to_string())?
+        let mut secret_val: Option<String> = None;
+        for pair in query.split('&') {
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
+            let decoded = urlencoding::decode(v)
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|_| v.to_string());
+            if k.eq_ignore_ascii_case("secret") {
+                secret_val = Some(decoded);
+            } else if k.eq_ignore_ascii_case("algorithm")
+                && !decoded.trim().is_empty()
+                && !decoded.trim().eq_ignore_ascii_case("sha1")
+            {
+                return Err(format!(
+                    "Unsupported TOTP algorithm `{}` (only SHA1 is supported).",
+                    decoded.trim()
+                ));
+            } else if k.eq_ignore_ascii_case("digits")
+                && !decoded.trim().is_empty()
+                && decoded.trim() != "6"
+            {
+                return Err(format!(
+                    "Unsupported TOTP digits `{}` (only 6-digit codes are supported).",
+                    decoded.trim()
+                ));
+            } else if k.eq_ignore_ascii_case("period")
+                && !decoded.trim().is_empty()
+                && decoded.trim() != "30"
+            {
+                return Err(format!(
+                    "Unsupported TOTP period `{}s` (only 30-second periods are supported).",
+                    decoded.trim()
+                ));
+            }
+        }
+        secret_val.ok_or_else(|| "Missing `secret` parameter in otpauth:// URI.".to_string())?
     } else {
         trimmed.to_string()
     };
@@ -74,7 +96,10 @@ pub fn decode_base32(input: &str) -> Result<Vec<u8>, String> {
         let val: u32 = match ch.to_ascii_uppercase() {
             'A'..='Z' => (ch.to_ascii_uppercase() as u32) - ('A' as u32),
             '2'..='7' => (ch as u32) - ('2' as u32) + 26,
-            _ => return Err(format!("Invalid Base32 character `{ch}` in TOTP secret.")),
+            _ => {
+                out.zeroize();
+                return Err(format!("Invalid Base32 character `{ch}` in TOTP secret."));
+            }
         };
         buffer = (buffer << 5) | val;
         bits_left += 5;
@@ -144,5 +169,22 @@ mod tests {
         let uri = "otpauth://totp/Corporate:alice@example.com?secret=gezd-gnbv-gy3t-qojq-gezd-gnbv-gy3t-qojq&issuer=Corp#frag";
         assert_eq!(generate_totp_at(uri, 59).unwrap(), "287082");
         assert!(normalize_totp_secret("INVALID!189").is_err());
+
+        // Accept explicit RFC 6238 defaults (SHA1, 6 digits, 30s) and reject unsupported overrides
+        let ok_defaults =
+            "otpauth://totp/Corp:user?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&algorithm=SHA1&digits=6&period=30";
+        assert!(normalize_totp_secret(ok_defaults).is_ok());
+        assert!(normalize_totp_secret(
+            "otpauth://totp/Corp:user?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&algorithm=SHA256"
+        )
+        .is_err());
+        assert!(normalize_totp_secret(
+            "otpauth://totp/Corp:user?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8"
+        )
+        .is_err());
+        assert!(normalize_totp_secret(
+            "otpauth://totp/Corp:user?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&period=60"
+        )
+        .is_err());
     }
 }

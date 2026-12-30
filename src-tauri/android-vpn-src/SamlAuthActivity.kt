@@ -8,6 +8,7 @@ import android.view.Gravity
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebStorage
@@ -33,11 +34,14 @@ class SamlAuthActivity : Activity() {
     companion object {
         const val EXTRA_LOGIN_URL = "extra_saml_login_url"
         const val EXTRA_EXPECTED_HOST = "extra_saml_expected_host"
+        const val EXTRA_SAML_GEN = "extra_saml_gen"
     }
 
     private var webView: WebView? = null
     private var completed = false
     private var expectedHost: String = ""
+    private var expectedPort: Int = 443
+    private var samlGen: Long = 0L
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -52,7 +56,10 @@ class SamlAuthActivity : Activity() {
             finish()
             return
         }
-        expectedHost = normalizeHost(intent?.getStringExtra(EXTRA_EXPECTED_HOST).orEmpty())
+        samlGen = intent?.getLongExtra(EXTRA_SAML_GEN, 0L) ?: 0L
+        val expPair = normalizeHostPort(intent?.getStringExtra(EXTRA_EXPECTED_HOST).orEmpty())
+        expectedHost = expPair.first
+        expectedPort = expPair.second
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -100,7 +107,18 @@ class SamlAuthActivity : Activity() {
             settings.cacheMode = WebSettings.LOAD_NO_CACHE
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             settings.setSupportMultipleWindows(false)
+            settings.setGeolocationEnabled(false)
             webViewClient = object : WebViewClient() {
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: RenderProcessGoneDetail?
+                ): Boolean {
+                    // Safely tear down the SSO WebView without crashing the host app / active VPN service.
+                    webView = null
+                    finish()
+                    return true
+                }
+
                 override fun shouldOverrideUrlLoading(
                     view: WebView?,
                     request: WebResourceRequest?
@@ -114,11 +132,12 @@ class SamlAuthActivity : Activity() {
                     super.onPageFinished(view, url)
                     if (completed || view == null) return
                     val pageUrl = url.orEmpty()
-                    val pageHost = normalizeHost(pageUrl)
-                    // Fail closed: require HTTPS and an exact expected VPN portal/gateway host match.
+                    val (pageHost, pagePort) = normalizeHostPort(pageUrl)
+                    // Fail closed: require HTTPS and an exact expected VPN portal/gateway host + port match.
                     if (expectedHost.isEmpty()
                         || !pageUrl.lowercase().startsWith("https://")
                         || !pageHost.equals(expectedHost, ignoreCase = true)
+                        || pagePort != expectedPort
                     ) {
                         return
                     }
@@ -206,24 +225,26 @@ class SamlAuthActivity : Activity() {
         }
     }
 
-    private fun normalizeHost(raw: String): String {
+    private fun normalizeHostPort(raw: String): Pair<String, Int> {
         return try {
             val trimmed = raw.trim()
-            if (trimmed.isEmpty()) return ""
+            if (trimmed.isEmpty()) return "" to 443
             val candidate = when {
                 trimmed.contains("://") -> trimmed
                 trimmed.count { it == ':' } > 1 && !trimmed.startsWith("[") -> "https://[$trimmed]"
                 else -> "https://$trimmed"
             }
-            android.net.Uri.parse(candidate)
-                .host
+            val parsed = android.net.Uri.parse(candidate)
+            val host = parsed.host
                 ?.trim()
                 ?.removePrefix("[")
                 ?.removeSuffix("]")
                 ?.lowercase()
                 .orEmpty()
+            val port = if (parsed.port > 0) parsed.port else 443
+            host to port
         } catch (_: Throwable) {
-            ""
+            "" to 443
         }
     }
 
@@ -246,7 +267,12 @@ class SamlAuthActivity : Activity() {
             return true
         }
         // Capture same-origin HTTPS query callbacks (e.g. https://<portal>/...?prelogin-cookie=...)
-        if (isMainFrame && expectedHost.isNotEmpty() && normalizeHost(url).equals(expectedHost, ignoreCase = true)) {
+        val (navHost, navPort) = normalizeHostPort(url)
+        if (isMainFrame
+            && expectedHost.isNotEmpty()
+            && navHost.equals(expectedHost, ignoreCase = true)
+            && navPort == expectedPort
+        ) {
             try {
                 val uri = android.net.Uri.parse(url)
                 val cookie = uri.getQueryParameter("prelogin-cookie")?.trim().orEmpty()
@@ -269,19 +295,27 @@ class SamlAuthActivity : Activity() {
     }
 
     override fun onDestroy() {
-        if (!completed && !isChangingConfigurations) {
+        val isLatestChallenge = samlGen == 0L || VpnBridge.isCurrentSamlGen(samlGen)
+        if (!completed && !isChangingConfigurations && isLatestChallenge) {
             completed = true
             VpnBridge.notifySamlCancelled()
         }
         try {
-            val cm = CookieManager.getInstance()
-            cm.removeAllCookies {
-                try {
-                    cm.flush()
-                } catch (_: Throwable) {
+            // Only purge shared CookieManager / WebStorage when no newer SAML challenge (e.g.
+            // Portal -> Gateway handoff) is actively open, preventing mid-login session wipes.
+            if (isLatestChallenge) {
+                val cm = CookieManager.getInstance()
+                cm.removeAllCookies {
+                    try {
+                        cm.flush()
+                    } catch (_: Throwable) {
+                    }
+                }
+                WebStorage.getInstance().deleteAllData()
+                if (samlGen != 0L) {
+                    VpnBridge.clearSamlGen(samlGen)
                 }
             }
-            WebStorage.getInstance().deleteAllData()
             webView?.apply {
                 stopLoading()
                 clearFormData()

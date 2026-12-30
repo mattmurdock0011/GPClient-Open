@@ -17,9 +17,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.lang.ref.WeakReference
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 object VpnBridge {
     const val REQ_VPN_PERMISSION = 4102
@@ -93,54 +95,73 @@ object VpnBridge {
         }
     }
 
+    // Single-threaded FIFO executor guarantees strict ordering of native JNI callbacks
+    // (prevents rapid offline/online network events from inverting in Rust).
+    private val jniEventExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "gpclient-jni-events").apply { isDaemon = true }
+    }
+
+    private val samlGenCounter = AtomicLong(0L)
+    private val activeSamlGen = AtomicLong(0L)
+
+    fun isCurrentSamlGen(gen: Long): Boolean = activeSamlGen.get() == gen
+    fun clearSamlGen(gen: Long) {
+        activeSamlGen.compareAndSet(gen, 0L)
+    }
+
+    fun onActivityDestroyed() {
+        consentGranted.set(false)
+        consentLatch?.countDown()
+    }
+
     fun requestDisconnectFromNativeUi() {
-        Thread {
+        jniEventExecutor.execute {
             try {
                 nativeRequestDisconnect()
             } catch (e: Throwable) {
                 Log.w(TAG, "nativeRequestDisconnect warning: ${e.message}")
             }
-        }.start()
+        }
     }
 
     fun requestQuickConnectFromTile() {
-        Thread {
+        jniEventExecutor.execute {
             try {
                 nativeRequestQuickConnect()
             } catch (e: Throwable) {
                 Log.w(TAG, "nativeRequestQuickConnect warning: ${e.message}")
             }
-        }.start()
+        }
     }
 
     fun notifyNetworkChanged(isAvailable: Boolean, transport: String) {
-        Thread {
+        jniEventExecutor.execute {
             try {
                 nativeOnNetworkChanged(isAvailable, transport)
             } catch (e: Throwable) {
                 Log.w(TAG, "nativeOnNetworkChanged warning: ${e.message}")
             }
-        }.start()
+        }
     }
 
     fun deliverSamlCallback(payload: String, username: String) {
-        Thread {
+        jniEventExecutor.execute {
             try {
                 nativeOnSamlCallback(payload, username)
             } catch (e: Throwable) {
                 Log.w(TAG, "nativeOnSamlCallback warning: ${e.message}")
             }
-        }.start()
+        }
     }
 
     fun notifySamlCancelled() {
-        Thread {
+        jniEventExecutor.execute {
             try {
                 nativeOnSamlCancelled()
             } catch (e: Throwable) {
                 Log.w(TAG, "nativeOnSamlCancelled warning: ${e.message}")
             }
-        }.start()
+        }
     }
 
     @JvmStatic
@@ -149,15 +170,19 @@ object VpnBridge {
         if (!trimmed.lowercase().startsWith("https://")) {
             return false
         }
+        val gen = samlGenCounter.incrementAndGet()
+        activeSamlGen.set(gen)
         return try {
             val intent = Intent(context.applicationContext, SamlAuthActivity::class.java).apply {
                 putExtra(SamlAuthActivity.EXTRA_LOGIN_URL, trimmed)
                 putExtra(SamlAuthActivity.EXTRA_EXPECTED_HOST, expectedHost.trim())
+                putExtra(SamlAuthActivity.EXTRA_SAML_GEN, gen)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.applicationContext.startActivity(intent)
             true
         } catch (e: Throwable) {
+            activeSamlGen.compareAndSet(gen, 0L)
             Log.w(TAG, "launchSamlAuth failed: ${e.message}")
             false
         }
@@ -267,7 +292,7 @@ object VpnBridge {
             if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
                 return ""
             }
-            val rawSsid: String? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val rawSsid: String? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 (caps.transportInfo as? WifiInfo)?.ssid
             } else {
                 @Suppress("DEPRECATION")
@@ -341,7 +366,7 @@ object VpnBridge {
                 val prepareIntent = VpnService.prepare(context)
                 if (prepareIntent != null) {
                     val act = activityRef?.get()
-                    if (act == null) {
+                    if (act == null || act.isFinishing || act.isDestroyed) {
                         Log.e(TAG, "No foreground Activity available to request VPN permission")
                         return@synchronized -1
                     }
@@ -349,8 +374,18 @@ object VpnBridge {
                     consentGranted.set(false)
                     consentLatch = latch
                     act.runOnUiThread {
-                        @Suppress("DEPRECATION")
-                        act.startActivityForResult(prepareIntent, REQ_VPN_PERMISSION)
+                        try {
+                            if (act.isFinishing || act.isDestroyed) {
+                                latch.countDown()
+                                return@runOnUiThread
+                            }
+                            @Suppress("DEPRECATION")
+                            act.startActivityForResult(prepareIntent, REQ_VPN_PERMISSION)
+                        } catch (e: Throwable) {
+                            Log.e(TAG, "startActivityForResult(VpnService.prepare) failed", e)
+                            consentGranted.set(false)
+                            latch.countDown()
+                        }
                     }
                     val completed = latch.await(60, TimeUnit.SECONDS)
                     consentLatch = null

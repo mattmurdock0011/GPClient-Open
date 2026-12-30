@@ -38,7 +38,7 @@ export function QrShareDialog({
     if (!dlg) return;
     if (profile && !dlg.open) {
       setIncludePassword(false);
-      setTransferPin(generateTransferPin());
+      setTransferPin("");
       setQrDataUrl("");
       setUriText("");
       setCopied(false);
@@ -65,7 +65,6 @@ export function QrShareDialog({
     setUriText("");
     (async () => {
       try {
-        setError(null);
         let pwOpt: { password: string; pin: string } | null = null;
         if (includePassword && profile.hasSavedPassword && !profile.managed) {
           try {
@@ -73,10 +72,17 @@ export function QrShareDialog({
             const pw = await vpnApi.getProfilePasswordForExport(profile.id);
             if (pw) {
               pwOpt = { password: pw, pin: transferPin };
+            } else {
+              if (!active) return;
+              setIncludePassword(false);
+              setTransferPin("");
+              setError(dict.qrTransfer.errPasswordUnavailable);
+              return;
             }
           } catch (exportErr) {
             if (!active) return;
             setIncludePassword(false);
+            setTransferPin("");
             const msg = String(exportErr);
             if (biometricRequired && msg.toLowerCase().includes("biometric")) {
               setError(dict.backupDialog.errBiometricDenied);
@@ -106,7 +112,14 @@ export function QrShareDialog({
     return () => {
       active = false;
     };
-  }, [profile, includePassword, transferPin, biometricRequired, dict.backupDialog.errBiometricDenied]);
+  }, [
+    profile,
+    includePassword,
+    transferPin,
+    biometricRequired,
+    dict.backupDialog.errBiometricDenied,
+    dict.qrTransfer.errPasswordUnavailable,
+  ]);
 
   const t = dict.qrTransfer;
 
@@ -189,9 +202,8 @@ export function QrShareDialog({
                 checked={includePassword}
                 onChange={(e) => {
                   const checked = e.target.checked;
-                  if (checked) {
-                    setTransferPin(generateTransferPin());
-                  }
+                  setError(null);
+                  setTransferPin(checked ? generateTransferPin() : "");
                   setIncludePassword(checked);
                 }}
               />
@@ -247,6 +259,8 @@ export function QrImportDialog({
   const streamRef = useRef<MediaStream | null>(null);
   const rafRef = useRef<number | null>(null);
   const cameraSessionRef = useRef<number>(0);
+  const imageSessionRef = useRef<number>(0);
+  const lastAppliedInitialUriRef = useRef<string | null>(null);
 
   const [scanning, setScanning] = useState(false);
   const [pasteValue, setPasteValue] = useState("");
@@ -275,26 +289,43 @@ export function QrImportDialog({
   useEffect(() => {
     const dlg = dialogRef.current;
     if (!dlg) return;
-    if (open && !dlg.open) {
+    if (open) {
       const seed = initialUri?.trim() ?? "";
-      setPasteValue(seed);
-      setPin("");
-      setSaving(false);
-      if (seed) {
+      if (!dlg.open) {
+        lastAppliedInitialUriRef.current = seed;
+        setPasteValue(seed);
+        setPin("");
+        setSaving(false);
+        if (seed) {
+          try {
+            setParsed(parseProfileFromQrUri(seed));
+            setError(null);
+          } catch {
+            setParsed(null);
+            setError(dict.qrTransfer.errInvalidQr);
+          }
+        } else {
+          setParsed(null);
+          setError(null);
+        }
+        dlg.showModal();
+      } else if (seed && seed !== lastAppliedInitialUriRef.current) {
+        lastAppliedInitialUriRef.current = seed;
+        setPasteValue(seed);
+        setPin("");
         try {
           setParsed(parseProfileFromQrUri(seed));
           setError(null);
+          stopCamera();
         } catch {
           setParsed(null);
           setError(dict.qrTransfer.errInvalidQr);
         }
-      } else {
-        setParsed(null);
-        setError(null);
       }
-      dlg.showModal();
     }
     if (!open && dlg.open) {
+      imageSessionRef.current += 1;
+      lastAppliedInitialUriRef.current = null;
       stopCamera();
       setPasteValue("");
       setParsed(null);
@@ -318,6 +349,58 @@ export function QrImportDialog({
     }
   };
 
+  useEffect(() => {
+    if (!scanning || !streamRef.current) return;
+    const sessionId = cameraSessionRef.current;
+    const video = videoRef.current;
+    if (!video) return;
+    let active = true;
+    video.srcObject = streamRef.current;
+    void video.play().catch(() => {});
+
+    void import("jsqr")
+      .then(({ default: jsQR }) => {
+        if (!active || cameraSessionRef.current !== sessionId || !streamRef.current) return;
+        const tick = () => {
+          if (!active || cameraSessionRef.current !== sessionId || !streamRef.current) return;
+          const v = videoRef.current;
+          const canvas = canvasRef.current;
+          if (v && canvas && v.readyState >= v.HAVE_ENOUGH_DATA && v.videoWidth > 0) {
+            canvas.width = v.videoWidth;
+            canvas.height = v.videoHeight;
+            const ctx = canvas.getContext("2d", { willReadFrequently: true });
+            if (ctx) {
+              ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
+              const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+              const hit = jsQR(imgData.data, imgData.width, imgData.height);
+              if (hit?.data) {
+                setPasteValue(hit.data);
+                tryDecodeRaw(hit.data);
+                return;
+              }
+            }
+          }
+          rafRef.current = requestAnimationFrame(tick);
+        };
+        rafRef.current = requestAnimationFrame(tick);
+      })
+      .catch(() => {
+        if (active && cameraSessionRef.current === sessionId) {
+          stopCamera();
+          setError(t.errCameraUnavailable);
+        }
+      });
+
+    return () => {
+      active = false;
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scanning]);
+
   const handleStartCamera = async () => {
     setError(null);
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -336,43 +419,6 @@ export function QrImportDialog({
       }
       streamRef.current = stream;
       setScanning(true);
-      const { default: jsQR } = await import("jsqr");
-      if (cameraSessionRef.current !== sessionId) {
-        stopCamera();
-        return;
-      }
-
-      const tick = () => {
-        const video = videoRef.current;
-        const canvas = canvasRef.current;
-        if (!streamRef.current) return;
-        if (video && canvas && video.readyState >= video.HAVE_ENOUGH_DATA && video.videoWidth > 0) {
-          canvas.width = video.videoWidth;
-          canvas.height = video.videoHeight;
-          const ctx = canvas.getContext("2d", { willReadFrequently: true });
-          if (ctx) {
-            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-            const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-            const hit = jsQR(imgData.data, imgData.width, imgData.height);
-            if (hit?.data) {
-              setPasteValue(hit.data);
-              tryDecodeRaw(hit.data);
-              return;
-            }
-          }
-        }
-        rafRef.current = requestAnimationFrame(tick);
-      };
-
-      window.setTimeout(() => {
-        if (cameraSessionRef.current !== sessionId) return;
-        const video = videoRef.current;
-        if (video && streamRef.current) {
-          video.srcObject = streamRef.current;
-          void video.play();
-          rafRef.current = requestAnimationFrame(tick);
-        }
-      }, 40);
     } catch {
       stopCamera();
       setError(t.errCameraUnavailable);
@@ -383,6 +429,7 @@ export function QrImportDialog({
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
+    const imgSession = ++imageSessionRef.current;
     if (file.size > 10 * 1024 * 1024) {
       setError(t.errInvalidQr);
       return;
@@ -390,8 +437,10 @@ export function QrImportDialog({
     setError(null);
     const reader = new FileReader();
     reader.onload = () => {
+      if (imageSessionRef.current !== imgSession) return;
       const img = new Image();
       img.onload = () => {
+        if (imageSessionRef.current !== imgSession) return;
         const maxDim = 1600;
         const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
         const w = Math.max(1, Math.round((img.naturalWidth || 1) * scale));
@@ -408,6 +457,7 @@ export function QrImportDialog({
         const imgData = ctx.getImageData(0, 0, w, h);
         void import("jsqr")
           .then(({ default: jsQR }) => {
+            if (imageSessionRef.current !== imgSession) return;
             const hit = jsQR(imgData.data, imgData.width, imgData.height);
             if (hit?.data) {
               setPasteValue(hit.data);
@@ -416,12 +466,18 @@ export function QrImportDialog({
               setError(t.errInvalidQr);
             }
           })
-          .catch(() => setError(t.errInvalidQr));
+          .catch(() => {
+            if (imageSessionRef.current === imgSession) setError(t.errInvalidQr);
+          });
       };
-      img.onerror = () => setError(t.errInvalidQr);
+      img.onerror = () => {
+        if (imageSessionRef.current === imgSession) setError(t.errInvalidQr);
+      };
       img.src = String(reader.result);
     };
-    reader.onerror = () => setError(t.errInvalidQr);
+    reader.onerror = () => {
+      if (imageSessionRef.current === imgSession) setError(t.errInvalidQr);
+    };
     reader.readAsDataURL(file);
   };
 
@@ -444,8 +500,9 @@ export function QrImportDialog({
             pin.trim(),
             parsed.aadContext
           );
-        } catch {
-          setError(t.errWrongPin);
+        } catch (decErr) {
+          const code = decErr instanceof Error ? decErr.message : String(decErr);
+          setError(code === "INVALID_QR" ? t.errInvalidQr : t.errWrongPin);
           setSaving(false);
           return;
         }
@@ -559,24 +616,55 @@ export function QrImportDialog({
           </div>
 
           {parsed && (
-            <div className="setting-group">
-              <div className="setting-row setting-row-stack">
-                <div className="profile-name-line">
-                  <span className="setting-title">{parsed.profile.name}</span>
-                  <span className="tag">{protoLabel(parsed.profile.protocol)}</span>
-                  <span className={`tag ${parsed.encryptedPassword ? "saved" : ""}`}>
-                    {parsed.encryptedPassword && <IconLock size={11} />}
-                    {parsed.encryptedPassword
-                      ? t.passwordIncludedTag
-                      : t.passwordExcludedTag}
-                  </span>
+            <>
+              {parsed.legacyUnboundAad && (
+                <div className="notice-banner" role="alert">
+                  {t.legacyAadWarning}
                 </div>
-                <span className="setting-mono">
-                  {parsed.profile.server}
-                  {parsed.profile.username ? `  •  ${parsed.profile.username}` : ""}
-                </span>
+              )}
+              <div className="setting-group">
+                <div className="setting-row setting-row-stack">
+                  <div className="profile-name-line">
+                    <span className="setting-title">{parsed.profile.name}</span>
+                    <span className="tag">{protoLabel(parsed.profile.protocol)}</span>
+                    {parsed.profile.protocol === "gp" && parsed.profile.useDirectGateway && (
+                      <span className="tag">{dict.connect.directGatewayTag}</span>
+                    )}
+                    <span className={`tag ${parsed.encryptedPassword ? "saved" : ""}`}>
+                      {parsed.encryptedPassword && <IconLock size={11} />}
+                      {parsed.encryptedPassword
+                        ? t.passwordIncludedTag
+                        : t.passwordExcludedTag}
+                    </span>
+                  </div>
+                  <span className="setting-mono">
+                    {parsed.profile.server}
+                    {parsed.profile.username ? `  •  ${parsed.profile.username}` : ""}
+                    {parsed.profile.authGroup ? `  •  ${parsed.profile.authGroup}` : ""}
+                  </span>
+                  {parsed.profile.serverCertPin && (
+                    <span className="setting-mono">
+                      {dict.connect.certFingerprint}: {parsed.profile.serverCertPin}
+                    </span>
+                  )}
+                  {(parsed.profile.customDns?.length ?? 0) > 0 && (
+                    <span className="setting-mono">
+                      {dict.connect.activeDnsLabel}: {parsed.profile.customDns!.join(", ")}
+                    </span>
+                  )}
+                  {(parsed.profile.customIncludeRoutes?.length ?? 0) > 0 && (
+                    <span className="setting-mono">
+                      {dict.connect.includeRoutesLabel}: {parsed.profile.customIncludeRoutes!.join(", ")}
+                    </span>
+                  )}
+                  {(parsed.profile.customExcludeRoutes?.length ?? 0) > 0 && (
+                    <span className="setting-mono">
+                      {dict.connect.excludeRoutesLabel}: {parsed.profile.customExcludeRoutes!.join(", ")}
+                    </span>
+                  )}
+                </div>
               </div>
-            </div>
+            </>
           )}
 
           {parsed?.encryptedPassword && (

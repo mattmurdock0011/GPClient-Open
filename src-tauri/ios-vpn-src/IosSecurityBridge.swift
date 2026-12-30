@@ -8,41 +8,57 @@ import Security
 public enum IosSecurityBridge {
     private static let serviceName = "org.gpclientopen.ios.vault"
     private static let accessGroupSuffix = "group.org.gpclientopen.ios"
+    private static let biometricLock = NSLock()
 
-    /// Resolves `$(AppIdentifierPrefix)group.org.gpclientopen.ios` from Info.plist at runtime
-    /// so signed iOS devices do not fail with `errSecMissingEntitlement (-34018)`.
+    public static func acquireBiometricLock() -> Bool {
+        biometricLock.try()
+    }
+
+    public static func releaseBiometricLock() {
+        biometricLock.unlock()
+    }
+
+    /// Resolves `$(AppIdentifierPrefix)group.org.gpclientopen.ios` from Info.plist at runtime.
+    /// Fails closed (returns `nil`) if `AppIdentifierPrefix` is missing/unresolved so the Main App
+    /// and PacketTunnel extension never silently diverge across different Keychain access groups.
     private static func resolvedAccessGroup() -> String? {
-        if let prefix = Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String,
-           !prefix.isEmpty,
-           !prefix.contains("$(")
-        {
-            return "\(prefix)\(accessGroupSuffix)"
+        if let rawPrefix = Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String {
+            let trimmed = rawPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && !trimmed.contains("$(") {
+                let normalized = trimmed.hasSuffix(".") ? trimmed : "\(trimmed)."
+                return "\(normalized)\(accessGroupSuffix)"
+            }
         }
         return nil
     }
 
-    private static func baseQuery(account: String) -> [String: Any] {
-        var query: [String: Any] = [
+    private static func baseQuery(account: String) -> [String: Any]? {
+        guard let group = resolvedAccessGroup() else {
+            return nil
+        }
+        return [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: serviceName,
-            kSecAttrAccount as String: account
+            kSecAttrAccount as String: account,
+            kSecAttrAccessGroup as String: group
         ]
-        if let group = resolvedAccessGroup() {
-            query[kSecAttrAccessGroup as String] = group
+    }
+
+    private static func wipeMutableData(_ buf: NSMutableData) {
+        if buf.length > 0 {
+            _ = memset_s(buf.mutableBytes, buf.length, 0, buf.length)
         }
-        return query
     }
 
     @discardableResult
     public static func saveSecret(account: String, secret: String) -> Bool {
-        guard var data = secret.data(using: .utf8) else { return false }
-        defer {
-            data.resetBytes(in: 0..<data.count)
-        }
+        guard let match = baseQuery(account: account) else { return false }
+        let utf8 = Array(secret.utf8)
+        let mutableBuf = NSMutableData(bytes: utf8, length: utf8.count)
+        defer { wipeMutableData(mutableBuf) }
 
-        let match = baseQuery(account: account)
         let updateAttrs: [String: Any] = [
-            kSecValueData as String: data,
+            kSecValueData as String: mutableBuf,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         ]
         let updateStatus = SecItemUpdate(match as CFDictionary, updateAttrs as CFDictionary)
@@ -55,29 +71,30 @@ public enum IosSecurityBridge {
 
         var addQuery = match
         addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        addQuery[kSecValueData as String] = data
+        addQuery[kSecValueData as String] = mutableBuf
         return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
     }
 
     public static func loadSecret(account: String) -> String? {
-        var query = baseQuery(account: account)
+        guard var query = baseQuery(account: account) else { return nil }
         query[kSecReturnData as String] = kCFBooleanTrue as Any
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: AnyObject?
         guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              var data = result as? Data
+              let nsData = result as? NSData
         else {
             return nil
         }
-        defer {
-            data.resetBytes(in: 0..<data.count)
-        }
-        return String(data: data, encoding: .utf8)
+        // Copy into a uniquely owned NSMutableData so Darwin memset_s wipes in place without CoW.
+        let copyBuf = NSMutableData(data: nsData as Data)
+        result = nil
+        defer { wipeMutableData(copyBuf) }
+        return String(data: copyBuf as Data, encoding: .utf8)
     }
 
     @discardableResult
     public static func deleteSecret(account: String) -> Bool {
-        let query = baseQuery(account: account)
+        guard let query = baseQuery(account: account) else { return false }
         let status = SecItemDelete(query as CFDictionary)
         return status == errSecSuccess || status == errSecItemNotFound
     }
@@ -133,6 +150,13 @@ public func gpclient_swift_biometric_available() -> Int32 {
 
 @_cdecl("gpclient_swift_authenticate_biometric")
 public func gpclient_swift_authenticate_biometric(_ reasonPtr: UnsafePointer<CChar>?) -> Int32 {
+    if Thread.isMainThread {
+        return 0
+    }
+    guard IosSecurityBridge.acquireBiometricLock() else {
+        return 0
+    }
+    defer { IosSecurityBridge.releaseBiometricLock() }
     let reason = reasonPtr.map { String(cString: $0) } ?? "Verify your identity."
     let sem = DispatchSemaphore(value: 0)
     let lock = NSLock()

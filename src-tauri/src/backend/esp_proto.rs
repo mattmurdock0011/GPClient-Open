@@ -48,7 +48,7 @@ pub enum EspHmacAlgo {
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EspParams {
     pub udp_port: u16,
     pub c2s_spi: u32,
@@ -58,6 +58,21 @@ pub struct EspParams {
     pub enc_key: Vec<u8>,
     pub hmac_key: Vec<u8>,
     pub gw_address: Option<String>,
+}
+
+impl std::fmt::Debug for EspParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EspParams")
+            .field("udp_port", &self.udp_port)
+            .field("c2s_spi", &self.c2s_spi)
+            .field("s2c_spi", &self.s2c_spi)
+            .field("enc_algo", &self.enc_algo)
+            .field("hmac_algo", &self.hmac_algo)
+            .field("enc_key_len", &self.enc_key.len())
+            .field("hmac_key_len", &self.hmac_key.len())
+            .field("gw_address", &self.gw_address)
+            .finish()
+    }
 }
 
 impl Drop for EspParams {
@@ -119,6 +134,9 @@ pub struct EspSession {
 #[allow(dead_code)]
 impl EspSession {
     pub fn new(params: EspParams) -> Result<Self, String> {
+        if params.c2s_spi == 0 || params.s2c_spi == 0 {
+            return Err("ESP SPI must be non-zero (RFC 4303).".to_string());
+        }
         let expected_key_len = match params.enc_algo {
             EspEncAlgo::Aes128Cbc => 16,
             EspEncAlgo::Aes256Cbc => 32,
@@ -166,7 +184,7 @@ impl EspSession {
         self.encrypt_with_iv(&[], 59, self.out_seq, iv)
     }
 
-    pub fn encrypt_with_iv(
+    pub(crate) fn encrypt_with_iv(
         &self,
         payload: &[u8],
         next_header: u8,
@@ -225,7 +243,7 @@ impl EspSession {
             return Err("ESP SPI mismatch".to_string());
         }
         let seq = u32::from_be_bytes([datagram[4], datagram[5], datagram[6], datagram[7]]);
-        if !self.replay.lock().unwrap().check(seq) {
+        if !self.replay.lock().unwrap_or_else(|e| e.into_inner()).check(seq) {
             return Err("ESP anti-replay check rejected duplicate or stale sequence number".to_string());
         }
 
@@ -244,7 +262,7 @@ impl EspSession {
 
         // RFC 4303 §3.4.3: Advance anti-replay window ONLY after HMAC authentication succeeds.
         {
-            let mut win = self.replay.lock().unwrap();
+            let mut win = self.replay.lock().unwrap_or_else(|e| e.into_inner());
             if !win.check(seq) {
                 return Err("ESP anti-replay check rejected duplicate sequence number".to_string());
             }

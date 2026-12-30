@@ -143,14 +143,17 @@ pub fn parse_fortisslvpn_xml(xml: &str) -> Result<FortiTunnelConfig, String> {
                 if let Some(ip) = node
                     .attribute("ip")
                     .and_then(|s| s.trim().parse::<Ipv4Addr>().ok())
+                    .filter(|&ip| crate::backend::gp_auth::is_usable_tunnel_ipv4(ip))
                 {
                     ip_address = ip.to_string();
                 }
             }
             "dns" => {
-                if let Some(ip) = node
-                    .attribute("ip")
-                    .and_then(|s| s.trim().parse::<Ipv4Addr>().ok())
+                if dns_servers.len() < 8
+                    && let Some(ip) = node
+                        .attribute("ip")
+                        .and_then(|s| s.trim().parse::<Ipv4Addr>().ok())
+                        .filter(|&ip| crate::backend::gp_auth::is_usable_tunnel_ipv4(ip))
                 {
                     let s = ip.to_string();
                     if !dns_servers.contains(&s) {
@@ -160,6 +163,9 @@ pub fn parse_fortisslvpn_xml(xml: &str) -> Result<FortiTunnelConfig, String> {
             }
             "split-tunnel-info" => {
                 for child in node.descendants().filter(|n| n.is_element() && n.tag_name().name() == "addr") {
+                    if include_routes.len() >= 512 {
+                        break;
+                    }
                     if let Some(cidr) = parse_forti_addr_attr(&child)
                         && !include_routes.contains(&cidr) {
                             include_routes.push(cidr);
@@ -168,6 +174,9 @@ pub fn parse_fortisslvpn_xml(xml: &str) -> Result<FortiTunnelConfig, String> {
             }
             "neg-split-tunnel-info" => {
                 for child in node.descendants().filter(|n| n.is_element() && n.tag_name().name() == "addr") {
+                    if exclude_routes.len() >= 512 {
+                        break;
+                    }
                     if let Some(cidr) = parse_forti_addr_attr(&child)
                         && !exclude_routes.contains(&cidr) {
                             exclude_routes.push(cidr);

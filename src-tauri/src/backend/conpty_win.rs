@@ -22,6 +22,11 @@ use windows_sys::Win32::Globalization::{
 use windows_sys::Win32::System::Console::{
     ClosePseudoConsole, CreatePseudoConsole, COORD, HPCON,
 };
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
@@ -109,6 +114,7 @@ static ANSI_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 pub struct ConPtyProcess {
     hpc: Mutex<HPCON>,
     process_handle: Mutex<HANDLE>,
+    job_handle: Mutex<HANDLE>,
     input_writer: Mutex<Option<File>>,
     running: Arc<AtomicBool>,
 }
@@ -240,6 +246,9 @@ impl ConPtyProcess {
             };
             si_ex.lpAttributeList = attr_list;
 
+            if exe_path.contains('\0') || args.contains('\0') {
+                return Err("Refusing to launch process with interior NUL byte.".to_string());
+            }
             let exe_wide: Vec<u16> = OsStr::new(exe_path)
                 .encode_wide()
                 .chain(std::iter::once(0))
@@ -300,6 +309,31 @@ impl ConPtyProcess {
 
             CloseHandle(pi.hThread);
 
+            // Attach the spawned child (and any cscript/powershell grandchildren) to a Job Object
+            // with KILL_ON_JOB_CLOSE so an app crash never orphans an elevated openconnect.exe.
+            let mut job_handle: HANDLE = CreateJobObjectW(null(), null());
+            if !job_handle.is_null() && job_handle != INVALID_HANDLE_VALUE {
+                let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok_limit = SetInformationJobObject(
+                    job_handle,
+                    JobObjectExtendedLimitInformation,
+                    &limits as *const _ as *const core::ffi::c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                let ok_assign = if ok_limit != 0 {
+                    AssignProcessToJobObject(job_handle, pi.hProcess)
+                } else {
+                    0
+                };
+                if ok_limit == 0 || ok_assign == 0 {
+                    CloseHandle(job_handle);
+                    job_handle = null_mut();
+                }
+            } else {
+                job_handle = null_mut();
+            }
+
             let input_file = File::from_raw_handle(in_write as _);
             let mut output_file = File::from_raw_handle(out_read as _);
 
@@ -307,6 +341,7 @@ impl ConPtyProcess {
             let session = Arc::new(Self {
                 hpc: Mutex::new(hpc),
                 process_handle: Mutex::new(pi.hProcess),
+                job_handle: Mutex::new(job_handle),
                 input_writer: Mutex::new(Some(input_file)),
                 running: running.clone(),
             });
@@ -347,7 +382,10 @@ impl ConPtyProcess {
             // Waiter thread
             let waiter_session = Arc::clone(&session);
             thread::spawn(move || {
-                let h_proc = *waiter_session.process_handle.lock().unwrap();
+                let h_proc = *waiter_session
+                    .process_handle
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 if !h_proc.is_null() && h_proc != INVALID_HANDLE_VALUE {
                     WaitForSingleObject(h_proc, INFINITE);
                     let mut exit_code: u32 = 0;
@@ -370,7 +408,7 @@ impl ConPtyProcess {
         if !self.running.load(Ordering::SeqCst) {
             return false;
         }
-        let h_proc = *self.process_handle.lock().unwrap();
+        let h_proc = *self.process_handle.lock().unwrap_or_else(|e| e.into_inner());
         if h_proc.is_null() || h_proc == INVALID_HANDLE_VALUE {
             return false;
         }
@@ -378,7 +416,7 @@ impl ConPtyProcess {
     }
 
     pub fn send_line(&self, text: &str) -> Result<(), String> {
-        let mut guard = self.input_writer.lock().unwrap();
+        let mut guard = self.input_writer.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(writer) = guard.as_mut() {
             let mut payload = format!("{text}\r");
             let res = writer
@@ -392,7 +430,7 @@ impl ConPtyProcess {
     }
 
     pub fn send_ctrl_c(&self) {
-        let mut guard = self.input_writer.lock().unwrap();
+        let mut guard = self.input_writer.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(writer) = guard.as_mut() {
             let _ = writer.write_all(&[0x03]);
             let _ = writer.flush();
@@ -424,7 +462,13 @@ impl ConPtyProcess {
     }
 
     pub fn force_kill(&self) {
-        let h_proc = *self.process_handle.lock().unwrap();
+        let h_job = *self.job_handle.lock().unwrap_or_else(|e| e.into_inner());
+        if !h_job.is_null() && h_job != INVALID_HANDLE_VALUE {
+            unsafe {
+                TerminateJobObject(h_job, 1);
+            }
+        }
+        let h_proc = *self.process_handle.lock().unwrap_or_else(|e| e.into_inner());
         if !h_proc.is_null() && h_proc != INVALID_HANDLE_VALUE && self.is_running() {
             unsafe {
                 TerminateProcess(h_proc, 1);
@@ -433,7 +477,7 @@ impl ConPtyProcess {
     }
 
     fn close_pseudo_console(&self) {
-        let mut guard = self.hpc.lock().unwrap();
+        let mut guard = self.hpc.lock().unwrap_or_else(|e| e.into_inner());
         if *guard != 0 {
             unsafe {
                 ClosePseudoConsole(*guard);
@@ -448,6 +492,15 @@ impl Drop for ConPtyProcess {
         self.close_pseudo_console();
         if let Ok(mut guard) = self.input_writer.lock() {
             *guard = None;
+        }
+        if let Ok(mut h_job) = self.job_handle.lock()
+            && !h_job.is_null()
+            && *h_job != INVALID_HANDLE_VALUE
+        {
+            unsafe {
+                CloseHandle(*h_job);
+            }
+            *h_job = null_mut();
         }
         if let Ok(mut h_proc) = self.process_handle.lock()
             && !h_proc.is_null() && *h_proc != INVALID_HANDLE_VALUE {

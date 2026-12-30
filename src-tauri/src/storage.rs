@@ -56,18 +56,50 @@ impl StorageManager {
         self.config_dir.join("logs").join("gpclient.log")
     }
 
+    pub(crate) fn is_valid_profile_id(id: &str) -> bool {
+        let t = id.trim();
+        !t.is_empty()
+            && t.len() <= 128
+            && !t.contains(':')
+            && t.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    }
+
     pub fn load_store(&self) -> PersistedStore {
         let path = self.config_file_path();
-        if let Ok(raw) = fs::read_to_string(&path)
+        #[cfg(windows)]
+        let config_safe = !crate::models::has_reparse_point_in_existing_ancestors(&path);
+        #[cfg(not(windows))]
+        let config_safe = true;
+        if config_safe
+            && let Ok(raw) = fs::read_to_string(&path)
             && let Ok(mut parsed) = serde_json::from_str::<PersistedStore>(&raw) {
+                let policy = crate::managed_policy::load_managed_policy(&self.config_dir);
+                let locked_oc = policy
+                    .as_ref()
+                    .and_then(|p| p.locked_settings.openconnect_path.as_ref())
+                    .is_some();
+                if let Some(ref pol) = policy {
+                    crate::managed_policy::apply_managed_policy(&mut parsed, pol);
+                }
                 let mut needs_save = false;
-                if parsed.settings.openconnect_path.trim().is_empty()
-                    || !std::path::Path::new(&parsed.settings.openconnect_path).is_file()
-                {
-                    let resolved = resolve_openconnect_binary();
-                    if resolved != parsed.settings.openconnect_path {
-                        parsed.settings.openconnect_path = resolved;
-                        needs_save = true;
+                if !locked_oc {
+                    let configured_oc = parsed.settings.openconnect_path.trim();
+                    #[cfg(windows)]
+                    let oc_path_safe_file = !configured_oc.is_empty()
+                        && crate::models::is_windows_local_fixed_path(std::path::Path::new(
+                            configured_oc,
+                        ))
+                        && std::path::Path::new(configured_oc).is_file();
+                    #[cfg(not(windows))]
+                    let oc_path_safe_file = !configured_oc.is_empty()
+                        && std::path::Path::new(configured_oc).is_file();
+                    if !oc_path_safe_file {
+                        let resolved = resolve_openconnect_binary();
+                        if resolved != parsed.settings.openconnect_path {
+                            parsed.settings.openconnect_path = resolved;
+                            needs_save = true;
+                        }
                     }
                 }
                 if parsed.settings.host_id.trim().is_empty() {
@@ -80,7 +112,7 @@ impl StorageManager {
                 #[cfg(target_os = "android")]
                 {
                     let vault_res = {
-                        let _guard = self.io_lock.lock().unwrap();
+                        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
                         self.load_mobile_vault_strict()
                     };
                     if let Ok(mut map) = vault_res {
@@ -108,9 +140,6 @@ impl StorageManager {
                     p.has_totp_secret = self.has_totp_secret(&p.id);
                     p.has_client_cert_password = self.has_client_cert_password(&p.id);
                 }
-                if let Some(policy) = crate::managed_policy::load_managed_policy(&self.config_dir) {
-                    crate::managed_policy::apply_managed_policy(&mut parsed, &policy);
-                }
                 return parsed;
             }
 
@@ -129,7 +158,11 @@ impl StorageManager {
     }
 
     pub fn save_store(&self, store: &PersistedStore) -> Result<(), String> {
-        let _guard = self.io_lock.lock().unwrap();
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(windows)]
+        if crate::models::has_reparse_point_in_existing_ancestors(&self.config_dir) {
+            return Err("Refusing to write configuration through a reparse-point directory.".to_string());
+        }
         fs::create_dir_all(&self.config_dir).map_err(|e| e.to_string())?;
         harden_dir_permissions(&self.config_dir);
         let path = self.config_file_path();
@@ -137,7 +170,12 @@ impl StorageManager {
         atomic_write_private(&path, json.as_bytes())
     }
 
-    pub fn save_profile(&self, store: &mut PersistedStore, input: SaveProfileInput) -> Result<VpnProfile, String> {
+    pub fn save_profile(&self, store: &mut PersistedStore, mut input: SaveProfileInput) -> Result<VpnProfile, String> {
+        // Immediately extract secrets into Zeroizing wrappers so any early validation error zeroizes them.
+        let password_opt = input.password.take().map(zeroize::Zeroizing::new);
+        let totp_opt = input.totp_secret.take().map(zeroize::Zeroizing::new);
+        let cert_pw_opt = input.client_cert_password.take().map(zeroize::Zeroizing::new);
+
         let name = input.name.trim().to_string();
         let server = input.server.trim().to_string();
         if name.is_empty() {
@@ -147,54 +185,52 @@ impl StorageManager {
             return Err("Server address cannot be empty.".to_string());
         }
 
-        let id = input
-            .id
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let id = match input.id.filter(|v| !v.trim().is_empty()) {
+            Some(raw_id) => {
+                let clean = raw_id.trim().to_string();
+                if !Self::is_valid_profile_id(&clean) {
+                    return Err("Invalid profile identifier.".to_string());
+                }
+                clean
+            }
+            None => Uuid::new_v4().to_string(),
+        };
 
-        if let Some(mut pwd) = input.password {
-            let res = if store.settings.remember_passwords && !pwd.is_empty() {
-                self.set_password(&id, &pwd)
+        let is_existing_managed = store
+            .profiles
+            .iter()
+            .any(|p| p.id == id && p.managed);
+        if !is_existing_managed && !crate::models::is_safe_server_endpoint(&server) {
+            return Err(
+                "Invalid server address (must be a valid hostname or IP without credentials, query strings, or control characters)."
+                    .to_string(),
+            );
+        }
+
+        if let Some(pwd) = password_opt {
+            if store.settings.remember_passwords && !pwd.is_empty() {
+                self.set_password(&id, &pwd)?;
             } else if pwd.is_empty() {
                 let _ = self.delete_password(&id);
-                Ok(())
+            }
+        }
+
+        if let Some(totp_raw) = totp_opt {
+            let trimmed = totp_raw.trim();
+            if trimmed.is_empty() {
+                let _ = self.delete_totp_secret(&id);
             } else {
-                Ok(())
-            };
-            pwd.zeroize();
-            res?;
+                let normalized = zeroize::Zeroizing::new(crate::totp::normalize_totp_secret(trimmed)?);
+                self.set_totp_secret(&id, &normalized)?;
+            }
         }
 
-        if let Some(mut totp_raw) = input.totp_secret {
-            let res = {
-                let trimmed = totp_raw.trim();
-                if trimmed.is_empty() {
-                    let _ = self.delete_totp_secret(&id);
-                    Ok(())
-                } else {
-                    match crate::totp::normalize_totp_secret(trimmed) {
-                        Ok(mut normalized) => {
-                            let r = self.set_totp_secret(&id, &normalized);
-                            normalized.zeroize();
-                            r
-                        }
-                        Err(e) => Err(e),
-                    }
-                }
-            };
-            totp_raw.zeroize();
-            res?;
-        }
-
-        if let Some(mut cert_pw) = input.client_cert_password {
-            let res = if cert_pw.is_empty() {
+        if let Some(cert_pw) = cert_pw_opt {
+            if cert_pw.is_empty() {
                 let _ = self.delete_client_cert_password(&id);
-                Ok(())
             } else {
-                self.set_client_cert_password(&id, &cert_pw)
-            };
-            cert_pw.zeroize();
-            res?;
+                self.set_client_cert_password(&id, &cert_pw)?;
+            }
         }
 
         let has_saved = self.has_password(&id);
@@ -322,6 +358,9 @@ impl StorageManager {
     }
 
     pub fn delete_profile(&self, store: &mut PersistedStore, profile_id: &str) -> Result<(), String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return Err("Invalid profile identifier.".to_string());
+        }
         if store
             .profiles
             .iter()
@@ -470,12 +509,18 @@ impl StorageManager {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn set_password(&self, profile_id: &str, password: &str) -> Result<(), String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return Err("Invalid profile identifier.".to_string());
+        }
         let entry = Entry::new(KEYRING_SERVICE, profile_id).map_err(|e| e.to_string())?;
         entry.set_password(password).map_err(|e| e.to_string())
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn get_password(&self, profile_id: &str) -> Option<String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return None;
+        }
         let entry = Entry::new(KEYRING_SERVICE, profile_id).ok()?;
         entry.get_password().ok().filter(|s| !s.is_empty())
     }
@@ -489,6 +534,9 @@ impl StorageManager {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn delete_password(&self, profile_id: &str) -> Result<(), String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return Err("Invalid profile identifier.".to_string());
+        }
         let entry = Entry::new(KEYRING_SERVICE, profile_id).map_err(|e| e.to_string())?;
         match entry.delete_credential() {
             Ok(_) | Err(keyring::Error::NoEntry) => Ok(()),
@@ -651,6 +699,9 @@ impl StorageManager {
 
     #[cfg(target_os = "android")]
     pub fn set_password(&self, profile_id: &str, password: &str) -> Result<(), String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return Err("Invalid profile identifier.".to_string());
+        }
         self.mutate_mobile_vault(|map| {
             map.insert(profile_id.to_string(), password.to_string());
         })
@@ -658,6 +709,9 @@ impl StorageManager {
 
     #[cfg(target_os = "android")]
     pub fn get_password(&self, profile_id: &str) -> Option<String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return None;
+        }
         let mut map = self.load_mobile_vault_readonly();
         let val = map.remove(profile_id).filter(|s| !s.is_empty());
         for v in map.values_mut() {
@@ -675,6 +729,9 @@ impl StorageManager {
 
     #[cfg(target_os = "android")]
     pub fn delete_password(&self, profile_id: &str) -> Result<(), String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return Err("Invalid profile identifier.".to_string());
+        }
         self.mutate_mobile_vault(|map| {
             map.remove(profile_id);
         })
@@ -781,11 +838,17 @@ impl StorageManager {
     // iOS fail-closed App Group hardware Keychain vault via IosSecurityBridge.swift C-ABI
     #[cfg(target_os = "ios")]
     pub fn set_password(&self, profile_id: &str, password: &str) -> Result<(), String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return Err("Invalid profile identifier.".to_string());
+        }
         crate::backend::ios_ffi::ios_keychain_set(profile_id, password)
     }
 
     #[cfg(target_os = "ios")]
     pub fn get_password(&self, profile_id: &str) -> Option<String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return None;
+        }
         crate::backend::ios_ffi::ios_keychain_get(profile_id).filter(|s| !s.is_empty())
     }
 
@@ -798,6 +861,9 @@ impl StorageManager {
 
     #[cfg(target_os = "ios")]
     pub fn delete_password(&self, profile_id: &str) -> Result<(), String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return Err("Invalid profile identifier.".to_string());
+        }
         crate::backend::ios_ffi::ios_keychain_delete(profile_id)
     }
 
@@ -865,8 +931,12 @@ impl StorageManager {
 
     pub fn append_log_line(&self, level: &str, message: &str) {
         const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
-        let _guard = self.io_lock.lock().unwrap();
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let log_path = self.log_file_path();
+        #[cfg(windows)]
+        if crate::models::has_reparse_point_in_existing_ancestors(&log_path) {
+            return;
+        }
         if let Some(parent) = log_path.parent() {
             let _ = fs::create_dir_all(parent);
             harden_dir_permissions(parent);
@@ -877,6 +947,22 @@ impl StorageManager {
             }
             if sm.len() >= MAX_LOG_BYTES {
                 let rotated = log_path.with_extension("log.1");
+                let rotated_is_link = fs::symlink_metadata(&rotated)
+                    .map(|m| {
+                        #[cfg(windows)]
+                        {
+                            m.file_type().is_symlink()
+                                || crate::models::is_windows_reparse_point(&rotated)
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            m.file_type().is_symlink()
+                        }
+                    })
+                    .unwrap_or(false);
+                if rotated_is_link {
+                    return;
+                }
                 if fs::rename(&log_path, &rotated).is_err() {
                     // On Windows, fs::rename fails if destination already exists.
                     let _ = fs::remove_file(&rotated);
@@ -902,6 +988,13 @@ impl StorageManager {
 }
 
 fn atomic_write_private(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    #[cfg(windows)]
+    if crate::models::has_reparse_point_in_existing_ancestors(path) {
+        return Err(format!(
+            "Refusing to write through a symlink/junction path: {}",
+            path.display()
+        ));
+    }
     let parent = path
         .parent()
         .ok_or_else(|| "Target storage path has no parent directory.".to_string())?;
@@ -977,4 +1070,24 @@ fn harden_file_permissions(path: &std::path::Path) {
     }
     #[cfg(not(unix))]
     let _ = path;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_profile_ids_against_keyring_namespace_confusion() {
+        assert!(StorageManager::is_valid_profile_id(
+            "550e8400-e29b-41d4-a716-446655440000"
+        ));
+        assert!(StorageManager::is_valid_profile_id("managed_corp-vpn.01"));
+        assert!(!StorageManager::is_valid_profile_id(""));
+        assert!(!StorageManager::is_valid_profile_id("550e8400:totp_secret"));
+        assert!(!StorageManager::is_valid_profile_id("550e8400:gp_portal_cookie"));
+        assert!(!StorageManager::is_valid_profile_id("550e8400:cert_pass"));
+        assert!(!StorageManager::is_valid_profile_id("bad id with spaces"));
+        assert!(!StorageManager::is_valid_profile_id("bad\nid"));
+        assert!(!StorageManager::is_valid_profile_id(&"a".repeat(129)));
+    }
 }

@@ -27,9 +27,8 @@ class GpQuickSettingsTileService : TileService() {
         val action = Runnable {
             val state = VpnBridge.getTileState()
             if (state == VpnBridge.TILE_CONNECTED || state == VpnBridge.TILE_CONNECTING) {
+                // Let Rust's state callback transition the tile to Disconnected once teardown completes.
                 VpnBridge.requestDisconnectFromNativeUi()
-                VpnBridge.updateTileState(this, VpnBridge.TILE_DISCONNECTED, "")
-                syncTileUi()
                 return@Runnable
             }
 

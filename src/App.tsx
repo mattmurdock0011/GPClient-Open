@@ -109,12 +109,19 @@ export function App() {
   const [setupHint, setSetupHint] = useState<string | null>(null);
 
   const latestStoreRef = useRef<PersistedStore | null>(null);
+  const latestSettingsRef = useRef<AppSettings | null>(null);
   const latestStatusRef = useRef<VpnStatusSnapshot>(status);
   const appLockedRef = useRef<boolean>(appLocked);
   const bioAuthInFlightRef = useRef<boolean>(false);
+  const refreshInFlightRef = useRef<boolean>(false);
+  const otherModalOpenRef = useRef<boolean>(false);
   latestStoreRef.current = store;
+  if (store?.settings) latestSettingsRef.current = store.settings;
   latestStatusRef.current = status;
   appLockedRef.current = appLocked;
+  otherModalOpenRef.current = Boolean(
+    profileDialogOpen || qrShareProfile || qrImportOpen || backupDialogOpen || logsDialogOpen
+  );
 
   const closeTransientDialogs = () => {
     setProfileDialogOpen(false);
@@ -132,11 +139,12 @@ export function App() {
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
-  // Global keyboard shortcut: Ctrl/Cmd + K opens Command Palette (blocked while biometric-locked)
+  // Global keyboard shortcut: Ctrl/Cmd + K opens Command Palette (blocked while locked or another dialog is open)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (appLockedRef.current) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        if (otherModalOpenRef.current) return;
         e.preventDefault();
         setCommandPaletteOpen((prev) => !prev);
       }
@@ -415,8 +423,13 @@ export function App() {
     }
   };
 
-  const handleUpdateSettings = async (next: AppSettings) => {
-    const saved = await vpnApi.updateSettings(next);
+  const handleUpdateSettings = async (partial: Partial<AppSettings>) => {
+    const base = latestSettingsRef.current ?? latestStoreRef.current?.settings;
+    if (!base) return;
+    const merged: AppSettings = { ...base, ...partial };
+    latestSettingsRef.current = merged;
+    const saved = await vpnApi.updateSettings(merged);
+    latestSettingsRef.current = saved;
     setStore((prev) => (prev ? { ...prev, settings: saved } : prev));
   };
 
@@ -462,29 +475,28 @@ export function App() {
   };
 
   const handleRefreshSession = async () => {
-    const targetId = status.activeProfileId ?? store?.activeProfileId ?? store?.profiles[0]?.id;
+    if (refreshInFlightRef.current || appLockedRef.current) return;
+    const targetId =
+      latestStatusRef.current.activeProfileId ??
+      latestStoreRef.current?.activeProfileId ??
+      latestStoreRef.current?.profiles[0]?.id;
     if (!targetId) return;
+    refreshInFlightRef.current = true;
     try {
       await vpnApi.disconnectVpn();
-    } catch {
-      return;
-    }
-    const deadline = Date.now() + 6000;
-    const waitDisconnect = async () => {
+      const deadline = Date.now() + 8000;
       while (Date.now() < deadline) {
-        await new Promise((r) => window.setTimeout(r, 250));
-        try {
-          const [, live] = await vpnApi.getInitialState();
-          if (live.state === "disconnected" || live.state === "error") {
-            await handleConnect(targetId);
-            return;
-          }
-        } catch {
+        if (appLockedRef.current) return;
+        const cur = latestStatusRef.current.state;
+        if (cur === "disconnected" || cur === "error") {
+          await handleConnect(targetId);
           return;
         }
+        await new Promise((r) => window.setTimeout(r, 150));
       }
-    };
-    void waitDisconnect();
+    } finally {
+      refreshInFlightRef.current = false;
+    }
   };
 
   const handleCheckUpdates = async () => {
@@ -632,7 +644,7 @@ export function App() {
       {
         id: "settings/about",
         label: dict.nav.about,
-        subtitle: `v${envInfo?.appVersion || "1.9.10"}`,
+        subtitle: `v${envInfo?.appVersion || "1.9.11"}`,
         icon: <IconInfo className="nav-icon" />,
       },
     ];
@@ -745,7 +757,7 @@ export function App() {
             <IconSearch size={14} />
             <span>{dict.connect.commandPaletteBtn}</span>
           </span>
-          <kbd className="cmd-kbd">Ctrl K</kbd>
+          <kbd className="cmd-kbd">{envInfo?.os === "macos" ? "⌘ K" : "Ctrl K"}</kbd>
         </button>
 
         <nav className="sidebar-nav" aria-label="Main sections">
@@ -819,6 +831,7 @@ export function App() {
             autoReadSmsOtp={store.settings.autoReadSmsOtp}
             receivedSmsOtp={receivedSmsOtp}
             setupHint={setupHint}
+            pauseTotpPolling={profileDialogOpen}
             dict={dict}
             onSelectProfile={handleSelectProfile}
             onTogglePin={handleTogglePin}
@@ -981,15 +994,18 @@ export function App() {
         dict={dict}
         onClose={() => setCommandPaletteOpen(false)}
         onSelectAndConnectProfile={(profileId) => {
+          const liveState = latestStatusRef.current.state;
+          if (liveState !== "disconnected" && liveState !== "error") return;
           window.location.hash = "#/connect";
           void (async () => {
             try {
               await handleSelectProfile(profileId);
-              const prof = store.profiles.find((p) => p.id === profileId);
+              const prof = latestStoreRef.current?.profiles.find((p) => p.id === profileId);
+              const curState = latestStatusRef.current.state;
               if (
                 prof &&
                 (prof.hasSavedPassword || prof.protocol === "gp") &&
-                (status.state === "disconnected" || status.state === "error")
+                (curState === "disconnected" || curState === "error")
               ) {
                 await handleConnect(profileId);
               }

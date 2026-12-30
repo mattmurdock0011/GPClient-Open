@@ -276,22 +276,31 @@ fn verify_dir_against_authoritative(dir: &Path, expected: &[(String, u64, String
 }
 
 /// Returns true if `path` points to GPClient Open's authoritative managed embedded `openconnect.exe`
-/// inside an expected runtime directory (blocks spoofed substring paths in user-writable folders).
+/// inside an expected runtime directory (blocks spoofed substring paths and non-canonical 8.3/`\\?\`
+/// bypasses that could otherwise skip SHA-256 verification).
 pub fn is_embedded_openconnect_path(path: &str) -> bool {
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
+        fn normalize_win_path(p: &Path) -> String {
+            let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            let s = resolved.to_string_lossy().replace('/', "\\");
+            let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+            stripped.to_ascii_lowercase()
+        }
         let trimmed = path.trim().trim_matches('"');
         if trimmed.is_empty() {
             return false;
         }
-        let normalized = trimmed.replace('/', "\\").to_ascii_lowercase();
+        let candidate_raw = trimmed.replace('/', "\\").to_ascii_lowercase();
+        let candidate_canon = normalize_win_path(Path::new(trimmed));
         candidate_runtime_dirs().into_iter().any(|dir| {
-            let expected_exe = dir
-                .join("openconnect.exe")
+            let expected = dir.join("openconnect.exe");
+            let exp_raw = expected
                 .to_string_lossy()
                 .replace('/', "\\")
                 .to_ascii_lowercase();
-            normalized == expected_exe
+            let exp_canon = normalize_win_path(&expected);
+            candidate_raw == exp_raw || candidate_canon == exp_canon
         })
     }
     #[cfg(not(all(windows, target_arch = "x86_64")))]
@@ -364,13 +373,28 @@ fn extract_bundle_into_dir(dir: &Path, archive_bytes: &[u8], expected_sha256: &s
         ));
     }
 
-    if let Ok(existing_meta) = std::fs::symlink_metadata(dir)
-        && (existing_meta.file_type().is_symlink() || crate::models::is_windows_reparse_point(dir))
-    {
+    if crate::models::has_reparse_point_in_existing_ancestors(dir) {
         return Err(format!(
             "Refusing to extract runtime into symlinked/reparse-point directory {}",
             dir.display()
         ));
+    }
+    if crate::models::windows_is_elevated() {
+        let mut cur = Some(dir);
+        let mut nearest_existing = None;
+        while let Some(p) = cur {
+            if std::fs::symlink_metadata(p).is_ok() {
+                nearest_existing = Some(p);
+                break;
+            }
+            cur = p.parent();
+        }
+        if !nearest_existing.is_some_and(crate::models::windows_is_admin_protected_path) {
+            return Err(format!(
+                "Refusing to extract elevated runtime outside admin-protected directory {}",
+                dir.display()
+            ));
+        }
     }
 
     std::fs::create_dir_all(dir)

@@ -113,11 +113,12 @@ pub fn parse_f5_login_response(
         );
     }
 
-    if loc_lower.contains("/vdesk/webtop")
-        || loc_lower.contains("/vdesk/vpn/")
-        || loc_lower.contains("webtop")
-        || lower.contains("/vdesk/webtop")
-        || lower.contains("/vdesk/vpn/")
+    if status < 400
+        && (loc_lower.contains("/vdesk/webtop")
+            || loc_lower.contains("/vdesk/vpn/")
+            || loc_lower.contains("webtop")
+            || ((200..300).contains(&status)
+                && (lower.contains("/vdesk/webtop") || lower.contains("/vdesk/vpn/"))))
     {
         if let Some(mrh_session) = session {
             return F5LoginOutcome::Authenticated { mrh_session };
@@ -238,8 +239,12 @@ pub fn parse_f5_vpn_profile_xml(xml: &str, fallback_session: &str) -> Result<F5T
                             prof.resource_z = id.trim().to_string();
                         }
             }
-            "client_ip" | "assigned_ip" | "ipv4" if text.parse::<Ipv4Addr>().is_ok() => {
-                prof.ip_address = text.to_string();
+            "client_ip" | "assigned_ip" | "ipv4" => {
+                if let Ok(ip) = text.parse::<Ipv4Addr>()
+                    && crate::backend::gp_auth::is_usable_tunnel_ipv4(ip)
+                {
+                    prof.ip_address = ip.to_string();
+                }
             }
             "MTU" | "mtu" => {
                 if let Ok(m) = text.parse::<u32>()
@@ -247,19 +252,33 @@ pub fn parse_f5_vpn_profile_xml(xml: &str, fallback_session: &str) -> Result<F5T
                         prof.mtu = m;
                     }
             }
-            t if t.starts_with("DNS") || t.eq_ignore_ascii_case("dns") => {
+            t if (t.starts_with("DNS") || t.eq_ignore_ascii_case("dns"))
+                && !t.to_ascii_lowercase().contains("exclude") =>
+            {
                 for tok in text.split([',', ' ', ';']) {
+                    if prof.dns_servers.len() >= 8 {
+                        break;
+                    }
                     let clean = tok.trim();
-                    if clean.parse::<Ipv4Addr>().is_ok() && !prof.dns_servers.contains(&clean.to_string()) {
-                        prof.dns_servers.push(clean.to_string());
+                    if let Ok(ip) = clean.parse::<Ipv4Addr>()
+                        && crate::backend::gp_auth::is_usable_tunnel_ipv4(ip)
+                    {
+                        let s = ip.to_string();
+                        if !prof.dns_servers.contains(&s) {
+                            prof.dns_servers.push(s);
+                        }
                     }
                 }
             }
             t if t.starts_with("LAN") && !t.to_ascii_lowercase().contains("exclude") => {
                 parse_f5_route_list(text, &mut prof.include_routes);
+                prof.include_routes.truncate(512);
             }
-            t if t.to_ascii_lowercase().contains("exclude") => {
+            t if (t.starts_with("LAN") || t.to_ascii_lowercase().contains("route") || t.to_ascii_lowercase().contains("ip"))
+                && t.to_ascii_lowercase().contains("exclude") =>
+            {
                 parse_f5_route_list(text, &mut prof.exclude_routes);
+                prof.exclude_routes.truncate(512);
             }
             _ => {}
         }
@@ -398,6 +417,11 @@ mod tests {
                 mrh_session: "0123456789abcdef0123456789abcdef".to_string()
             }
         );
+        // Must reject HTTP 401/403 even if a session cookie was present
+        assert!(matches!(
+            parse_f5_login_response(401, None, &cookies, "Access denied", None),
+            F5LoginOutcome::Error(_)
+        ));
 
         let html = r#"
 <form id="auth_form" action="/my.policy" method="post">

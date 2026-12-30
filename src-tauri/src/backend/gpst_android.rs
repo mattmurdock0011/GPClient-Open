@@ -61,6 +61,7 @@ struct AndroidRuntime {
     status: VpnStatusSnapshot,
     logs: Vec<LogEntry>,
     active: bool,
+    session_gen: u64,
     stop_flag: Arc<AtomicBool>,
     tun_fd: i32,
     active_gateway_host: String,
@@ -81,6 +82,7 @@ impl Default for AndroidRuntime {
             status: VpnStatusSnapshot::default(),
             logs: Vec::new(),
             active: false,
+            session_gen: 0,
             stop_flag: Arc::new(AtomicBool::new(false)),
             tun_fd: -1,
             active_gateway_host: String::new(),
@@ -95,6 +97,136 @@ impl Default for AndroidRuntime {
             last_auto_totp_at: None,
         }
     }
+}
+
+std::thread_local! {
+    static CURRENT_ANDROID_GEN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+struct AndroidSessionGuard {
+    runtime: Arc<Mutex<AndroidRuntime>>,
+    session_gen: u64,
+    prev_gen: Option<u64>,
+}
+
+impl AndroidSessionGuard {
+    fn enter(runtime: Arc<Mutex<AndroidRuntime>>, session_gen: u64) -> Self {
+        let prev_gen = CURRENT_ANDROID_GEN.with(|c| c.replace(Some(session_gen)));
+        Self {
+            runtime,
+            session_gen,
+            prev_gen,
+        }
+    }
+}
+
+impl Drop for AndroidSessionGuard {
+    fn drop(&mut self) {
+        let prev = self.prev_gen;
+        CURRENT_ANDROID_GEN.with(|c| c.set(prev));
+        let leaked_fd = {
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if rt.session_gen == self.session_gen {
+                rt.active = false;
+                rt.sms_tx = None;
+                rt.gw_tx = None;
+                rt.saml_tx = None;
+                rt.active_jnlp_cookie.zeroize();
+                rt.active_proxy_url.zeroize();
+                let fd = rt.tun_fd;
+                rt.tun_fd = -1;
+                fd
+            } else {
+                -1
+            }
+        };
+        if leaked_fd >= 0 {
+            unsafe {
+                libc::close(leaked_fd);
+            }
+            let _ = jni_stop_vpn_service();
+        }
+    }
+}
+
+/// Validates that an inbound tunnel payload is a genuine IPv4 packet (version nibble == 4, len >= 20)
+/// before writing to Android's TUN fd, blocking IPv6 packet injection into the IPv6 sink interface.
+#[inline]
+fn write_ipv4_to_tun(tun_fd: i32, pkt: &[u8]) -> Option<usize> {
+    if pkt.len() < 20 || (pkt[0] >> 4) != 4 {
+        return None;
+    }
+    let ip_total_len = usize::from(u16::from_be_bytes([pkt[2], pkt[3]]));
+    if ip_total_len < 20 || ip_total_len > pkt.len() {
+        return None;
+    }
+    let written = unsafe {
+        libc::write(tun_fd, pkt.as_ptr() as *const libc::c_void, ip_total_len)
+    };
+    if written > 0 {
+        Some(written as usize)
+    } else {
+        None
+    }
+}
+
+/// Reads an HTTP/1.1 tunnel upgrade response header block up to `\r\n\r\n`, enforcing an overall
+/// deadline and verifying exact HTTP status code token (`101` / `200`) to prevent stream desync.
+fn read_http_upgrade_response(
+    tls: &mut StreamOwned<ClientConnection, TcpStream>,
+    stop_flag: &AtomicBool,
+    max_bytes: usize,
+    timeout: Duration,
+    allowed_codes: &[&str],
+    label: &str,
+) -> Result<String, String> {
+    let mut hdr_bytes = Vec::with_capacity(512);
+    let mut one = [0u8; 1];
+    let deadline = Instant::now() + timeout;
+    let mut complete = false;
+    while hdr_bytes.len() < max_bytes && !stop_flag.load(Ordering::SeqCst) {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(format!("{label} response header timed out."));
+        };
+        let _ = tls.sock.set_read_timeout(Some(rem.min(Duration::from_millis(500))));
+        match read_exact_interruptible(tls, &mut one, stop_flag) {
+            Ok(()) => {
+                hdr_bytes.push(one[0]);
+                if hdr_bytes.ends_with(b"\r\n\r\n") {
+                    complete = true;
+                    break;
+                }
+            }
+            Err(e) => return Err(format!("{label} header read error: {e}")),
+        }
+    }
+    if stop_flag.load(Ordering::SeqCst) {
+        return Err("Connection cancelled.".to_string());
+    }
+    if !complete {
+        return Err(format!("{label} response header incomplete or exceeded limit."));
+    }
+    let text = String::from_utf8_lossy(&hdr_bytes).into_owned();
+    let first_line = text.lines().next().unwrap_or("");
+    let status_code = first_line.split_whitespace().nth(1).unwrap_or("");
+    if !allowed_codes.contains(&status_code) {
+        return Err(format!("{label} tunnel rejected: {first_line}"));
+    }
+    Ok(text)
+}
+
+fn spawn_best_effort_logout_get(
+    client: reqwest::blocking::Client,
+    url: String,
+    cookie_header: Zeroizing<String>,
+) {
+    std::thread::spawn(move || {
+        let _ = client
+            .get(&url)
+            .timeout(Duration::from_secs(3))
+            .header(reqwest::header::COOKIE, cookie_header.as_str())
+            .send();
+    });
 }
 
 impl Drop for AndroidRuntime {
@@ -164,38 +296,13 @@ impl AndroidVpnBackend {
     }
 
     fn emit_session_recorded(&self, entry: SessionHistoryEntry) {
-        let cb = self.on_session_recorded.lock().unwrap().clone();
+        let cb = self
+            .on_session_recorded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if let Some(cb) = cb {
             cb(entry);
-        }
-    }
-
-    fn snapshot_and_record_session(&self, profile_name: &str, outcome: &str) {
-        let entry_opt = {
-            let rt = self.runtime.lock().unwrap();
-            rt.status.connected_at_epoch_ms.map(|start_ms| {
-                let end_ms = Utc::now().timestamp_millis();
-                let dur = ((end_ms - start_ms).max(0) / 1000) as u64;
-                let started_str = chrono::DateTime::from_timestamp_millis(start_ms)
-                    .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
-                    .unwrap_or_default();
-                SessionHistoryEntry {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    profile_name: profile_name.to_string(),
-                    server: rt.status.active_server.clone(),
-                    protocol: rt.status.tunnel_protocol.clone(),
-                    started_at: started_str,
-                    ended_at: Local::now().format("%Y-%m-%d %H:%M").to_string(),
-                    duration_secs: dur,
-                    rx_bytes: rt.status.rx_bytes,
-                    tx_bytes: rt.status.tx_bytes,
-                    latency_ms: rt.status.latency_ms,
-                    outcome: outcome.to_string(),
-                }
-            })
-        };
-        if let Some(entry) = entry_opt {
-            self.emit_session_recorded(entry);
         }
     }
 
@@ -241,10 +348,17 @@ impl AndroidVpnBackend {
     }
 
     fn fail_with(&self, message: String) {
+        let expected_gen = CURRENT_ANDROID_GEN.with(|c| c.get());
         let (cancelled, snap) = {
             let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(exp) = expected_gen
+                && rt.session_gen != exp
+            {
+                return;
+            }
             let cancelled = rt.stop_flag.load(Ordering::SeqCst);
             rt.active = false;
+            rt.tun_fd = -1;
             rt.sms_tx = None;
             rt.gw_tx = None;
             rt.saml_tx = None;
@@ -280,6 +394,90 @@ impl AndroidVpnBackend {
             self.emit_log("ERROR", format!("[GPClient Open] {message}"));
         }
         self.emit_state(snap);
+    }
+
+    /// Atomically snapshots session history, clears `rt.active` + `tun_fd`, and emits final state
+    /// under a single mutex acquisition gated by `CURRENT_ANDROID_GEN` (prevents teardown split-lock races).
+    fn finish_android_tunnel(
+        &self,
+        profile_name: &str,
+        err_msg: Option<String>,
+        clean_disconnect_msg: &str,
+    ) {
+        let expected_gen = CURRENT_ANDROID_GEN.with(|c| c.get());
+        let outcome = if err_msg.is_some() { "error" } else { "disconnected" };
+        let (entry_opt, snap_opt, log_err) = {
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(exp) = expected_gen
+                && rt.session_gen != exp
+            {
+                return;
+            }
+            let entry = rt.status.connected_at_epoch_ms.map(|start_ms| {
+                let end_ms = Utc::now().timestamp_millis();
+                let dur = ((end_ms - start_ms).max(0) / 1000) as u64;
+                let started_str = chrono::DateTime::from_timestamp_millis(start_ms)
+                    .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
+                    .unwrap_or_default();
+                SessionHistoryEntry {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    profile_name: profile_name.to_string(),
+                    server: rt.status.active_server.clone(),
+                    protocol: rt.status.tunnel_protocol.clone(),
+                    started_at: started_str,
+                    ended_at: Local::now().format("%Y-%m-%d %H:%M").to_string(),
+                    duration_secs: dur,
+                    rx_bytes: rt.status.rx_bytes,
+                    tx_bytes: rt.status.tx_bytes,
+                    latency_ms: rt.status.latency_ms,
+                    outcome: outcome.to_string(),
+                }
+            });
+            let cancelled = rt.stop_flag.load(Ordering::SeqCst);
+            rt.tun_fd = -1;
+            rt.active = false;
+            rt.sms_tx = None;
+            rt.gw_tx = None;
+            rt.saml_tx = None;
+            rt.last_auto_totp_at = None;
+            rt.active_gateway_host.clear();
+            rt.active_cert_pin.clear();
+            rt.active_identity = None;
+            rt.active_jnlp_cookie.zeroize();
+            rt.active_proxy_url.zeroize();
+            let err_to_log = match err_msg {
+                Some(e) if !cancelled => {
+                    rt.status = VpnStatusSnapshot {
+                        state: VpnState::Error,
+                        message: e.clone(),
+                        active_profile_id: rt.status.active_profile_id.clone(),
+                        active_server: rt.status.active_server.clone(),
+                        ..VpnStatusSnapshot::default()
+                    };
+                    Some(e)
+                }
+                _ => {
+                    rt.status = VpnStatusSnapshot {
+                        state: VpnState::Disconnected,
+                        message: clean_disconnect_msg.to_string(),
+                        ..VpnStatusSnapshot::default()
+                    };
+                    None
+                }
+            };
+            (entry, Some(rt.status.clone()), err_to_log)
+        };
+        if let Some(entry) = entry_opt {
+            self.emit_session_recorded(entry);
+        }
+        if let Some(e) = log_err {
+            self.emit_log("ERROR", format!("[GPClient Open] {e}"));
+        } else {
+            self.emit_log("INFO", "[GPClient Open] Android VPN tunnel closed cleanly.".to_string());
+        }
+        if let Some(snap) = snap_opt {
+            self.emit_state(snap);
+        }
     }
 
     fn update_live_telemetry(
@@ -404,10 +602,12 @@ impl AndroidVpnBackend {
 
     fn run_android_gp_session(
         self: &Arc<Self>,
+        session_gen: u64,
         profile: VpnProfile,
         password: String,
         settings: AppSettings,
     ) {
+        let _session_guard = AndroidSessionGuard::enter(Arc::clone(&self.runtime), session_gen);
         match profile.protocol {
             VpnProtocol::Anyconnect => {
                 self.run_android_cstp_session(profile, password, settings);
@@ -1160,49 +1360,20 @@ impl AndroidVpnBackend {
             stop_flag.clone(),
         );
 
-        // 5. Clean teardown: close TUN fd, stop Android VpnService, and call gateway logout.esp
+        // 5. Clean teardown: close TUN fd, stop Android VpnService, and dispatch best-effort logout
         unsafe {
             libc::close(tun_fd);
         }
         let _ = jni_stop_vpn_service();
-        gp_auth::gateway_logout(&final_client, &gateway.host, &jnlp_cookie);
-
         {
-            let mut rt = self.runtime.lock().unwrap();
-            rt.tun_fd = -1;
-            rt.active = false;
-            rt.active_gateway_host.clear();
-            rt.active_cert_pin.clear();
-            rt.active_identity = None;
-            rt.active_jnlp_cookie.zeroize();
-            rt.active_proxy_url.zeroize();
+            let gw_host = gateway.host.clone();
+            let jnlp_clone = Zeroizing::new(jnlp_cookie.to_string());
+            let logout_client = final_client.clone();
+            std::thread::spawn(move || {
+                gp_auth::gateway_logout(&logout_client, &gw_host, &jnlp_clone);
+            });
         }
-
-        match tunnel_result {
-            Ok(()) => {
-                self.snapshot_and_record_session(&profile.name, "disconnected");
-                self.emit_log("INFO", "[GPClient Open] Android VPN tunnel closed cleanly.".to_string());
-                let snap = {
-                    let mut rt = self.runtime.lock().unwrap();
-                    rt.status.state = VpnState::Disconnected;
-                    rt.status.message = "".to_string();
-                    rt.status.assigned_ip.clear();
-                    rt.status.tunnel_protocol.clear();
-                    rt.status.connected_at_epoch_ms = None;
-                    rt.status.rx_bytes = 0;
-                    rt.status.tx_bytes = 0;
-                    rt.status.rx_bps = 0;
-                    rt.status.tx_bps = 0;
-                    rt.status.latency_ms = None;
-                    rt.status.clone()
-                };
-                self.emit_state(snap);
-            }
-            Err(e) => {
-                self.snapshot_and_record_session(&profile.name, "error");
-                self.fail_with(e);
-            }
-        }
+        self.finish_android_tunnel(&profile.name, tunnel_result.err(), "");
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1511,15 +1682,10 @@ impl AndroidVpnBackend {
                 Ok(n) if n > 0 => {
                     if let Ok((next_hdr, payload)) = esp.decrypt_packet(&udp_buf[..n]) {
                         last_inbound = Instant::now();
-                        if next_hdr == 4 && !payload.is_empty() {
-                            *total_rx = total_rx.saturating_add(payload.len() as u64);
-                            unsafe {
-                                libc::write(
-                                    tun_fd,
-                                    payload.as_ptr() as *const libc::c_void,
-                                    payload.len(),
-                                );
-                            }
+                        if next_hdr == 4
+                            && let Some(written) = write_ipv4_to_tun(tun_fd, &payload)
+                        {
+                            *total_rx = total_rx.saturating_add(written as u64);
                         }
                     }
                 }
@@ -1580,7 +1746,8 @@ impl AndroidVpnBackend {
             Duration::from_secs(12),
         )?;
         let _ = tcp.set_nodelay(true);
-        let _ = tcp.set_read_timeout(Some(Duration::from_millis(250)));
+        // Keep generous read timeout through TLS handshake + GPST START_TUNNEL reply so WAN RTT >250ms succeeds.
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
 
         let active_pin = {
@@ -1626,6 +1793,8 @@ impl AndroidVpnBackend {
         if &start_buf != b"START_TUNNEL" {
             return Err("Gateway did not return START_TUNNEL (session invalid or rejected).".to_string());
         }
+        // Now lower socket read timeout for low-latency bidirectional TUN/TLS pumping.
+        let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(25)));
 
         // Connected! Emit live status
         let snap = {
@@ -1722,15 +1891,10 @@ impl AndroidVpnBackend {
                     } else if payload_len > 0 {
                         read_exact_interruptible(&mut tls, &mut pkt_buf[..payload_len], &stop_flag)
                             .map_err(|e| format!("GPST payload read error: {e}"))?;
-                        if ethertype == 0x0800 {
-                            *total_rx = total_rx.saturating_add(payload_len as u64);
-                            unsafe {
-                                libc::write(
-                                    tun_fd,
-                                    pkt_buf.as_ptr() as *const libc::c_void,
-                                    payload_len,
-                                );
-                            }
+                        if ethertype == 0x0800
+                            && let Some(written) = write_ipv4_to_tun(tun_fd, &pkt_buf[..payload_len])
+                        {
+                            *total_rx = total_rx.saturating_add(written as u64);
                         }
                     }
                 }
@@ -1924,7 +2088,8 @@ impl AndroidVpnBackend {
             }
         };
         let _ = tcp.set_nodelay(true);
-        let _ = tcp.set_read_timeout(Some(Duration::from_millis(250)));
+        // Keep generous read timeout through TLS handshake + GPST START_TUNNEL reply so WAN RTT >250ms succeeds.
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
 
         let tls_cfg = match gp_auth::build_android_rustls_config_pinned(
@@ -1968,20 +2133,21 @@ X-CSTP-Address-Type: IPv4\r\n\r\n",
         drop(connect_req);
         drop(clean_webvpn);
 
-        // Read HTTP response headers until \r\n\r\n
-        let mut raw_hdrs = Vec::with_capacity(1024);
-        let mut b = [0u8; 1];
-        while raw_hdrs.len() < 16384 {
-            if read_exact_interruptible(&mut tls, &mut b, &stop_flag).is_err() {
-                self.fail_with("Failed to read AnyConnect CSTP headers.".to_string());
+        // Read HTTP response headers until \r\n\r\n with strict status token check
+        let header_text = match read_http_upgrade_response(
+            &mut tls,
+            &stop_flag,
+            16384,
+            Duration::from_secs(12),
+            &["200"],
+            "AnyConnect CSTP",
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                self.fail_with(e);
                 return;
             }
-            raw_hdrs.push(b[0]);
-            if raw_hdrs.ends_with(b"\r\n\r\n") {
-                break;
-            }
-        }
-        let header_text = String::from_utf8_lossy(&raw_hdrs);
+        };
         let mut cstp_cfg: CstpTunnelConfig = match cstp_proto::parse_cstp_connect_headers(&header_text) {
             Ok(c) => c,
             Err(e) => {
@@ -2023,8 +2189,18 @@ X-CSTP-Address-Type: IPv4\r\n\r\n",
             }
         }
 
+        if stop_flag.load(Ordering::SeqCst) {
+            unsafe {
+                libc::close(tun_fd);
+            }
+            let _ = jni_stop_vpn_service();
+            self.fail_with("Connection cancelled.".to_string());
+            return;
+        }
+        let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(25)));
+
         let snap = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.tun_fd = tun_fd;
             rt.status.state = VpnState::Connected;
             rt.status.active_server = bare.to_string();
@@ -2118,9 +2294,8 @@ X-CSTP-Address-Type: IPv4\r\n\r\n",
                         }
                     match ptype {
                         CSTP_PKT_DATA if plen > 0 => {
-                            total_rx = total_rx.saturating_add(plen as u64);
-                            unsafe {
-                                libc::write(tun_fd, pkt_buf.as_ptr() as *const libc::c_void, plen);
+                            if let Some(written) = write_ipv4_to_tun(tun_fd, &pkt_buf[..plen]) {
+                                total_rx = total_rx.saturating_add(written as u64);
                             }
                         }
                         CSTP_PKT_DPD_REQ => {
@@ -2161,27 +2336,7 @@ X-CSTP-Address-Type: IPv4\r\n\r\n",
             libc::close(tun_fd);
         }
         let _ = jni_stop_vpn_service();
-        {
-            let mut rt = self.runtime.lock().unwrap();
-            rt.tun_fd = -1;
-            rt.active = false;
-        }
-        if let Some(e) = err_msg {
-            self.snapshot_and_record_session(&profile.name, "error");
-            self.fail_with(e);
-        } else {
-            self.snapshot_and_record_session(&profile.name, "disconnected");
-            let snap = {
-                let mut rt = self.runtime.lock().unwrap();
-                rt.status = VpnStatusSnapshot {
-                    state: VpnState::Disconnected,
-                    message: "".to_string(),
-                    ..VpnStatusSnapshot::default()
-                };
-                rt.status.clone()
-            };
-            self.emit_state(snap);
-        }
+        self.finish_android_tunnel(&profile.name, err_msg, "");
     }
 
     /// Pure-Rust Fortinet FortiGate SSL VPN Android engine:
@@ -2392,7 +2547,8 @@ X-CSTP-Address-Type: IPv4\r\n\r\n",
             }
         };
         let _ = tcp.set_nodelay(true);
-        let _ = tcp.set_read_timeout(Some(Duration::from_millis(250)));
+        // Keep generous read timeout through TLS handshake + GPST START_TUNNEL reply so WAN RTT >250ms succeeds.
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
 
         let tls_cfg = match gp_auth::build_android_rustls_config_pinned(
@@ -2557,8 +2713,18 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
             }
         }
 
+        if stop_flag.load(Ordering::SeqCst) {
+            unsafe {
+                libc::close(tun_fd);
+            }
+            let _ = jni_stop_vpn_service();
+            self.fail_with("Connection cancelled.".to_string());
+            return;
+        }
+        let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(25)));
+
         let snap = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.tun_fd = tun_fd;
             rt.status.state = VpnState::Connected;
             rt.status.active_server = host_port.to_string();
@@ -2650,9 +2816,8 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
                     let proto = u16::from_be_bytes([frame_buf[0], frame_buf[1]]);
                     let payload = &frame_buf[2..ppp_len];
                     if proto == PPP_PROTO_IPV4 && !payload.is_empty() {
-                        total_rx = total_rx.saturating_add(payload.len() as u64);
-                        unsafe {
-                            libc::write(tun_fd, payload.as_ptr() as *const libc::c_void, payload.len());
+                        if let Some(written) = write_ipv4_to_tun(tun_fd, payload) {
+                            total_rx = total_rx.saturating_add(written as u64);
                         }
                     } else if proto == PPP_PROTO_LCP && payload.len() >= 4 {
                         match payload[0] {
@@ -2708,31 +2873,8 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
             libc::close(tun_fd);
         }
         let _ = jni_stop_vpn_service();
-        let _ = client
-            .get(format!("{origin}/remote/logout"))
-            .header(reqwest::header::COOKIE, cookie_header.as_str())
-            .send();
-        {
-            let mut rt = self.runtime.lock().unwrap();
-            rt.tun_fd = -1;
-            rt.active = false;
-        }
-        if let Some(e) = err_msg {
-            self.snapshot_and_record_session(&profile.name, "error");
-            self.fail_with(e);
-        } else {
-            self.snapshot_and_record_session(&profile.name, "disconnected");
-            let snap = {
-                let mut rt = self.runtime.lock().unwrap();
-                rt.status = VpnStatusSnapshot {
-                    state: VpnState::Disconnected,
-                    message: "Disconnected.".to_string(),
-                    ..VpnStatusSnapshot::default()
-                };
-                rt.status.clone()
-            };
-            self.emit_state(snap);
-        }
+        spawn_best_effort_logout_get(client, format!("{origin}/remote/logout"), cookie_header);
+        self.finish_android_tunnel(&profile.name, err_msg, "Disconnected.");
     }
 
     /// Pure-Rust rootless Ivanti / Pulse Connect Secure SSL VPN engine for Android:
@@ -2924,7 +3066,8 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
             }
         };
         let _ = tcp.set_nodelay(true);
-        let _ = tcp.set_read_timeout(Some(Duration::from_millis(25)));
+        // Keep generous read timeout through TLS handshake + HTTP upgrade so WAN RTT >25ms succeeds.
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
 
         let tls_cfg = match gp_auth::build_android_rustls_config_pinned(
@@ -2972,32 +3115,19 @@ Cookie: {}\r\n\r\n",
         drop(upgrade_req);
         drop(clean_cookie);
 
-        let mut hdr_bytes = Vec::with_capacity(512);
-        let mut one = [0u8; 1];
-        let hdr_deadline = Instant::now() + Duration::from_secs(10);
-        while hdr_bytes.len() < 8192
-            && Instant::now() < hdr_deadline
-            && !stop_flag.load(Ordering::SeqCst)
-        {
-            match read_exact_interruptible(&mut tls, &mut one, &stop_flag) {
-                Ok(()) => {
-                    hdr_bytes.push(one[0]);
-                    if hdr_bytes.ends_with(b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    self.fail_with(format!("Pulse IF-T/TLS upgrade response error: {e}"));
-                    return;
-                }
-            }
-        }
-        let resp_hdr = String::from_utf8_lossy(&hdr_bytes);
-        let first_line = resp_hdr.lines().next().unwrap_or("");
-        if !first_line.contains("101") && !first_line.contains("200") {
-            self.fail_with(format!("Pulse IF-T/TLS tunnel rejected: {first_line}"));
+        if let Err(e) = read_http_upgrade_response(
+            &mut tls,
+            &stop_flag,
+            8192,
+            Duration::from_secs(10),
+            &["101", "200"],
+            "Pulse IF-T/TLS",
+        ) {
+            self.fail_with(e);
             return;
         }
+        // Lower read timeout for IF-T config negotiation & packet loop after upgrade succeeds.
+        let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(25)));
 
         let mut seq_id: u32 = 1;
         let auth_frame = Zeroizing::new(pulse_proto::build_pulse_dsid_auth_frame(&dsid, seq_id));
@@ -3097,8 +3227,18 @@ Cookie: {}\r\n\r\n",
             }
         }
 
+        if stop_flag.load(Ordering::SeqCst) {
+            unsafe {
+                libc::close(tun_fd);
+            }
+            let _ = jni_stop_vpn_service();
+            self.fail_with("Connection cancelled.".to_string());
+            return;
+        }
+        let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(25)));
+
         let snap = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.tun_fd = tun_fd;
             rt.status.state = VpnState::Connected;
             rt.status.active_server = host_port.to_string();
@@ -3236,31 +3376,12 @@ Cookie: {}\r\n\r\n",
             libc::close(tun_fd);
         }
         let _ = jni_stop_vpn_service();
-        let _ = client
-            .get(format!("{origin}/dana-na/auth/logout.cgi"))
-            .header(reqwest::header::COOKIE, cookie_header.as_str())
-            .send();
-        {
-            let mut rt = self.runtime.lock().unwrap();
-            rt.tun_fd = -1;
-            rt.active = false;
-        }
-        if let Some(e) = err_msg {
-            self.snapshot_and_record_session(&profile.name, "error");
-            self.fail_with(e);
-        } else {
-            self.snapshot_and_record_session(&profile.name, "disconnected");
-            let snap = {
-                let mut rt = self.runtime.lock().unwrap();
-                rt.status = VpnStatusSnapshot {
-                    state: VpnState::Disconnected,
-                    message: "Disconnected.".to_string(),
-                    ..VpnStatusSnapshot::default()
-                };
-                rt.status.clone()
-            };
-            self.emit_state(snap);
-        }
+        spawn_best_effort_logout_get(
+            client,
+            format!("{origin}/dana-na/auth/logout.cgi"),
+            cookie_header,
+        );
+        self.finish_android_tunnel(&profile.name, err_msg, "Disconnected.");
     }
 
     /// Pure-Rust rootless Juniper Network Connect (`--protocol=nc`, oNCP) Android engine:
@@ -3451,7 +3572,8 @@ Cookie: {}\r\n\r\n",
             }
         };
         let _ = tcp.set_nodelay(true);
-        let _ = tcp.set_read_timeout(Some(Duration::from_millis(25)));
+        // Keep generous read timeout through TLS handshake + HTTP upgrade so WAN RTT >25ms succeeds.
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
 
         let tls_cfg = match gp_auth::build_android_rustls_config_pinned(
@@ -3481,32 +3603,18 @@ Cookie: {}\r\n\r\n",
         }
         drop(oncp_req);
 
-        let mut hdr_bytes = Vec::with_capacity(512);
-        let mut one = [0u8; 1];
-        let hdr_deadline = Instant::now() + Duration::from_secs(10);
-        while hdr_bytes.len() < 8192
-            && Instant::now() < hdr_deadline
-            && !stop_flag.load(Ordering::SeqCst)
-        {
-            match read_exact_interruptible(&mut tls, &mut one, &stop_flag) {
-                Ok(()) => {
-                    hdr_bytes.push(one[0]);
-                    if hdr_bytes.ends_with(b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    self.fail_with(format!("Juniper oNCP handshake error: {e}"));
-                    return;
-                }
-            }
-        }
-        let resp_hdr = String::from_utf8_lossy(&hdr_bytes);
-        let first_line = resp_hdr.lines().next().unwrap_or("");
-        if !first_line.contains("200") && !first_line.contains("101") {
-            self.fail_with(format!("Juniper oNCP tunnel rejected: {first_line}"));
+        if let Err(e) = read_http_upgrade_response(
+            &mut tls,
+            &stop_flag,
+            8192,
+            Duration::from_secs(10),
+            &["200", "101"],
+            "Juniper oNCP",
+        ) {
+            self.fail_with(e);
             return;
         }
+        let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(25)));
 
         let hello = nc_proto::build_oncp_kmp_hello("GPClientOpen");
         if let Err(e) = tls.write_all(&hello).and_then(|_| tls.flush()) {
@@ -3598,8 +3706,18 @@ Cookie: {}\r\n\r\n",
             }
         }
 
+        if stop_flag.load(Ordering::SeqCst) {
+            unsafe {
+                libc::close(tun_fd);
+            }
+            let _ = jni_stop_vpn_service();
+            self.fail_with("Connection cancelled.".to_string());
+            return;
+        }
+        let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(25)));
+
         let snap = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.tun_fd = tun_fd;
             rt.status.state = VpnState::Connected;
             rt.status.active_server = host_port.to_string();
@@ -3725,31 +3843,12 @@ Cookie: {}\r\n\r\n",
             libc::close(tun_fd);
         }
         let _ = jni_stop_vpn_service();
-        let _ = client
-            .get(format!("{origin}/dana-na/auth/logout.cgi"))
-            .header(reqwest::header::COOKIE, cookie_header.as_str())
-            .send();
-        {
-            let mut rt = self.runtime.lock().unwrap();
-            rt.tun_fd = -1;
-            rt.active = false;
-        }
-        if let Some(e) = err_msg {
-            self.snapshot_and_record_session(&profile.name, "error");
-            self.fail_with(e);
-        } else {
-            self.snapshot_and_record_session(&profile.name, "disconnected");
-            let snap = {
-                let mut rt = self.runtime.lock().unwrap();
-                rt.status = VpnStatusSnapshot {
-                    state: VpnState::Disconnected,
-                    message: "Disconnected.".to_string(),
-                    ..VpnStatusSnapshot::default()
-                };
-                rt.status.clone()
-            };
-            self.emit_state(snap);
-        }
+        spawn_best_effort_logout_get(
+            client,
+            format!("{origin}/dana-na/auth/logout.cgi"),
+            cookie_header,
+        );
+        self.finish_android_tunnel(&profile.name, err_msg, "Disconnected.");
     }
 
     /// Pure-Rust rootless F5 BIG-IP APM (`--protocol=f5`) Android engine:
@@ -4003,7 +4102,8 @@ Cookie: {}\r\n\r\n",
             }
         };
         let _ = tcp.set_nodelay(true);
-        let _ = tcp.set_read_timeout(Some(Duration::from_millis(25)));
+        // Keep generous read timeout through TLS handshake + HTTP upgrade so WAN RTT >25ms succeeds.
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
 
         let tls_cfg = match gp_auth::build_android_rustls_config_pinned(
@@ -4033,32 +4133,18 @@ Cookie: {}\r\n\r\n",
         }
         drop(myvpn_req);
 
-        let mut hdr_bytes = Vec::with_capacity(512);
-        let mut one = [0u8; 1];
-        let hdr_deadline = Instant::now() + Duration::from_secs(10);
-        while hdr_bytes.len() < 8192
-            && Instant::now() < hdr_deadline
-            && !stop_flag.load(Ordering::SeqCst)
-        {
-            match read_exact_interruptible(&mut tls, &mut one, &stop_flag) {
-                Ok(()) => {
-                    hdr_bytes.push(one[0]);
-                    if hdr_bytes.ends_with(b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    self.fail_with(format!("F5 /myvpn response header error: {e}"));
-                    return;
-                }
-            }
-        }
-        let resp_hdr = String::from_utf8_lossy(&hdr_bytes);
-        let first_line = resp_hdr.lines().next().unwrap_or("");
-        if !first_line.contains("200") {
-            self.fail_with(format!("F5 /myvpn tunnel rejected: {first_line}"));
+        if let Err(e) = read_http_upgrade_response(
+            &mut tls,
+            &stop_flag,
+            8192,
+            Duration::from_secs(10),
+            &["200"],
+            "F5 /myvpn",
+        ) {
+            self.fail_with(e);
             return;
         }
+        let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(250)));
 
         // Negotiate RFC 1661 LCP + RFC 1332 IPCP over F5 HDLC-free PPP-over-TLS
         let mut assigned_ip = f5_prof
@@ -4186,8 +4272,18 @@ Cookie: {}\r\n\r\n",
             }
         }
 
+        if stop_flag.load(Ordering::SeqCst) {
+            unsafe {
+                libc::close(tun_fd);
+            }
+            let _ = jni_stop_vpn_service();
+            self.fail_with("Connection cancelled.".to_string());
+            return;
+        }
+        let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(25)));
+
         let snap = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.tun_fd = tun_fd;
             rt.status.state = VpnState::Connected;
             rt.status.active_server = host_port.to_string();
@@ -4282,9 +4378,8 @@ Cookie: {}\r\n\r\n",
                     }
                     if let Some((proto, payload)) = f5_proto::decode_f5_ppp_body(&frame_buf[..flen]) {
                         if proto == PPP_PROTO_IPV4 && !payload.is_empty() {
-                            total_rx = total_rx.saturating_add(payload.len() as u64);
-                            unsafe {
-                                libc::write(tun_fd, payload.as_ptr() as *const libc::c_void, payload.len());
+                            if let Some(written) = write_ipv4_to_tun(tun_fd, payload) {
+                                total_rx = total_rx.saturating_add(written as u64);
                             }
                         } else if proto == PPP_PROTO_LCP && payload.len() >= 4 {
                             match payload[0] {
@@ -4343,31 +4438,8 @@ Cookie: {}\r\n\r\n",
             libc::close(tun_fd);
         }
         let _ = jni_stop_vpn_service();
-        let _ = client
-            .get(format!("{origin}/vdesk/hangup.php3"))
-            .header(reqwest::header::COOKIE, cookie_header.as_str())
-            .send();
-        {
-            let mut rt = self.runtime.lock().unwrap();
-            rt.tun_fd = -1;
-            rt.active = false;
-        }
-        if let Some(e) = err_msg {
-            self.snapshot_and_record_session(&profile.name, "error");
-            self.fail_with(e);
-        } else {
-            self.snapshot_and_record_session(&profile.name, "disconnected");
-            let snap = {
-                let mut rt = self.runtime.lock().unwrap();
-                rt.status = VpnStatusSnapshot {
-                    state: VpnState::Disconnected,
-                    message: "Disconnected.".to_string(),
-                    ..VpnStatusSnapshot::default()
-                };
-                rt.status.clone()
-            };
-            self.emit_state(snap);
-        }
+        spawn_best_effort_logout_get(client, format!("{origin}/vdesk/hangup.php3"), cookie_header);
+        self.finish_android_tunnel(&profile.name, err_msg, "Disconnected.");
     }
 
     /// Pure-Rust rootless Array Networks SSL VPN (`--protocol=array`) Android engine:
@@ -4591,7 +4663,8 @@ Cookie: {}\r\n\r\n",
             }
         };
         let _ = tcp.set_nodelay(true);
-        let _ = tcp.set_read_timeout(Some(Duration::from_millis(25)));
+        // Keep generous read timeout through TLS handshake + HTTP upgrade so WAN RTT >25ms succeeds.
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
 
         let tls_cfg = match gp_auth::build_android_rustls_config_pinned(
@@ -4625,30 +4698,15 @@ Cookie: {}\r\n\r\n",
         }
         drop(tun_req);
 
-        let mut hdr_bytes = Vec::with_capacity(512);
-        let mut one = [0u8; 1];
-        let hdr_deadline = Instant::now() + Duration::from_secs(10);
-        while hdr_bytes.len() < 8192
-            && Instant::now() < hdr_deadline
-            && !stop_flag.load(Ordering::SeqCst)
-        {
-            match read_exact_interruptible(&mut tls, &mut one, &stop_flag) {
-                Ok(()) => {
-                    hdr_bytes.push(one[0]);
-                    if hdr_bytes.ends_with(b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    self.fail_with(format!("Array VPN tunnel header error: {e}"));
-                    return;
-                }
-            }
-        }
-        let resp_hdr = String::from_utf8_lossy(&hdr_bytes);
-        let first_line = resp_hdr.lines().next().unwrap_or("");
-        if !first_line.contains("200") && !first_line.contains("101") {
-            self.fail_with(format!("Array VPN tunnel rejected: {first_line}"));
+        if let Err(e) = read_http_upgrade_response(
+            &mut tls,
+            &stop_flag,
+            8192,
+            Duration::from_secs(10),
+            &["200", "101"],
+            "Array VPN",
+        ) {
+            self.fail_with(e);
             return;
         }
 
@@ -4681,8 +4739,18 @@ Cookie: {}\r\n\r\n",
             }
         }
 
+        if stop_flag.load(Ordering::SeqCst) {
+            unsafe {
+                libc::close(tun_fd);
+            }
+            let _ = jni_stop_vpn_service();
+            self.fail_with("Connection cancelled.".to_string());
+            return;
+        }
+        let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(25)));
+
         let snap = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.tun_fd = tun_fd;
             rt.status.state = VpnState::Connected;
             rt.status.active_server = host_port.to_string();
@@ -4818,31 +4886,12 @@ Cookie: {}\r\n\r\n",
             libc::close(tun_fd);
         }
         let _ = jni_stop_vpn_service();
-        let _ = client
-            .get(format!("{origin}/prx/000/http/localhost/logout"))
-            .header(reqwest::header::COOKIE, cookie_header.as_str())
-            .send();
-        {
-            let mut rt = self.runtime.lock().unwrap();
-            rt.tun_fd = -1;
-            rt.active = false;
-        }
-        if let Some(e) = err_msg {
-            self.snapshot_and_record_session(&profile.name, "error");
-            self.fail_with(e);
-        } else {
-            self.snapshot_and_record_session(&profile.name, "disconnected");
-            let snap = {
-                let mut rt = self.runtime.lock().unwrap();
-                rt.status = VpnStatusSnapshot {
-                    state: VpnState::Disconnected,
-                    message: "Disconnected.".to_string(),
-                    ..VpnStatusSnapshot::default()
-                };
-                rt.status.clone()
-            };
-            self.emit_state(snap);
-        }
+        spawn_best_effort_logout_get(
+            client,
+            format!("{origin}/prx/000/http/localhost/logout"),
+            cookie_header,
+        );
+        self.finish_android_tunnel(&profile.name, err_msg, "Disconnected.");
     }
 }
 
@@ -4852,7 +4901,11 @@ impl VpnBackend for Arc<AndroidVpnBackend> {
     }
 
     fn status(&self) -> VpnStatusSnapshot {
-        self.runtime.lock().unwrap().status.clone()
+        self.runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .status
+            .clone()
     }
 
     fn connect(
@@ -4861,16 +4914,19 @@ impl VpnBackend for Arc<AndroidVpnBackend> {
         password: String,
         settings: &AppSettings,
     ) -> Result<(), String> {
+        let password = Zeroizing::new(password);
         if password.is_empty() && profile.protocol != VpnProtocol::Gp {
             return Err("A password is required to connect.".to_string());
         }
 
-        let snap = {
-            let mut rt = self.runtime.lock().unwrap();
+        let (session_gen, snap) = {
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if rt.active {
                 return Err("A VPN connection is already active.".to_string());
             }
             rt.active = true;
+            rt.session_gen = rt.session_gen.wrapping_add(1);
+            let cur_gen = rt.session_gen;
             rt.stop_flag = Arc::new(AtomicBool::new(false));
             rt.sms_tx = None;
             rt.gw_tx = None;
@@ -4883,15 +4939,16 @@ impl VpnBackend for Arc<AndroidVpnBackend> {
                 active_server: profile.server.clone(),
                 ..VpnStatusSnapshot::default()
             };
-            rt.status.clone()
+            (cur_gen, rt.status.clone())
         };
         self.emit_state(snap);
 
         let backend = Arc::clone(self);
         let prof = profile.clone();
         let sets = settings.clone();
+        let pw_owned = (*password).clone();
         std::thread::spawn(move || {
-            backend.run_android_gp_session(prof, password, sets);
+            backend.run_android_gp_session(session_gen, prof, pw_owned, sets);
         });
         Ok(())
     }
@@ -5554,22 +5611,27 @@ pub fn jni_encrypt_vault(plaintext: &str) -> Option<String> {
     let vm = unsafe { JavaVM::from_raw(ctx.vm().cast()) }.ok()?;
     let mut env = vm.attach_current_thread().ok()?;
     let context_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
-    let res = (|| -> Option<String> {
-        let cls = jni_load_bridge_class(&mut env, &context_obj, "org.gpclientopen.desktop.SecurityBridge")?;
-        let j_in = env.new_string(plaintext).ok()?;
-        let out_obj = env
-            .call_static_method(
-                cls,
-                "encryptVault",
-                "(Ljava/lang/String;)Ljava/lang/String;",
-                &[JValue::Object(&j_in)],
-            )
-            .ok()?
-            .l()
-            .ok()?;
-        let j_str = JString::from(out_obj);
-        env.get_string(&j_str).ok().map(|s| s.to_string_lossy().into_owned())
-    })();
+    let res = env
+        .with_local_frame(16, |env| -> jni::errors::Result<Option<String>> {
+            Ok((|| -> Option<String> {
+                let cls = jni_load_bridge_class(env, &context_obj, "org.gpclientopen.desktop.SecurityBridge")?;
+                let j_in = env.new_string(plaintext).ok()?;
+                let out_obj = env
+                    .call_static_method(
+                        cls,
+                        "encryptVault",
+                        "(Ljava/lang/String;)Ljava/lang/String;",
+                        &[JValue::Object(&j_in)],
+                    )
+                    .ok()?
+                    .l()
+                    .ok()?;
+                let j_str = JString::from(out_obj);
+                env.get_string(&j_str).ok().map(|s| s.to_string_lossy().into_owned())
+            })())
+        })
+        .ok()
+        .flatten();
     clear_jni_exception(&mut env);
     let _ = &context_obj;
     res
@@ -5580,22 +5642,27 @@ pub fn jni_decrypt_vault(stored: &str) -> Option<String> {
     let vm = unsafe { JavaVM::from_raw(ctx.vm().cast()) }.ok()?;
     let mut env = vm.attach_current_thread().ok()?;
     let context_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
-    let res = (|| -> Option<String> {
-        let cls = jni_load_bridge_class(&mut env, &context_obj, "org.gpclientopen.desktop.SecurityBridge")?;
-        let j_in = env.new_string(stored).ok()?;
-        let out_obj = env
-            .call_static_method(
-                cls,
-                "decryptVault",
-                "(Ljava/lang/String;)Ljava/lang/String;",
-                &[JValue::Object(&j_in)],
-            )
-            .ok()?
-            .l()
-            .ok()?;
-        let j_str = JString::from(out_obj);
-        env.get_string(&j_str).ok().map(|s| s.to_string_lossy().into_owned())
-    })();
+    let res = env
+        .with_local_frame(16, |env| -> jni::errors::Result<Option<String>> {
+            Ok((|| -> Option<String> {
+                let cls = jni_load_bridge_class(env, &context_obj, "org.gpclientopen.desktop.SecurityBridge")?;
+                let j_in = env.new_string(stored).ok()?;
+                let out_obj = env
+                    .call_static_method(
+                        cls,
+                        "decryptVault",
+                        "(Ljava/lang/String;)Ljava/lang/String;",
+                        &[JValue::Object(&j_in)],
+                    )
+                    .ok()?
+                    .l()
+                    .ok()?;
+                let j_str = JString::from(out_obj);
+                env.get_string(&j_str).ok().map(|s| s.to_string_lossy().into_owned())
+            })())
+        })
+        .ok()
+        .flatten();
     clear_jni_exception(&mut env);
     let _ = &context_obj;
     res
@@ -5719,8 +5786,22 @@ pub fn register_sms_app_handle(handle: tauri::AppHandle) {
     *SMS_OTP_APP_HANDLE.lock().unwrap() = Some(handle);
 }
 
+static LAST_TILE_STATE: LazyLock<Mutex<Option<(i32, String)>>> =
+    LazyLock::new(|| Mutex::new(None));
+
 /// Updates Android Quick Settings Tile state via `VpnBridge.updateTileState(Context, Int, String)`.
+/// Deduplicates unchanged `(state_code, subtitle)` pairs to avoid redundant JNI/TileService wakeups every 2s.
 pub fn jni_update_tile_state(state_code: i32, subtitle: &str) {
+    {
+        let mut last = LAST_TILE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if last
+            .as_ref()
+            .is_some_and(|(c, s)| *c == state_code && s == subtitle)
+        {
+            return;
+        }
+        *last = Some((state_code, subtitle.to_string()));
+    }
     let ctx = ndk_context::android_context();
     let Ok(vm) = (unsafe { JavaVM::from_raw(ctx.vm().cast()) }) else {
         return;
@@ -5729,30 +5810,24 @@ pub fn jni_update_tile_state(state_code: i32, subtitle: &str) {
         return;
     };
     let context_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
-    if let Ok(class_loader_val) =
-        env.call_method(&context_obj, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
-        && let Ok(class_loader) = class_loader_val.l()
-            && let Ok(class_name) = env.new_string("org.gpclientopen.desktop.VpnBridge")
-                && let Ok(bridge_val) = env.call_method(
-                    class_loader,
-                    "loadClass",
-                    "(Ljava/lang/String;)Ljava/lang/Class;",
-                    &[JValue::Object(&class_name)],
-                )
-                    && let Ok(bridge_obj) = bridge_val.l()
-                        && let Ok(j_sub) = env.new_string(subtitle) {
-                            let bridge_class: JClass<'_> = bridge_obj.into();
-                            let _ = env.call_static_method(
-                                bridge_class,
-                                "updateTileState",
-                                "(Landroid/content/Context;ILjava/lang/String;)V",
-                                &[
-                                    JValue::Object(&context_obj),
-                                    JValue::Int(state_code),
-                                    JValue::Object(&j_sub),
-                                ],
-                            );
-                        }
+    let _ = env.with_local_frame(16, |env| -> jni::errors::Result<()> {
+        if let Some(bridge_class) =
+            jni_load_bridge_class(env, &context_obj, "org.gpclientopen.desktop.VpnBridge")
+            && let Ok(j_sub) = env.new_string(subtitle)
+        {
+            let _ = env.call_static_method(
+                bridge_class,
+                "updateTileState",
+                "(Landroid/content/Context;ILjava/lang/String;)V",
+                &[
+                    JValue::Object(&context_obj),
+                    JValue::Int(state_code),
+                    JValue::Object(&j_sub),
+                ],
+            );
+        }
+        Ok(())
+    });
     clear_jni_exception(&mut env);
     let _ = &context_obj;
 }
@@ -5820,10 +5895,28 @@ pub extern "system" fn Java_org_gpclientopen_desktop_VpnBridge_nativeOnSamlCallb
         }
 
         let (cookie, parsed_user) =
-            if trimmed.to_ascii_lowercase().starts_with("globalprotectcallback:") {
+            if trimmed
+                .get(..22)
+                .is_some_and(|p| p.eq_ignore_ascii_case("globalprotectcallback:"))
+            {
                 if let Some((u, c)) = gp_auth::parse_saml_callback_url(trimmed) {
                     (Zeroizing::new(c), u)
                 } else {
+                    // Unblock wait_for_saml() instead of silently returning and permanently deadlocking.
+                    let handle_opt = SMS_OTP_APP_HANDLE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if let Some(app_handle) = handle_opt
+                        && let Some(st) = app_handle.try_state::<crate::commands::AppState>()
+                    {
+                        st.backend.emit_external_log(
+                            "ERROR",
+                            "[GPClient Open] SAML callback URI could not be parsed; cancelling SSO challenge."
+                                .to_string(),
+                        );
+                        st.backend.cancel_saml();
+                    }
                     return;
                 }
             } else {

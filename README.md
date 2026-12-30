@@ -89,7 +89,7 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 
 ### Native Android Client (No Root Required)
 - **7 Pure-Rust Rootless VPN Engines (Full Desktop Parity):** GlobalProtect **UDP ESP (RFC 4303)** with automatic GPST TLS fallback, **Cisco AnyConnect CSTP**, **Fortinet FortiGate PPP-over-TLS**, **Ivanti / Pulse Connect Secure IF-T/TLS**, **Juniper Network Connect oNCP TLS**, **F5 BIG-IP APM PPP-over-TLS**, and **Array Networks TLS Tunnel** — all with X.509 SPKI `pin-sha256` certificate pinning, automatic RFC 6238 TOTP / SMS 2FA, custom split routes, and Live Tunnel Inspector telemetry.
-- **Kill Switch, Always-On VPN & Per-App Split Tunneling:** Full IPv4 tunnel enforcement with split-app bypass disabled and IPv6 leak blocking (`::/0`), `SUPPORTS_ALWAYS_ON` manifest support, and Play Store–compliant *All / Exclude / Only Selected* per-app routing.
+- **Active-Session Kill Switch & Per-App Split Tunneling:** Full IPv4 tunnel enforcement with split-app bypass disabled, IPv6 leak blocking (`::/0`), sink DNS fallback, and Play Store–compliant *All / Exclude / Only Selected* per-app routing.
 - **Quick Settings Tile, Notification Disconnect & Wi-Fi ↔ Cellular Roaming:** Control VPN from Android Quick Settings, disconnect straight from the notification, and keep sessions alive seamlessly across network switches (`NetworkCallback`).
 
 ---
@@ -129,7 +129,7 @@ GPClient-Open/
 │   ├── ios-vpn-src/                   # Tracked iOS Network Extension (PacketTunnelProvider.swift, IosVpnManager, IosSecurityBridge, C header, entitlements)
 │   ├── android-vpn-src/               # Tracked Android Kotlin sources, manifest, ProGuard & vector icons
 │   │   ├── MainActivity.kt            # Edge-to-edge WindowInsetsCompat + Quick Settings intent handler
-│   │   ├── GpVpnService.kt            # VpnService, Split Tunneling, Kill Switch, Always-On, notification Disconnect & roaming
+│   │   ├── GpVpnService.kt            # VpnService, Split Tunneling, active-session Kill Switch, notification Disconnect & roaming
 │   │   ├── GpQuickSettingsTileService.kt # Android Quick Settings Tile
 │   │   ├── SecurityBridge.kt          # Hardware AndroidKeyStore AES-256-GCM vault & BiometricPrompt
 │   │   ├── VpnBridge.kt               # Kotlin <-> Rust JNI bridge (TUN, apps, Wi-Fi SSID, tile state, locale, roaming, SAML)
@@ -188,9 +188,9 @@ npm run tauri build
 # Typecheck & bundle frontend
 npm run build
 
-# Run Rust checks & unit tests (57 tests on Windows x64)
+# Run Rust checks & unit tests (59 tests on Windows x64)
 cd src-tauri
-cargo check --all-targets
+cargo clippy --all-targets -- -D warnings
 cargo test --lib
 ```
 

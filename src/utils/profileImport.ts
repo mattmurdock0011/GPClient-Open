@@ -38,9 +38,17 @@ function tokenizeShellCommand(cmd: string): string[] {
         i += nxt === "\r" && cmd[i + 2] === "\n" ? 2 : 1;
         continue;
       }
-      cur += nxt;
-      i++;
-      continue;
+      // Only interpret POSIX shell escapes for quotes, backslash, and whitespace
+      // so Windows paths (`C:\Program Files`) and `DOMAIN\user` stay intact.
+      if (
+        nxt === "\\" ||
+        nxt === '"' ||
+        (quote === null && (nxt === "'" || /\s/.test(nxt)))
+      ) {
+        cur += nxt;
+        i++;
+        continue;
+      }
     }
     if (quote) {
       if (ch === quote) {
@@ -64,10 +72,18 @@ function tokenizeShellCommand(cmd: string): string[] {
 }
 
 function cleanServerHost(raw: string): string {
-  return raw
+  const cleaned = raw
     .trim()
     .replace(/^https?:\/\//i, "")
-    .replace(/[/?#].*$/, "");
+    .replace(/[/?#].*$/, "")
+    .replace(/^[^@]*@/, "")
+    .trim();
+  if (!cleaned || cleaned.startsWith("-")) return "";
+  for (let i = 0; i < cleaned.length; i++) {
+    const code = cleaned.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return "";
+  }
+  return cleaned;
 }
 
 function friendlyNameFromHost(host: string): string {
@@ -154,6 +170,13 @@ export function parseOpenConnectCliCommand(input: string): ImportedProfileDraft 
     } else if (tok === "--servercert" && next) {
       serverCertPin = next.trim();
       i++;
+    } else if (tok.startsWith("--server=")) {
+      const candidate = cleanServerHost(tok.slice("--server=".length));
+      if (candidate) server = candidate;
+    } else if (tok === "--server" && next) {
+      const candidate = cleanServerHost(next);
+      if (candidate) server = candidate;
+      i++;
     } else if (tok.startsWith("-")) {
       // Skip value-bearing flags so paths/proxy URLs never overwrite the VPN server hostname.
       if (
@@ -161,6 +184,7 @@ export function parseOpenConnectCliCommand(input: string): ImportedProfileDraft 
         [
           "--os",
           "--mtu",
+          "-m",
           "--reconnect-timeout",
           "--force-dpd",
           "--local-hostname",
@@ -168,18 +192,24 @@ export function parseOpenConnectCliCommand(input: string): ImportedProfileDraft 
           "--useragent",
           "--proxy",
           "-P",
+          "--proxy-auth",
           "--cafile",
           "--script",
           "-s",
           "--csd-wrapper",
+          "--csd-user",
           "--cookie",
+          "-C",
           "-c",
           "-k",
+          "-p",
+          "-U",
+          "-F",
+          "-x",
           "--certificate",
           "--sslkey",
           "--key-password",
           "--resolve",
-          "--server",
           "--pid-file",
           "--interface",
           "-i",
@@ -196,7 +226,11 @@ export function parseOpenConnectCliCommand(input: string): ImportedProfileDraft 
       ) {
         i++;
       }
-    } else if (!tok.includes("=") && !tok.startsWith("/") && (tok.includes(".") || tok.includes(":"))) {
+    } else if (
+      (!tok.includes("=") || /^https?:\/\//i.test(tok)) &&
+      !tok.startsWith("/") &&
+      (tok.includes(".") || tok.includes(":"))
+    ) {
       const candidate = cleanServerHost(tok);
       if (candidate) server = candidate;
     }

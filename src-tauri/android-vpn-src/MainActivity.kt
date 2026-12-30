@@ -88,6 +88,7 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onDestroy() {
+    VpnBridge.onActivityDestroyed()
     SmsConsentBridge.stopListening(this)
     super.onDestroy()
   }

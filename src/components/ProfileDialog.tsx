@@ -100,6 +100,8 @@ export function ProfileDialog({
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const pinFetchSessionRef = useRef<number>(0);
+  const totpImgSessionRef = useRef<number>(0);
+  const gwProbeSessionRef = useRef<number>(0);
 
   const stopTotpCamera = () => {
     cameraSessionRef.current += 1;
@@ -124,19 +126,38 @@ export function ProfileDialog({
       return;
     }
     let active = true;
-    const poll = async () => {
+    let fetching = false;
+    const fetchOnce = async () => {
+      if (!active || fetching || document.visibilityState === "hidden") return;
+      fetching = true;
       try {
         const snap = await vpnApi.getProfileTotpCode(editing.id);
         if (active) setLiveTotp(snap);
       } catch {
         if (active) setLiveTotp(null);
+      } finally {
+        fetching = false;
       }
     };
-    void poll();
-    const id = window.setInterval(() => void poll(), 1000);
+    void fetchOnce();
+    const id = window.setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      setLiveTotp((prev) => {
+        if (!prev || prev.secondsRemaining <= 1) {
+          void fetchOnce();
+          return prev;
+        }
+        return { ...prev, secondsRemaining: prev.secondsRemaining - 1 };
+      });
+    }, 1000);
+    const onVis = () => {
+      if (document.visibilityState === "visible") void fetchOnce();
+    };
+    document.addEventListener("visibilitychange", onVis);
     return () => {
       active = false;
       window.clearInterval(id);
+      document.removeEventListener("visibilitychange", onVis);
     };
   }, [open, editing?.id, editing?.hasTotpSecret]);
 
@@ -222,6 +243,8 @@ export function ProfileDialog({
     } else {
       initializedKeyRef.current = null;
       pinFetchSessionRef.current += 1;
+      totpImgSessionRef.current += 1;
+      gwProbeSessionRef.current += 1;
       setPassword("");
       setTotpSecret("");
       setClientCertPassword("");
@@ -246,6 +269,56 @@ export function ProfileDialog({
     return true;
   };
 
+  useEffect(() => {
+    if (!totpCameraActive || !streamRef.current) return;
+    const sessionId = cameraSessionRef.current;
+    const video = videoRef.current;
+    if (!video) return;
+    let active = true;
+    video.srcObject = streamRef.current;
+    void video.play().catch(() => {});
+
+    void import("jsqr")
+      .then(({ default: jsQR }) => {
+        if (!active || cameraSessionRef.current !== sessionId || !streamRef.current) return;
+        const canvas = document.createElement("canvas");
+        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+        if (!ctx) return;
+        const tick = () => {
+          if (!active || cameraSessionRef.current !== sessionId || !streamRef.current || !videoRef.current) return;
+          const v = videoRef.current;
+          if (v.readyState >= v.HAVE_ENOUGH_DATA && v.videoWidth > 0) {
+            canvas.width = v.videoWidth;
+            canvas.height = v.videoHeight;
+            ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
+            const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+            const code = jsQR(imgData.data, imgData.width, imgData.height);
+            if (code?.data && applyScannedTotpQr(code.data)) {
+              stopTotpCamera();
+              return;
+            }
+          }
+          scanRafRef.current = requestAnimationFrame(tick);
+        };
+        scanRafRef.current = requestAnimationFrame(tick);
+      })
+      .catch(() => {
+        if (active && cameraSessionRef.current === sessionId) {
+          stopTotpCamera();
+          setError(dict.qrTransfer.errCameraUnavailable);
+        }
+      });
+
+    return () => {
+      active = false;
+      if (scanRafRef.current !== null) {
+        cancelAnimationFrame(scanRafRef.current);
+        scanRafRef.current = null;
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [totpCameraActive]);
+
   const handleStartTotpCamera = async () => {
     setError(null);
     setTotpNotice(null);
@@ -265,38 +338,6 @@ export function ProfileDialog({
       }
       streamRef.current = stream;
       setTotpCameraActive(true);
-      const { default: jsQR } = await import("jsqr");
-      if (cameraSessionRef.current !== sessionId) {
-        stopTotpCamera();
-        return;
-      }
-      window.setTimeout(() => {
-        if (cameraSessionRef.current !== sessionId || !streamRef.current) return;
-        const video = videoRef.current;
-        if (!video) return;
-        video.srcObject = stream;
-        void video.play();
-        const canvas = document.createElement("canvas");
-        const ctx = canvas.getContext("2d", { willReadFrequently: true });
-        const tick = () => {
-          if (cameraSessionRef.current !== sessionId || !streamRef.current || !videoRef.current || !ctx) return;
-          if (video.readyState >= video.HAVE_ENOUGH_DATA && video.videoWidth > 0) {
-            canvas.width = video.videoWidth;
-            canvas.height = video.videoHeight;
-            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-            const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-            const code = jsQR(imgData.data, imgData.width, imgData.height);
-            if (code?.data) {
-              if (applyScannedTotpQr(code.data)) {
-                stopTotpCamera();
-                return;
-              }
-            }
-          }
-          scanRafRef.current = requestAnimationFrame(tick);
-        };
-        scanRafRef.current = requestAnimationFrame(tick);
-      }, 60);
     } catch {
       stopTotpCamera();
       setError(dict.qrTransfer.errCameraUnavailable);
@@ -305,6 +346,7 @@ export function ProfileDialog({
 
   const handlePickTotpQrImage = async (file: File | undefined) => {
     if (!file) return;
+    const reqId = ++totpImgSessionRef.current;
     if (file.size > 10 * 1024 * 1024) {
       setError(dict.profileDialog.totpQrInvalid);
       return;
@@ -317,6 +359,7 @@ export function ProfileDialog({
         createImageBitmap(file),
       ]);
       try {
+        if (totpImgSessionRef.current !== reqId) return;
         const maxDim = 1600;
         const scale = Math.min(1, maxDim / Math.max(bitmap.width || 1, bitmap.height || 1));
         const w = Math.max(1, Math.round((bitmap.width || 1) * scale));
@@ -329,6 +372,7 @@ export function ProfileDialog({
         ctx.drawImage(bitmap, 0, 0, w, h);
         const imgData = ctx.getImageData(0, 0, w, h);
         const decoded = jsQR(imgData.data, imgData.width, imgData.height);
+        if (totpImgSessionRef.current !== reqId) return;
         if (!decoded?.data || !applyScannedTotpQr(decoded.data)) {
           setError(dict.profileDialog.totpQrInvalid);
         }
@@ -336,22 +380,28 @@ export function ProfileDialog({
         bitmap.close();
       }
     } catch {
-      setError(dict.profileDialog.totpQrInvalid);
+      if (totpImgSessionRef.current === reqId) {
+        setError(dict.profileDialog.totpQrInvalid);
+      }
     }
   };
 
   const handleProbeCachedGateways = async () => {
     if (!editing || editing.cachedGateways.length === 0) return;
+    const reqId = ++gwProbeSessionRef.current;
     setProbingGw(true);
     try {
       const res = await vpnApi.probeGatewaysLatency(editing.cachedGateways);
+      if (gwProbeSessionRef.current !== reqId) return;
       const map: Record<string, number | null> = {};
       for (const item of res) {
         map[item.host] = item.latencyMs;
       }
       setGwLatencies(map);
+    } catch {
+      // Ignore transient network errors during manual probe
     } finally {
-      setProbingGw(false);
+      if (gwProbeSessionRef.current === reqId) setProbingGw(false);
     }
   };
 
@@ -511,30 +561,36 @@ export function ProfileDialog({
                         setError(t.importInvalid);
                         return;
                       }
+                      let drafts;
                       try {
                         const text = await f.text();
-                        const drafts = parseCiscoAnyConnectXml(text).slice(0, 256);
-                        if (drafts.length === 0) {
-                          setError(t.importInvalid);
-                          return;
-                        }
-                        setError(null);
-                        if (drafts.length === 1 || !onImportBatch) {
-                          const d = drafts[0];
-                          setName(d.name);
-                          setProtocol(d.protocol);
-                          setServer(d.server);
-                          setUseDirectGateway(d.useDirectGateway);
-                          setAuthGroup(d.authGroup);
-                          setNotes(d.notes);
-                          setImportNotice(t.importXmlSuccess.replace("{count}", "1"));
-                        } else {
+                        drafts = parseCiscoAnyConnectXml(text).slice(0, 256);
+                      } catch {
+                        setError(t.importInvalid);
+                        return;
+                      }
+                      if (drafts.length === 0) {
+                        setError(t.importInvalid);
+                        return;
+                      }
+                      setError(null);
+                      if (drafts.length === 1 || !onImportBatch) {
+                        const d = drafts[0];
+                        setName(d.name);
+                        setProtocol(d.protocol);
+                        setServer(d.server);
+                        setUseDirectGateway(d.useDirectGateway);
+                        setAuthGroup(d.authGroup);
+                        setNotes(d.notes);
+                        setImportNotice(t.importXmlSuccess.replace("{count}", "1"));
+                      } else {
+                        try {
                           const count = await onImportBatch(drafts.map(draftToSaveProfileInput));
                           setImportNotice(t.importXmlSuccess.replace("{count}", String(count)));
                           onClose();
+                        } catch (saveErr) {
+                          setError(String(saveErr));
                         }
-                      } catch {
-                        setError(t.importInvalid);
                       }
                     }}
                   />
@@ -712,7 +768,7 @@ export function ProfileDialog({
                   placeholder={
                     editing?.hasSavedPassword ? t.passwordPlaceholderSaved : t.passwordPlaceholderNew
                   }
-                  autoComplete="current-password"
+                  autoComplete="off"
                 />
                 <button
                   type="button"
@@ -908,10 +964,14 @@ export function ProfileDialog({
                       type="button"
                       className="inline-link-btn"
                       onClick={async () => {
-                        const chosen = await vpnApi.pickFile([
-                          { name: "Certificates", extensions: ["p12", "pfx", "pem", "crt"] },
-                        ]);
-                        if (chosen) setClientCertPath(chosen);
+                        try {
+                          const chosen = await vpnApi.pickFile([
+                            { name: "Certificates", extensions: ["p12", "pfx", "pem", "crt"] },
+                          ]);
+                          if (chosen) setClientCertPath(chosen);
+                        } catch {
+                          // Ignore canceled/failed file picker
+                        }
                       }}
                     >
                       {dict.common.browse}

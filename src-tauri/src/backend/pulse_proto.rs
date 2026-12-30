@@ -244,8 +244,10 @@ pub fn parse_pulse_config_payload(payload: &[u8]) -> PulseTunnelConfig {
         }
         match key.as_str() {
             "ip" | "ipaddr" | "internal_ip4_address" | "client_ip" => {
-                if val.parse::<Ipv4Addr>().is_ok() {
-                    cfg.ip_address = val.to_string();
+                if let Ok(ip) = val.parse::<Ipv4Addr>()
+                    && crate::backend::gp_auth::is_usable_tunnel_ipv4(ip)
+                {
+                    cfg.ip_address = ip.to_string();
                 }
             }
             "mtu" | "internal_ip4_mtu" => {
@@ -256,14 +258,25 @@ pub fn parse_pulse_config_payload(payload: &[u8]) -> PulseTunnelConfig {
             }
             "dns" | "dns_server" | "internal_ip4_dns" => {
                 for tok in val.split([',', ' ', ';']) {
+                    if cfg.dns_servers.len() >= 8 {
+                        break;
+                    }
                     let t = tok.trim();
-                    if t.parse::<Ipv4Addr>().is_ok() && !cfg.dns_servers.contains(&t.to_string()) {
-                        cfg.dns_servers.push(t.to_string());
+                    if let Ok(ip) = t.parse::<Ipv4Addr>()
+                        && crate::backend::gp_auth::is_usable_tunnel_ipv4(ip)
+                    {
+                        let s = ip.to_string();
+                        if !cfg.dns_servers.contains(&s) {
+                            cfg.dns_servers.push(s);
+                        }
                     }
                 }
             }
             "split_include" | "include" | "route" => {
                 for tok in val.split([',', ' ', ';']) {
+                    if cfg.include_routes.len() >= 512 {
+                        break;
+                    }
                     if let Some(cidr) = normalize_route_token(tok)
                         && !cfg.include_routes.contains(&cidr) {
                             cfg.include_routes.push(cidr);
@@ -272,6 +285,9 @@ pub fn parse_pulse_config_payload(payload: &[u8]) -> PulseTunnelConfig {
             }
             "split_exclude" | "exclude" => {
                 for tok in val.split([',', ' ', ';']) {
+                    if cfg.exclude_routes.len() >= 512 {
+                        break;
+                    }
                     if let Some(cidr) = normalize_route_token(tok)
                         && !cfg.exclude_routes.contains(&cidr) {
                             cfg.exclude_routes.push(cidr);

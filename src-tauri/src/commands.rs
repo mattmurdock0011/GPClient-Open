@@ -227,7 +227,13 @@ pub async fn probe_gateways_latency(
 
 #[tauri::command]
 pub fn clear_profile_password(state: State<'_, AppState>, profile_id: String) -> Result<PersistedStore, String> {
-    let mut store = state.store.lock().unwrap();
+    if !crate::storage::StorageManager::is_valid_profile_id(&profile_id) {
+        return Err("Invalid profile identifier.".to_string());
+    }
+    let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+    if !store.profiles.iter().any(|p| p.id == profile_id) {
+        return Err("Selected VPN profile was not found.".to_string());
+    }
     state.storage.delete_password(&profile_id)?;
     if let Some(p) = store.profiles.iter_mut().find(|p| p.id == profile_id) {
         p.has_saved_password = false;
@@ -238,7 +244,13 @@ pub fn clear_profile_password(state: State<'_, AppState>, profile_id: String) ->
 
 #[tauri::command]
 pub fn clear_profile_totp(state: State<'_, AppState>, profile_id: String) -> Result<PersistedStore, String> {
-    let mut store = state.store.lock().unwrap();
+    if !crate::storage::StorageManager::is_valid_profile_id(&profile_id) {
+        return Err("Invalid profile identifier.".to_string());
+    }
+    let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+    if !store.profiles.iter().any(|p| p.id == profile_id) {
+        return Err("Selected VPN profile was not found.".to_string());
+    }
     state.storage.delete_totp_secret(&profile_id)?;
     if let Some(p) = store.profiles.iter_mut().find(|p| p.id == profile_id) {
         p.has_totp_secret = false;
@@ -312,26 +324,45 @@ pub fn reset_settings(app: AppHandle, state: State<'_, AppState>) -> Result<AppS
 }
 
 #[tauri::command]
-pub fn connect_vpn(
+pub async fn connect_vpn(
     app: AppHandle,
     state: State<'_, AppState>,
     profile_id: String,
     one_time_password: Option<String>,
 ) -> Result<(), String> {
+    let one_time_password = one_time_password.map(zeroize::Zeroizing::new);
+    if !crate::storage::StorageManager::is_valid_profile_id(&profile_id) {
+        return Err("Invalid profile identifier.".to_string());
+    }
+    let config_dir = state.storage.config_dir().to_path_buf();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let resolved_oc_path = {
-        let cur_path = state.store.lock().unwrap().settings.openconnect_path.clone();
-        let locked_oc = crate::managed_policy::load_managed_policy(state.storage.config_dir())
-            .and_then(|p| p.locked_settings.openconnect_path)
-            .is_some();
-        if !locked_oc && crate::models::probe_openconnect_binary(&cur_path).is_none() {
-            crate::models::discover_and_probe_openconnect(Some(&cur_path)).map(|(p, _)| p)
-        } else {
-            None
-        }
+        let cur_path = state
+            .store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .settings
+            .openconnect_path
+            .clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let locked_oc = crate::managed_policy::load_managed_policy(&config_dir)
+                .and_then(|p| p.locked_settings.openconnect_path)
+                .is_some();
+            if !locked_oc && crate::models::probe_openconnect_binary(&cur_path).is_none() {
+                crate::models::discover_and_probe_openconnect(Some(&cur_path)).map(|(p, _)| p)
+            } else {
+                None
+            }
+        })
+        .await
+        .ok()
+        .flatten()
     };
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _ = config_dir;
+
     let (profile, settings) = {
-        let mut store = state.store.lock().unwrap();
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if let Some(resolved) = resolved_oc_path
             && resolved != store.settings.openconnect_path
@@ -356,14 +387,14 @@ pub fn connect_vpn(
         Some(pw) if !pw.is_empty() => {
             if settings.remember_passwords {
                 let _ = state.storage.set_password(&profile.id, &pw);
-                let mut store = state.store.lock().unwrap();
+                let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(p) = store.profiles.iter_mut().find(|p| p.id == profile.id) {
                     p.has_saved_password = true;
                 }
                 let _ = state.storage.save_store(&store);
                 let _ = app.emit("vpn://store", store.clone());
             }
-            pw
+            pw.to_string()
         }
         _ => match state.storage.get_password(&profile.id) {
             Some(saved) => saved,
@@ -377,7 +408,12 @@ pub fn connect_vpn(
         },
     };
 
-    state.backend.connect(&profile, password, &settings)
+    // Execute backend.connect() off the main UI thread so iOS NETunnelProviderManager callbacks
+    // (which dispatch onto DispatchQueue.main) and Desktop spawn/probe work never deadlock the UI.
+    let backend = Arc::clone(&state.backend);
+    tauri::async_runtime::spawn_blocking(move || backend.connect(&profile, password, &settings))
+        .await
+        .map_err(|e| format!("VPN connect task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -391,6 +427,7 @@ pub fn disconnect_vpn(state: State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 pub fn submit_sms_code(state: State<'_, AppState>, code: String) -> Result<(), String> {
+    let code = zeroize::Zeroizing::new(code);
     state.backend.submit_sms(&code)
 }
 
@@ -400,6 +437,7 @@ pub fn submit_saml_cookie(
     prelogin_cookie: String,
     username: Option<String>,
 ) -> Result<(), String> {
+    let prelogin_cookie = zeroize::Zeroizing::new(prelogin_cookie);
     state
         .backend
         .submit_saml(&prelogin_cookie, username.as_deref())
@@ -506,16 +544,21 @@ pub async fn get_profile_password_for_export(
     state: State<'_, AppState>,
     profile_id: String,
 ) -> Result<Option<String>, String> {
-    let (require_biometric, is_managed) = {
-        let store = state.store.lock().unwrap();
-        let managed = store
-            .profiles
-            .iter()
-            .find(|p| p.id == profile_id)
-            .map(|p| p.managed)
-            .unwrap_or(false);
-        (store.settings.biometric_lock, managed)
+    if !crate::storage::StorageManager::is_valid_profile_id(&profile_id) {
+        return Err("Invalid profile identifier.".to_string());
+    }
+    let (require_biometric, found, is_managed) = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let matched = store.profiles.iter().find(|p| p.id == profile_id);
+        (
+            store.settings.biometric_lock,
+            matched.is_some(),
+            matched.map(|p| p.managed).unwrap_or(true),
+        )
     };
+    if !found {
+        return Err("Selected VPN profile was not found.".to_string());
+    }
     if is_managed {
         return Err("Credentials for enterprise-managed profiles cannot be exported.".to_string());
     }
@@ -558,15 +601,17 @@ pub async fn get_profile_passwords_for_export(
     state: State<'_, AppState>,
     profile_ids: Vec<String>,
 ) -> Result<std::collections::HashMap<String, Option<String>>, String> {
-    let (require_biometric, managed_ids) = {
-        let store = state.store.lock().unwrap();
-        let managed: std::collections::HashSet<String> = store
+    let (require_biometric, exportable_ids) = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        // Strict allowlist: ONLY existing, non-managed profiles with valid IDs may be exported
+        // (prevents `<id>:totp_secret` / `:gp_portal_cookie` / `:cert_pass` namespace confusion).
+        let exportable: std::collections::HashSet<String> = store
             .profiles
             .iter()
-            .filter(|p| p.managed)
+            .filter(|p| !p.managed && crate::storage::StorageManager::is_valid_profile_id(&p.id))
             .map(|p| p.id.clone())
             .collect();
-        (store.settings.biometric_lock, managed)
+        (store.settings.biometric_lock, exportable)
     };
     #[cfg(target_os = "android")]
     if require_biometric && !profile_ids.is_empty() {
@@ -600,7 +645,7 @@ pub async fn get_profile_passwords_for_export(
 
     let mut out = std::collections::HashMap::with_capacity(profile_ids.len().min(256));
     for id in profile_ids.into_iter().take(256) {
-        if managed_ids.contains(&id) {
+        if !exportable_ids.contains(&id) {
             out.insert(id, None);
             continue;
         }
@@ -798,15 +843,18 @@ pub fn detect_current_wifi_ssid() -> Option<String> {
     }
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios"))))]
     {
-        if let Ok(out) = Command::new("iwgetid").arg("-r").output() {
+        if let Some(iwgetid) = crate::desktop_os::resolve_trusted_linux_bin("iwgetid")
+            && let Ok(out) = Command::new(iwgetid).arg("-r").output()
+        {
             let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !s.is_empty() {
                 return Some(s);
             }
         }
-        if let Ok(out) = Command::new("nmcli")
-            .args(["-t", "-f", "active,ssid", "dev", "wifi"])
-            .output()
+        if let Some(nmcli) = crate::desktop_os::resolve_trusted_linux_bin("nmcli")
+            && let Ok(out) = Command::new(nmcli)
+                .args(["-t", "-f", "active,ssid", "dev", "wifi"])
+                .output()
         {
             for line in String::from_utf8_lossy(&out.stdout).lines() {
                 if let Some(ssid) = line.strip_prefix("yes:") {
@@ -959,8 +1007,11 @@ pub async fn download_and_launch_update(
                     sums_resp.status().as_u16()
                 ));
             }
-            let sums_text = sums_resp
-                .text()
+            let mut sums_text = String::new();
+            const MAX_SUMS_BYTES: u64 = 256 * 1024;
+            sums_resp
+                .take(MAX_SUMS_BYTES)
+                .read_to_string(&mut sums_text)
                 .map_err(|e| format!("Failed to read SHA256SUMS.txt: {e}"))?;
             let official_sha256 = gp_auth::parse_sha256sums_for_asset(&sums_text, &safe_name)
                 .ok_or_else(|| {
@@ -992,13 +1043,23 @@ pub async fn download_and_launch_update(
             // Use an admin-only protected directory on elevated Windows (eliminates %LOCALAPPDATA%
             // Medium->High TOCTOU installer hijacking), or a private 0700 UUID folder on Unix.
             #[cfg(windows)]
-            let run_dir = if crate::models::windows_is_elevated() {
-                crate::models::windows_secure_admin_dir("updates")?.join(uuid::Uuid::new_v4().to_string())
+            let updates_root = if crate::models::windows_is_elevated() {
+                crate::models::windows_secure_admin_dir("updates")?
             } else {
-                updates_base_dir.join(uuid::Uuid::new_v4().to_string())
+                updates_base_dir.clone()
             };
             #[cfg(not(windows))]
-            let run_dir = updates_base_dir.join(uuid::Uuid::new_v4().to_string());
+            let updates_root = updates_base_dir.clone();
+            // Prune stale prior UUID update directories to avoid leaving old installers on disk.
+            if let Ok(entries) = std::fs::read_dir(&updates_root) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        let _ = std::fs::remove_dir_all(&p);
+                    }
+                }
+            }
+            let run_dir = updates_root.join(uuid::Uuid::new_v4().to_string());
             std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
             #[cfg(unix)]
             {
@@ -1119,7 +1180,9 @@ pub async fn download_and_launch_update(
                     use std::os::unix::fs::PermissionsExt;
                     let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o700));
                 }
-                Command::new("xdg-open")
+                let xdg_open = crate::desktop_os::resolve_trusted_linux_bin("xdg-open")
+                    .ok_or_else(|| "Trusted xdg-open utility not found.".to_string())?;
+                Command::new(xdg_open)
                     .arg(&dest)
                     .spawn()
                     .map_err(|e| format!("Failed to open update package via xdg-open: {e}"))?;
@@ -1226,7 +1289,9 @@ pub fn reveal_log_file(state: State<'_, AppState>) -> Result<(), String> {
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios"))))]
     {
         let dir = target.parent().unwrap_or(&target);
-        Command::new("xdg-open")
+        let xdg_open = crate::desktop_os::resolve_trusted_linux_bin("xdg-open")
+            .ok_or_else(|| "Trusted xdg-open utility not found.".to_string())?;
+        Command::new(xdg_open)
             .arg(dir)
             .spawn()
             .map_err(|e| e.to_string())?;

@@ -11,10 +11,8 @@ import android.net.ConnectivityManager
 import android.net.IpPrefix
 import android.net.Network
 import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
-import android.os.ParcelFileDescriptor
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import java.net.InetAddress
@@ -40,7 +38,6 @@ class GpVpnService : VpnService() {
         private const val TAG = "GpVpnService"
     }
 
-    private var activeInterface: ParcelFileDescriptor? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     @Volatile
@@ -48,9 +45,10 @@ class GpVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null || intent.action == SERVICE_INTERFACE) {
-            // Triggered by Android Always-On VPN system service
-            VpnBridge.requestQuickConnectFromTile()
-            return START_STICKY
+            // Headless Always-On boot starts are disabled (SUPPORTS_ALWAYS_ON=false); stop cleanly.
+            Log.i(TAG, "Ignoring headless VpnService start intent")
+            stopSelf(startId)
+            return START_NOT_STICKY
         }
 
         if (intent.action == ACTION_STOP) {
@@ -84,9 +82,6 @@ class GpVpnService : VpnService() {
             }
 
             try {
-                activeInterface?.close()
-                activeInterface = null
-
                 val builder = Builder()
                     .setSession("GPClient Open")
                     .setMtu(mtu)
@@ -129,35 +124,48 @@ class GpVpnService : VpnService() {
                     }
                 }
 
-                dnsCsv.split(",")
+                val dnsList = dnsCsv.split(",")
                     .map { it.trim() }
                     .filter { it.isNotEmpty() && !it.contains(":") }
-                    .forEach { dns ->
-                        try {
-                            builder.addDnsServer(dns)
-                        } catch (e: Exception) {
-                            Log.w(TAG, "Skipped DNS $dns: ${e.message}")
-                        }
+                var addedDnsCount = 0
+                for (dns in dnsList) {
+                    try {
+                        builder.addDnsServer(dns)
+                        addedDnsCount++
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Skipped DNS $dns: ${e.message}")
                     }
+                }
+                if (killSwitch && addedDnsCount == 0 && ip.isNotEmpty()) {
+                    try {
+                        builder.addDnsServer(ip)
+                    } catch (_: Exception) {
+                    }
+                }
 
                 val includes = includeCsv.split(",")
                     .map { it.trim() }
                     .filter { it.isNotEmpty() && !it.contains(":") }
+                val baseIncludes = if (includes.isEmpty()) listOf("0.0.0.0/0") else includes
+                // Detect full IPv4 tunnel coverage across normalized ranges (including 0.0.0.0/1 + 128.0.0.0/1).
                 val isFullIpv4Tunnel = killSwitch ||
-                    includes.isEmpty() ||
-                    includes.any { it == "0.0.0.0/0" }
+                    subtractIpv4Cidrs(listOf("0.0.0.0/0"), baseIncludes).isEmpty()
 
                 if (killSwitch) {
                     // Strict leak protection: route all IPv4 and sink all IPv6 inside TUN (no bypass/excludes)
                     builder.addRoute("0.0.0.0", 0)
                 } else {
-                    val baseIncludes = if (includes.isEmpty()) listOf("0.0.0.0/0") else includes
                     val excludes = excludeCsv.split(",")
                         .map { it.trim() }
                         .filter { it.isNotEmpty() && !it.contains(":") }
+                    val effectiveIncludes = if (!isFullIpv4Tunnel && dnsList.isNotEmpty()) {
+                        (baseIncludes + dnsList.map { "$it/32" }).distinct()
+                    } else {
+                        baseIncludes
+                    }
 
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        for (cidr in baseIncludes) {
+                        for (cidr in effectiveIncludes) {
                             parseCidr(cidr)?.let { (addr, prefix) ->
                                 try {
                                     builder.addRoute(addr, prefix)
@@ -178,7 +186,12 @@ class GpVpnService : VpnService() {
                     } else {
                         // Android 8-12 (API 26-32) lacks VpnService.Builder.excludeRoute:
                         // perform exact IPv4 CIDR subtraction so split-exclude and Allow LAN work.
-                        val effectiveRoutes = subtractIpv4Cidrs(baseIncludes, excludes)
+                        val effectiveRoutes = subtractIpv4Cidrs(effectiveIncludes, excludes)
+                        if (effectiveRoutes.isEmpty()) {
+                            throw IllegalStateException(
+                                "Exclude routes cover all include routes; refusing to create a zero-route bypass TUN."
+                            )
+                        }
                         for ((addr, prefix) in effectiveRoutes) {
                             try {
                                 builder.addRoute(addr, prefix)
@@ -228,11 +241,6 @@ class GpVpnService : VpnService() {
 
     override fun onDestroy() {
         unregisterNetworkMonitor()
-        try {
-            activeInterface?.close()
-        } catch (_: Exception) {
-        }
-        activeInterface = null
         super.onDestroy()
     }
 
@@ -240,33 +248,33 @@ class GpVpnService : VpnService() {
         unregisterNetworkMonitor()
         try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-            val activeNetworks = LinkedHashSet<Long>()
             var initialReported = false
+            var currentlyOffline = false
             val lock = Any()
 
-            val req = NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                .build()
-
+            // Track ONLY the system default network (API 26+) so dual-radio devices with both
+            // Wi-Fi and Cellular active do not trigger a false roam storm right after connect.
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
+                    val caps = cm.getNetworkCapabilities(network)
+                    if (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == false) {
+                        return
+                    }
                     val handle = network.networkHandle
                     val shouldRoam = synchronized(lock) {
-                        val wasEmpty = activeNetworks.isEmpty()
-                        activeNetworks.add(handle)
+                        val wasOffline = currentlyOffline
+                        currentlyOffline = false
                         if (!initialReported) {
                             initialReported = true
                             lastNetworkHandle = handle
                             false
                         } else {
-                            val changed = wasEmpty || (lastNetworkHandle != 0L && lastNetworkHandle != handle)
+                            val changed = wasOffline || (lastNetworkHandle != 0L && lastNetworkHandle != handle)
                             lastNetworkHandle = handle
                             changed
                         }
                     }
                     if (shouldRoam) {
-                        val caps = cm.getNetworkCapabilities(network)
                         val transport = when {
                             caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> "Wi-Fi"
                             caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> "Mobil"
@@ -279,14 +287,11 @@ class GpVpnService : VpnService() {
 
                 override fun onLost(network: Network) {
                     val nowOffline = synchronized(lock) {
-                        activeNetworks.remove(network.networkHandle)
-                        if (activeNetworks.isEmpty()) {
+                        if (network.networkHandle == lastNetworkHandle) {
                             lastNetworkHandle = 0L
+                            currentlyOffline = true
                             true
                         } else {
-                            if (network.networkHandle == lastNetworkHandle) {
-                                lastNetworkHandle = activeNetworks.last()
-                            }
                             false
                         }
                     }
@@ -295,7 +300,7 @@ class GpVpnService : VpnService() {
                     }
                 }
             }
-            cm.registerNetworkCallback(req, cb)
+            cm.registerDefaultNetworkCallback(cb)
             networkCallback = cb
         } catch (e: Throwable) {
             Log.w(TAG, "registerNetworkMonitor warning: ${e.message}")
@@ -315,11 +320,6 @@ class GpVpnService : VpnService() {
 
     private fun stopVpnForeground() {
         unregisterNetworkMonitor()
-        try {
-            activeInterface?.close()
-        } catch (_: Exception) {
-        }
-        activeInterface = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {

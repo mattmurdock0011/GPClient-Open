@@ -764,9 +764,52 @@ pub fn extract_bare_host_common(raw: &str) -> String {
         .unwrap_or_else(|| raw.trim().to_string())
 }
 
+/// Strictly validates a user-entered VPN server endpoint (optional `https://`/`http://` scheme,
+/// valid host[:port] or IPv6 literal, optional safe path; rejects `@`, `?`, `#`, `\`, leading `-`,
+/// whitespace, control chars, and `..` path segments).
+pub fn is_safe_server_endpoint(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 255 {
+        return false;
+    }
+    if trimmed.starts_with('-')
+        || trimmed.contains(['@', '?', '#', '\\'])
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("HTTPS://"))
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("HTTP://"))
+        .unwrap_or(trimmed);
+    if rest.contains("://") {
+        return false;
+    }
+    let (authority, path_part) = match rest.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (rest, None),
+    };
+    if !is_safe_gateway_host(authority) {
+        return false;
+    }
+    if let Some(p) = path_part {
+        if p.split('/').any(|seg| seg == "..") {
+            return false;
+        }
+        if !p
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b'~'))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Strictly validates a VPN portal or gateway host string (rejects leading `-`, `@`, `?`, `#`,
 /// whitespace, control chars, and path segments).
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn is_safe_gateway_host(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 255 {
@@ -868,6 +911,23 @@ fn is_sid_privileged_writer(sid: windows_sys::Win32::Security::PSID) -> bool {
 }
 
 #[cfg(windows)]
+pub(crate) fn is_windows_local_fixed_path(path: &std::path::Path) -> bool {
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    const DRIVE_FIXED: u32 = 3;
+
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    let drive = match prefix.kind() {
+        Prefix::Disk(d) | Prefix::VerbatimDisk(d) => d,
+        _ => return false,
+    };
+    let root_wide: [u16; 4] = [drive as u16, b':' as u16, b'\\' as u16, 0];
+    unsafe { GetDriveTypeW(root_wide.as_ptr()) == DRIVE_FIXED }
+}
+
+#[cfg(windows)]
 pub(crate) fn is_windows_reparse_point(path: &std::path::Path) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
@@ -880,7 +940,7 @@ pub(crate) fn is_windows_reparse_point(path: &std::path::Path) -> bool {
 }
 
 #[cfg(windows)]
-fn has_reparse_point_in_ancestors(path: &std::path::Path) -> bool {
+pub(crate) fn has_reparse_point_in_ancestors(path: &std::path::Path) -> bool {
     let mut cur = Some(path);
     while let Some(p) = cur {
         // Stop before checking drive root (`C:\`) itself.
@@ -895,12 +955,35 @@ fn has_reparse_point_in_ancestors(path: &std::path::Path) -> bool {
     false
 }
 
-/// Verifies on Windows that `path` has no symlink/junction/reparse-point in itself or any ancestor,
-/// is owned strictly by `SYSTEM`, `Administrators`, or `TrustedInstaller`, and has an explicit DACL
-/// where NO other principal (including explicit user SIDs such as `%LOCALAPPDATA%` owners, `Users`,
-/// `Authenticated Users`, `Power Users`, or `Everyone`) is granted any write/delete/ACL-modify rights.
+/// Checks existing path components (ignoring not-yet-created leaf segments) for NTFS reparse points
+/// or symlinks so elevated file/directory creation never traverses an attacker-planted junction.
 #[cfg(windows)]
-fn check_single_windows_path_admin_protected(path: &std::path::Path) -> bool {
+pub(crate) fn has_reparse_point_in_existing_ancestors(path: &std::path::Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if p.parent().is_none() {
+            break;
+        }
+        match std::fs::symlink_metadata(p) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink()
+                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    return true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return true,
+        }
+        cur = p.parent();
+    }
+    false
+}
+
+#[cfg(windows)]
+fn check_windows_path_dacl_mask(path: &std::path::Path, disallowed_mask: u32) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
@@ -909,19 +992,13 @@ fn check_single_windows_path_admin_protected(path: &std::path::Path) -> bool {
         GetSecurityDescriptorDacl, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
     };
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+    const ACCESS_DENIED_OBJECT_ACE_TYPE: u8 = 6;
+    const ACCESS_DENIED_CALLBACK_ACE_TYPE: u8 = 10;
+    const ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE: u8 = 12;
+    const INHERIT_ONLY_ACE: u8 = 0x08;
 
-    const WRITE_OR_MODIFY_MASK: u32 = 0x4000_0000 // GENERIC_WRITE
-        | 0x1000_0000 // GENERIC_ALL
-        | 0x0001_0000 // DELETE
-        | 0x0004_0000 // WRITE_DAC
-        | 0x0008_0000 // WRITE_OWNER
-        | 0x0000_0002 // FILE_WRITE_DATA / FILE_ADD_FILE
-        | 0x0000_0004 // FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
-        | 0x0000_0010 // FILE_WRITE_EA
-        | 0x0000_0040 // FILE_DELETE_CHILD
-        | 0x0000_0100; // FILE_WRITE_ATTRIBUTES
-
-    if has_reparse_point_in_ancestors(path) {
+    if !is_windows_local_fixed_path(path) || has_reparse_point_in_ancestors(path) {
         return false;
     }
 
@@ -967,16 +1044,25 @@ fn check_single_windows_path_admin_protected(path: &std::path::Path) -> bool {
                     break;
                 }
                 let header = unsafe { &*(ace_ptr as *const ACE_HEADER) };
-                if header.AceType == ACCESS_ALLOWED_ACE_TYPE {
-                    let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
-                    let sid_ptr: PSID = std::ptr::addr_of!(ace.SidStart) as PSID;
-                    // Skip inherit-only ACEs that don't apply to this object itself.
-                    const INHERIT_ONLY_ACE: u8 = 0x08;
-                    if (header.AceFlags & INHERIT_ONLY_ACE) != 0 {
-                        continue;
+                if (header.AceFlags & INHERIT_ONLY_ACE) != 0 {
+                    continue;
+                }
+                match header.AceType {
+                    ACCESS_ALLOWED_ACE_TYPE => {
+                        let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
+                        let sid_ptr: PSID = std::ptr::addr_of!(ace.SidStart) as PSID;
+                        if (ace.Mask & disallowed_mask) != 0 && !is_sid_privileged_writer(sid_ptr) {
+                            protected = false;
+                            break;
+                        }
                     }
-                    // Strict allowlist: ONLY SYSTEM, Administrators, or TrustedInstaller may hold write rights.
-                    if (ace.Mask & WRITE_OR_MODIFY_MASK) != 0 && !is_sid_privileged_writer(sid_ptr) {
+                    // Explicit deny ACEs only restrict access.
+                    ACCESS_DENIED_ACE_TYPE
+                    | ACCESS_DENIED_OBJECT_ACE_TYPE
+                    | ACCESS_DENIED_CALLBACK_ACE_TYPE
+                    | ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE => {}
+                    // Fail closed on object/callback/unknown allow ACE types.
+                    _ => {
                         protected = false;
                         break;
                     }
@@ -989,15 +1075,53 @@ fn check_single_windows_path_admin_protected(path: &std::path::Path) -> bool {
     protected
 }
 
+/// Verifies on Windows that `path` is on a local fixed drive, has no symlink/junction/reparse-point
+/// in itself or any ancestor, is owned strictly by `SYSTEM`, `Administrators`, or `TrustedInstaller`,
+/// and has an explicit DACL where NO other principal holds write/delete/ACL-modify rights.
+#[cfg(windows)]
+fn check_single_windows_path_admin_protected(path: &std::path::Path) -> bool {
+    const WRITE_OR_MODIFY_MASK: u32 = 0x4000_0000 // GENERIC_WRITE
+        | 0x1000_0000 // GENERIC_ALL
+        | 0x0001_0000 // DELETE
+        | 0x0004_0000 // WRITE_DAC
+        | 0x0008_0000 // WRITE_OWNER
+        | 0x0000_0002 // FILE_WRITE_DATA / FILE_ADD_FILE
+        | 0x0000_0004 // FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
+        | 0x0000_0010 // FILE_WRITE_EA
+        | 0x0000_0040 // FILE_DELETE_CHILD
+        | 0x0000_0100; // FILE_WRITE_ATTRIBUTES
+    check_windows_path_dacl_mask(path, WRITE_OR_MODIFY_MASK)
+}
+
 #[cfg(windows)]
 pub fn windows_is_admin_protected_path(path: &std::path::Path) -> bool {
+    const ANCESTOR_TAMPER_MASK: u32 = 0x1000_0000 // GENERIC_ALL
+        | 0x0001_0000 // DELETE
+        | 0x0004_0000 // WRITE_DAC
+        | 0x0008_0000 // WRITE_OWNER
+        | 0x0000_0040; // FILE_DELETE_CHILD
+
     if !check_single_windows_path_admin_protected(path) {
         return false;
     }
+    let mut cur = path.parent();
     if path.is_file()
-        && let Some(parent) = path.parent()
+        && let Some(parent) = cur
     {
-        return check_single_windows_path_admin_protected(parent);
+        if !check_single_windows_path_admin_protected(parent) {
+            return false;
+        }
+        cur = parent.parent();
+    }
+    // Verify no non-privileged user can delete/rename any ancestor directory up to the drive root.
+    while let Some(anc) = cur {
+        if anc.parent().is_none() {
+            break;
+        }
+        if !check_windows_path_dacl_mask(anc, ANCESTOR_TAMPER_MASK) {
+            return false;
+        }
+        cur = anc.parent();
     }
     true
 }
@@ -1041,15 +1165,16 @@ fn is_windows_path_owned_by_privileged(path: &std::path::Path) -> bool {
 #[cfg(windows)]
 pub fn windows_secure_admin_dir(subdir: &str) -> Result<std::path::PathBuf, String> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
         SetNamedSecurityInfoW, SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::{
         ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PSECURITY_DESCRIPTOR,
-        PROTECTED_DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES,
     };
+    use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
 
     if subdir.is_empty()
         || !subdir
@@ -1069,38 +1194,6 @@ pub fn windows_secure_admin_dir(subdir: &str) -> Result<std::path::PathBuf, Stri
         .collect();
 
     for dir in [&root, &target] {
-        // Before creating or modifying ACLs, reject pre-existing attacker-owned or reparse-point paths.
-        if let Ok(existing_meta) = std::fs::symlink_metadata(dir) {
-            if is_windows_reparse_point(dir) || !existing_meta.is_dir() {
-                return Err(format!(
-                    "Refusing to use symlinked or non-directory path {}",
-                    dir.display()
-                ));
-            }
-            if !is_windows_path_owned_by_privileged(dir) {
-                return Err(format!(
-                    "Refusing to use pre-existing non-admin-owned directory {}",
-                    dir.display()
-                ));
-            }
-        } else {
-            std::fs::create_dir(dir)
-                .or_else(|e| {
-                    if e.kind() == std::io::ErrorKind::AlreadyExists {
-                        Ok(())
-                    } else {
-                        Err(e)
-                    }
-                })
-                .map_err(|e| format!("Failed to create secure directory {}: {e}", dir.display()))?;
-            if is_windows_reparse_point(dir) || !is_windows_path_owned_by_privileged(dir) {
-                return Err(format!(
-                    "Directory {} failed post-create admin ownership verification.",
-                    dir.display()
-                ));
-            }
-        }
-
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         let mut sd_size = 0u32;
         if unsafe {
@@ -1115,36 +1208,77 @@ pub fn windows_secure_admin_dir(subdir: &str) -> Result<std::path::PathBuf, Stri
         {
             return Err("Failed to build admin-only security descriptor.".to_string());
         }
-        let mut dacl_present = 0i32;
-        let mut dacl: *mut ACL = std::ptr::null_mut();
-        let mut dacl_defaulted = 0i32;
-        let got_dacl = unsafe {
-            GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
-        };
-        if got_dacl == 0 || dacl_present == 0 || dacl.is_null() {
-            unsafe { LocalFree(sd.cast()) };
-            return Err("Failed to extract DACL for admin-only directory.".to_string());
-        }
+
         let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
-        let rc = unsafe {
-            SetNamedSecurityInfoW(
-                wide.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                dacl,
-                std::ptr::null_mut(),
-            )
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
         };
-        unsafe { LocalFree(sd.cast()) };
-        if rc != 0 {
-            return Err(format!(
-                "Failed to apply admin-only ACL on {} (error {rc}).",
-                dir.display()
-            ));
+        // Create atomically with the admin-only SECURITY_ATTRIBUTES (no create-then-ACL TOCTOU).
+        let created = unsafe { CreateDirectoryW(wide.as_ptr(), &sa) } != 0;
+        let last_err = if created { 0 } else { unsafe { GetLastError() } };
+
+        if !created {
+            if last_err != ERROR_ALREADY_EXISTS {
+                unsafe { LocalFree(sd.cast()) };
+                return Err(format!(
+                    "Failed to create secure directory {} (error {last_err}).",
+                    dir.display()
+                ));
+            }
+            // Existing path: reject symlinks/junctions, non-directories, or non-admin owners.
+            match std::fs::symlink_metadata(dir) {
+                Ok(existing_meta)
+                    if !is_windows_reparse_point(dir) && existing_meta.is_dir() => {}
+                _ => {
+                    unsafe { LocalFree(sd.cast()) };
+                    return Err(format!(
+                        "Refusing to use symlinked or non-directory path {}",
+                        dir.display()
+                    ));
+                }
+            }
+            if !is_windows_path_owned_by_privileged(dir) {
+                unsafe { LocalFree(sd.cast()) };
+                return Err(format!(
+                    "Refusing to use pre-existing non-admin-owned directory {}",
+                    dir.display()
+                ));
+            }
+            let mut dacl_present = 0i32;
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            let mut dacl_defaulted = 0i32;
+            let got_dacl = unsafe {
+                GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+            };
+            if got_dacl == 0 || dacl_present == 0 || dacl.is_null() {
+                unsafe { LocalFree(sd.cast()) };
+                return Err("Failed to extract DACL for admin-only directory.".to_string());
+            }
+            let rc = unsafe {
+                SetNamedSecurityInfoW(
+                    wide.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    dacl,
+                    std::ptr::null_mut(),
+                )
+            };
+            unsafe { LocalFree(sd.cast()) };
+            if rc != 0 {
+                return Err(format!(
+                    "Failed to apply admin-only ACL on {} (error {rc}).",
+                    dir.display()
+                ));
+            }
+        } else {
+            unsafe { LocalFree(sd.cast()) };
         }
-        if !check_single_windows_path_admin_protected(dir) {
+
+        if !windows_is_admin_protected_path(dir) {
             return Err(format!(
                 "Directory {} failed admin ownership/ACL verification.",
                 dir.display()
@@ -1473,12 +1607,60 @@ pub fn collect_openconnect_candidates(configured: Option<&str>) -> Vec<String> {
     candidates
 }
 
+/// Verifies on Unix that an executable/script path is absolute, canonicalizes symlinks so
+/// target ancestors are checked (preventing symlink-into-`/tmp` bypasses), rejects world-writable
+/// files/ancestors, and when running as `root` (`euid == 0`) strictly enforces `uid == 0` and
+/// non-group/world-writable (`0o022`) on the target and every ancestor up to `/`.
+#[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+pub(crate) fn unix_is_trusted_exec_path(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if !path.is_absolute() {
+        return false;
+    }
+    let Ok(canonical) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    let Ok(meta) = std::fs::symlink_metadata(&canonical) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let is_root = unsafe { libc::geteuid() } == 0;
+    let forbidden_bits = if is_root { 0o022 } else { 0o002 };
+    if (meta.mode() & forbidden_bits) != 0 {
+        return false;
+    }
+    if is_root && meta.uid() != 0 {
+        return false;
+    }
+    let mut cur = canonical.parent();
+    while let Some(dir) = cur {
+        let Ok(dm) = std::fs::symlink_metadata(dir) else {
+            return false;
+        };
+        if !dm.is_dir() || (dm.mode() & forbidden_bits) != 0 {
+            return false;
+        }
+        if is_root && dm.uid() != 0 {
+            return false;
+        }
+        cur = dir.parent();
+    }
+    true
+}
+
 /// Verifies that a candidate binary path actually names an `openconnect` executable
 /// before spawning it with `--version` (blocks arbitrary executable probing).
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn is_valid_openconnect_filename(path: &str) -> bool {
     let trimmed = path.trim().trim_matches('"');
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    #[cfg(windows)]
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        // Reject UNC/SMB/device-namespace paths before any filesystem probe.
         return false;
     }
     let Some(file_name) = std::path::Path::new(trimmed)
@@ -1504,36 +1686,20 @@ pub fn probe_openconnect_binary(path: &str) -> Option<String> {
         return None;
     }
     let has_sep = trimmed.contains('\\') || trimmed.contains('/') || trimmed.contains(':');
+    #[cfg(windows)]
+    if windows_is_elevated() {
+        let p = std::path::Path::new(trimmed);
+        // Check local fixed drive + ACL BEFORE Path::is_file() to prevent outbound SMB auth.
+        if !has_sep || !is_windows_local_fixed_path(p) || !windows_is_admin_protected_path(p) {
+            return None;
+        }
+    }
     if has_sep && !std::path::Path::new(trimmed).is_file() {
         return None;
     }
-    #[cfg(windows)]
-    if windows_is_elevated()
-        && (!has_sep || !windows_is_admin_protected_path(std::path::Path::new(trimmed)))
-    {
-        return None;
-    }
     #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let p = std::path::Path::new(trimmed);
-        if !has_sep || !p.is_absolute() {
-            return None;
-        }
-        let Ok(meta) = std::fs::metadata(p) else {
-            return None;
-        };
-        if !meta.is_file() || (meta.mode() & 0o002) != 0 {
-            return None;
-        }
-        if let Some(parent) = p.parent() {
-            let Ok(parent_meta) = std::fs::metadata(parent) else {
-                return None;
-            };
-            if (parent_meta.mode() & 0o002) != 0 {
-                return None;
-            }
-        }
+    if !has_sep || !unix_is_trusted_exec_path(std::path::Path::new(trimmed)) {
+        return None;
     }
 
     let mut cmd = std::process::Command::new(trimmed);
@@ -1743,7 +1909,25 @@ mod tests {
                     )));
                 }
                 assert!(!windows_is_admin_protected_path(&std::env::temp_dir()));
+                assert!(!is_windows_local_fixed_path(std::path::Path::new(
+                    r"\\attacker\share\openconnect.exe"
+                )));
+                assert!(!is_valid_openconnect_filename(
+                    r"\\attacker\share\openconnect.exe"
+                ));
             }
         }
+    }
+
+    #[test]
+    fn validates_safe_server_endpoints() {
+        assert!(is_safe_server_endpoint("vpn.example.com"));
+        assert!(is_safe_server_endpoint("https://vpn.example.com:8443/portal"));
+        assert!(is_safe_server_endpoint("[2001:db8::1]:443"));
+        assert!(!is_safe_server_endpoint(""));
+        assert!(!is_safe_server_endpoint("--script=evil"));
+        assert!(!is_safe_server_endpoint("vpn.example.com?foo=bar"));
+        assert!(!is_safe_server_endpoint("vpn.example.com#frag"));
+        assert!(!is_safe_server_endpoint("vpn.example.com\nX-Injected: 1"));
     }
 }

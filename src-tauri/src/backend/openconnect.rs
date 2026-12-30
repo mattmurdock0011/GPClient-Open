@@ -29,7 +29,31 @@ static CERT_PIN_REGEX: LazyLock<Regex> =
 static SAFE_SERVER_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9\[][A-Za-z0-9.\-:\[\]/_]*$").unwrap());
 static SAFE_TOKEN_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"^[^\r\n"'`;&|<>]+$"#).unwrap());
+    LazyLock::new(|| Regex::new(r#"^[^\x00-\x1f\x7f"'`;&|<>]+$"#).unwrap());
+
+#[cfg(windows)]
+static WINDOWS_NRPT_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+std::thread_local! {
+    static CURRENT_NATIVE_GEN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+struct NativeGenGuard(Option<u64>);
+impl NativeGenGuard {
+    fn enter(gen_id: u64) -> Self {
+        let prev = CURRENT_NATIVE_GEN.with(|c| c.replace(Some(gen_id)));
+        Self(prev)
+    }
+    fn update(gen_id: u64) {
+        CURRENT_NATIVE_GEN.with(|c| c.set(Some(gen_id)));
+    }
+}
+impl Drop for NativeGenGuard {
+    fn drop(&mut self) {
+        let prev = self.0;
+        CURRENT_NATIVE_GEN.with(|c| c.set(prev));
+    }
+}
 static PASSWORD_PROMPT_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)Password\s*:\s*$").unwrap());
 static CERT_PASSPHRASE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
@@ -233,6 +257,9 @@ impl OpenConnectDesktopBackend {
         if settings.force_tcp_transport {
             args.push("--no-dtls".to_string());
         }
+        if settings.ipv4_only_tunnel {
+            args.push("--disable-ipv6".to_string());
+        }
         if settings.disable_xml_post {
             args.push("--no-xmlpost".to_string());
         }
@@ -339,6 +366,9 @@ impl OpenConnectDesktopBackend {
         if settings.force_tcp_transport {
             args.push("--no-dtls".to_string());
         }
+        if settings.ipv4_only_tunnel {
+            args.push("--disable-ipv6".to_string());
+        }
         if settings.disable_xml_post {
             args.push("--no-xmlpost".to_string());
         }
@@ -405,7 +435,7 @@ impl OpenConnectDesktopBackend {
         openconnect_path: &str,
         profile: &VpnProfile,
         settings: &AppSettings,
-    ) -> Option<String> {
+    ) -> Result<Option<String>, String> {
         let has_custom_rules = settings.allow_lan
             || !profile.custom_include_routes.is_empty()
             || !profile.custom_exclude_routes.is_empty()
@@ -417,22 +447,33 @@ impl OpenConnectDesktopBackend {
             // on a fresh PC, always pass the sibling vpnc-script-win.js explicitly.
             #[cfg(windows)]
             {
-                self.runtime.lock().unwrap().used_windows_split_hostnames = false;
-                return resolve_default_vpnc_script(openconnect_path);
+                self.runtime
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .used_windows_split_hostnames = false;
+                return Ok(resolve_default_vpnc_script(openconnect_path));
             }
             #[cfg(not(windows))]
             {
                 let _ = openconnect_path;
-                return None;
+                return Ok(None);
             }
         }
 
         let mut nonce_bytes = [0u8; 16];
-        let _ = getrandom::fill(&mut nonce_bytes);
+        getrandom::fill(&mut nonce_bytes)
+            .map_err(|e| format!("CSPRNG failed while generating split-DNS nonce: {e}"))?;
         let session_nonce: String = nonce_bytes.iter().map(|b| format!("{b:02x}")).collect();
-        let skip_local_dns = !settings.proxy_url.trim().is_empty();
+        // On Windows, skip pre-VPN local OS DNS resolution of split-include hostnames so internal
+        // corporate hostnames never leak over untrusted Wi-Fi/ISP DNS before the tunnel connects.
+        let skip_local_dns = cfg!(windows) || !settings.proxy_url.trim().is_empty();
 
-        let base_script = resolve_default_vpnc_script(openconnect_path)?;
+        let Some(base_script) = resolve_default_vpnc_script(openconnect_path) else {
+            return Err(
+                "Could not locate a trusted vpnc-script to enforce custom profile routes/DNS."
+                    .to_string(),
+            );
+        };
         let Some(content) = build_custom_vpnc_wrapper_content_ex(
             profile,
             settings.allow_lan,
@@ -442,40 +483,41 @@ impl OpenConnectDesktopBackend {
             Some(&session_nonce),
         ) else {
             #[cfg(windows)]
-            return Some(base_script);
+            return Ok(Some(base_script));
             #[cfg(not(windows))]
-            return None;
+            return Ok(None);
         };
         #[cfg(windows)]
         let scripts_dir = if crate::models::windows_is_elevated() {
-            match crate::models::windows_secure_admin_dir("scripts") {
-                Ok(d) => d,
-                Err(_) => return Some(base_script),
-            }
+            crate::models::windows_secure_admin_dir("scripts").map_err(|e| {
+                format!("Failed to prepare admin-protected scripts directory for custom VPN rules: {e}")
+            })?
         } else {
             self.storage.config_dir().join("scripts")
         };
         #[cfg(not(windows))]
         let scripts_dir = self.storage.config_dir().join("scripts");
-        if std::fs::create_dir_all(&scripts_dir).is_err() {
-            #[cfg(windows)]
-            return Some(base_script);
-            #[cfg(not(windows))]
-            return None;
-        }
+        std::fs::create_dir_all(&scripts_dir)
+            .map_err(|e| format!("Failed to create scripts directory: {e}"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&scripts_dir, std::fs::Permissions::from_mode(0o700));
         }
         // Remove any prior session's temporary wrapper script before creating a fresh unique file.
-        if let Some(old_wrapper) = self.runtime.lock().unwrap().active_vpnc_wrapper_path.take() {
+        if let Some(old_wrapper) = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_vpnc_wrapper_path
+            .take()
+        {
             let _ = std::fs::remove_file(old_wrapper);
         }
         let ext = if cfg!(windows) { "js" } else { "sh" };
         let filename = format!("gpclient_vpnc_wrapper_{}.{ext}", uuid::Uuid::new_v4());
         let dest = scripts_dir.join(filename);
-        let write_ok = (|| -> std::io::Result<()> {
+        let write_res = (|| -> std::io::Result<()> {
             use std::io::Write;
             let mut opts = std::fs::OpenOptions::new();
             opts.write(true).create_new(true);
@@ -493,17 +535,13 @@ impl OpenConnectDesktopBackend {
             f.write_all(content.as_bytes())?;
             f.sync_all()?;
             Ok(())
-        })()
-        .is_ok();
-        if !write_ok {
+        })();
+        if let Err(e) = write_res {
             let _ = std::fs::remove_file(&dest);
-            #[cfg(windows)]
-            return Some(base_script);
-            #[cfg(not(windows))]
-            return None;
+            return Err(format!("Failed to write custom vpnc-script wrapper: {e}"));
         }
         {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.active_vpnc_wrapper_path = Some(dest.clone());
             rt.split_dns_nonce = Some(session_nonce);
         }
@@ -515,8 +553,10 @@ impl OpenConnectDesktopBackend {
                 .custom_include_routes
                 .iter()
                 .any(|raw| parse_valid_ipv4_cidr(raw).is_none() && normalize_route_hostname(raw).is_some());
-            self.runtime.lock().unwrap().used_windows_split_hostnames =
-                has_inc_hosts && profile.custom_dns.is_empty();
+            self.runtime
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .used_windows_split_hostnames = has_inc_hosts;
         }
         #[cfg(unix)]
         {
@@ -531,7 +571,7 @@ impl OpenConnectDesktopBackend {
                 profile.custom_dns.len()
             ),
         );
-        Some(dest.to_string_lossy().to_string())
+        Ok(Some(dest.to_string_lossy().to_string()))
     }
 
     fn emit_log(&self, level: &str, message: String) {
@@ -753,7 +793,7 @@ impl OpenConnectDesktopBackend {
             None => Vec::new(),
         };
 
-        let script_override = self.maybe_prepare_custom_vpnc_script(&oc_path, profile, settings);
+        let script_override = self.maybe_prepare_custom_vpnc_script(&oc_path, profile, settings)?;
         let args = OpenConnectDesktopBackend::build_cli_args_with_script(
             profile,
             settings,
@@ -761,13 +801,14 @@ impl OpenConnectDesktopBackend {
         )?;
 
         let session_gen = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if !is_portal_fallback
                 && (rt.process.as_ref().is_some_and(|p| p.is_running())
                     || (!rt.native_auth_active
                         && matches!(
                             rt.status.state,
                             VpnState::Connecting
+                                | VpnState::Disconnecting
                                 | VpnState::WaitingForCertApproval
                                 | VpnState::WaitingForSms
                                 | VpnState::VerifyingSms
@@ -866,10 +907,14 @@ impl OpenConnectDesktopBackend {
 
         match spawn_res {
             Ok(proc) => {
-                self.runtime.lock().unwrap().process = Some(proc);
+                self.runtime
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .process = Some(proc);
                 Ok(())
             }
             Err(err) => {
+                let _guard = NativeGenGuard::enter(session_gen);
                 self.fail_native_auth(err.clone());
                 Err(err)
             }
@@ -878,7 +923,7 @@ impl OpenConnectDesktopBackend {
 
     fn handle_chunk(self: &Arc<Self>, session_gen: u64, chunk: String) {
         let (completed_lines, partial_line) = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if rt.session_generation != session_gen {
                 return;
             }
@@ -892,9 +937,17 @@ impl OpenConnectDesktopBackend {
                 for raw in complete_part.split('\n') {
                     let trimmed = raw.trim_end().to_string();
                     if !trimmed.trim().is_empty() {
-                        rt.recent_lines.push(trimmed.clone());
-                        if rt.recent_lines.len() > 30 {
-                            rt.recent_lines.remove(0);
+                        let lower = trimmed.to_ascii_lowercase();
+                        let is_cookie_echo = lower.contains("authcookie=")
+                            || lower.contains("persistent-cookie=")
+                            || (lower.contains("portal-userauthcookie=")
+                                && !lower.contains("portal-userauthcookie=empty"));
+                        if !is_cookie_echo {
+                            let scrubbed = crate::diagnostics::scrub_sensitive_line(&trimmed);
+                            rt.recent_lines.push(scrubbed);
+                            if rt.recent_lines.len() > 30 {
+                                rt.recent_lines.remove(0);
+                            }
                         }
                         completed.push(trimmed);
                     }
@@ -1553,7 +1606,10 @@ impl OpenConnectDesktopBackend {
                         let settings = rt.active_settings.clone().unwrap_or_default();
                         let pw = rt.session_password.clone();
                         rt.process = None;
-                        Some(FallbackKind::CachedGatewayToPortal(portal_profile, pw, settings))
+                        rt.native_auth_active = true;
+                        rt.session_generation = rt.session_generation.wrapping_add(1);
+                        let gen_id = rt.session_generation;
+                        Some((gen_id, FallbackKind::CachedGatewayToPortal(portal_profile, pw, settings)))
                     } else {
                         None
                     }
@@ -1577,13 +1633,16 @@ impl OpenConnectDesktopBackend {
                 let settings = rt.active_settings.clone().unwrap_or_default();
                 let pw = rt.session_password.clone();
                 rt.process = None;
-                Some(FallbackKind::DirectGatewayToPortal(portal_profile, pw, settings))
+                rt.native_auth_active = true;
+                rt.session_generation = rt.session_generation.wrapping_add(1);
+                let gen_id = rt.session_generation;
+                Some((gen_id, FallbackKind::DirectGatewayToPortal(portal_profile, pw, settings)))
             } else {
                 None
             }
         };
 
-        if let Some(kind) = fallback_action {
+        if let Some((auth_gen, kind)) = fallback_action {
             let (portal_profile, pw, settings, warn_msg) = match kind {
                 FallbackKind::CachedGatewayToPortal(p, pw, s) => {
                     self.emit_gateways_cached(p.id.clone(), Vec::new(), None);
@@ -1604,7 +1663,7 @@ impl OpenConnectDesktopBackend {
             self.emit_log("WARN", warn_msg.to_string());
             let backend = Arc::clone(self);
             std::thread::spawn(move || {
-                backend.run_native_gp_portal_flow(portal_profile, pw, settings, true);
+                backend.run_native_gp_portal_flow(auth_gen, portal_profile, pw, settings, true);
             });
             return;
         }
@@ -1643,12 +1702,24 @@ impl OpenConnectDesktopBackend {
                         .or_else(|| (p.protocol == VpnProtocol::Gp).then(String::new));
                     if let Some(pw) = pw_opt {
                         rt.last_wake_reconnect_at = Some(Instant::now());
+                        rt.session_generation = rt.session_generation.wrapping_add(1);
                         rt.process = None;
                         rt.telemetry_running = false;
-                        rt.status.state = VpnState::Connecting;
+                        rt.native_auth_active = false;
+                        if let Some((_, ref mut cookie, _, _)) = rt.active_gp_hip_ctx {
+                            cookie.zeroize();
+                        }
+                        rt.active_gp_hip_ctx = None;
+                        let wake_cleanup_nrpt = rt.used_windows_split_hostnames;
+                        rt.used_windows_split_hostnames = false;
+                        rt.split_dns_nonce = None;
+                        let wake_wrapper = rt.active_vpnc_wrapper_path.take();
+                        // Keep state Disconnected during the 1.5s backoff so backend.connect()
+                        // does not reject non-portal profiles with "already active".
+                        rt.status.state = VpnState::Disconnected;
                         rt.status.message = "Recovering VPN connection after sleep...".to_string();
                         rt.status.latency_ms = None;
-                        Some((p, pw, sets, rt.status.clone()))
+                        Some((p, pw, sets, rt.status.clone(), wake_cleanup_nrpt, wake_wrapper))
                     } else {
                         None
                     }
@@ -1660,7 +1731,16 @@ impl OpenConnectDesktopBackend {
             }
         };
 
-        if let Some((prof, pw, sets, snap)) = wake_recovery {
+        if let Some((prof, pw, sets, snap, wake_cleanup_nrpt, wake_wrapper)) = wake_recovery {
+            if let Some(w) = wake_wrapper {
+                let _ = std::fs::remove_file(w);
+            }
+            #[cfg(windows)]
+            if wake_cleanup_nrpt {
+                spawn_windows_nrpt_cleanup();
+            }
+            #[cfg(not(windows))]
+            let _ = wake_cleanup_nrpt;
             self.emit_log(
                 "INFO",
                 "[GPClient Open] Automatically restoring tunnel dropped after system sleep...".to_string(),
@@ -1669,7 +1749,12 @@ impl OpenConnectDesktopBackend {
             let backend = Arc::clone(self);
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(1500));
-                let _ = backend.connect(&prof, pw, &sets);
+                if let Err(err) = backend.connect(&prof, pw, &sets) {
+                    backend.emit_log(
+                        "ERROR",
+                        format!("[GPClient Open] Auto-reconnect after sleep failed: {err}"),
+                    );
+                }
             });
             return;
         }
@@ -1810,7 +1895,7 @@ impl OpenConnectDesktopBackend {
 
         #[cfg(windows)]
         if cleanup_nrpt {
-            spawn_windows_nrpt_cleanup();
+            run_windows_nrpt_cleanup_sync();
         }
         #[cfg(not(windows))]
         let _ = cleanup_nrpt;
@@ -1844,9 +1929,6 @@ impl OpenConnectDesktopBackend {
             let Some(profile) = prof else {
                 return;
             };
-            if !profile.custom_dns.is_empty() {
-                return;
-            }
             let mut hostnames: Vec<String> = Vec::new();
             for raw in &profile.custom_include_routes {
                 if parse_valid_ipv4_cidr(raw).is_none()
@@ -1997,12 +2079,13 @@ impl OpenConnectDesktopBackend {
                             ),
                         );
 
-                        if !nrpt_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
+                        if !excluded_hosts.iter().any(|eh| eh.eq_ignore_ascii_case(&host))
+                            && !nrpt_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host))
+                        {
                             nrpt_hosts.push(host.clone());
                         }
                         // Intentionally do NOT register arbitrary server-returned CNAME targets
                         // in Windows NRPT rules (prevents VPN DNS CNAME hijacking of external domains).
-                        let _ = &excluded_hosts;
 
                         let mut routes_updated = false;
                         for ip in resp.ips {
@@ -2124,7 +2207,16 @@ impl OpenConnectDesktopBackend {
             }
 
             let ps_script = build_windows_nrpt_apply_script(&nrpt_hosts, &ctx.dns_servers);
-            let ps_out = Command::new(crate::models::windows_system32_exe(r"WindowsPowerShell\v1.0\powershell.exe"))
+            let ps_out = {
+                let _nrpt_guard = WINDOWS_NRPT_LOCK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !is_still_active(&backend) {
+                    return;
+                }
+                let out = Command::new(crate::models::windows_system32_exe(
+                    r"WindowsPowerShell\v1.0\powershell.exe",
+                ))
                 .args([
                     "-NoProfile",
                     "-NonInteractive",
@@ -2136,12 +2228,12 @@ impl OpenConnectDesktopBackend {
                 .creation_flags(CREATE_NO_WINDOW)
                 .stdin(Stdio::null())
                 .output();
-
-            // If user disconnected while PowerShell was applying NRPT, immediately clean it up.
-            if !is_still_active(&backend) {
-                spawn_windows_nrpt_cleanup();
-                return;
-            }
+                if !is_still_active(&backend) {
+                    run_windows_nrpt_cleanup_locked();
+                    return;
+                }
+                out
+            };
 
             match ps_out {
                 Ok(out) if out.status.success() => {
@@ -2223,6 +2315,38 @@ impl OpenConnectDesktopBackend {
                     profile.name
                 ),
             );
+            #[cfg(windows)]
+            if crate::models::windows_is_elevated() {
+                // Never execute user-configured hooks from %LOCALAPPDATA%\config.json under the
+                // elevated Administrator token (eliminates Medium->High integrity LPE).
+                match run_windows_deelevated_hook(
+                    &command,
+                    &[
+                        ("GPCLIENT_VPN_EVENT", event),
+                        ("GPCLIENT_VPN_PROFILE", profile.name.as_str()),
+                        ("GPCLIENT_VPN_SERVER", profile.server.as_str()),
+                        ("GPCLIENT_VPN_IP", assigned_ip.as_str()),
+                    ],
+                ) {
+                    Ok(exit_code) => {
+                        backend.emit_log(
+                            if exit_code == 0 { "INFO" } else { "WARN" },
+                            format!(
+                                "[GPClient Open] Automation hook ({event}) exited with code {exit_code}."
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        backend.emit_log(
+                            "WARN",
+                            format!(
+                                "[GPClient Open] Automation hook ({event}) blocked/failed safely: {err}"
+                            ),
+                        );
+                    }
+                }
+                return;
+            }
             #[cfg(windows)]
             let mut cmd = {
                 use std::os::windows::process::CommandExt;
@@ -2338,8 +2462,14 @@ impl OpenConnectDesktopBackend {
         });
     }
     fn fail_native_auth(&self, message: String) {
+        let expected_gen = CURRENT_NATIVE_GEN.with(|c| c.get());
         let (snap_opt, is_cancelled) = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(exp) = expected_gen
+                && rt.session_generation != exp
+            {
+                return;
+            }
             rt.native_auth_active = false;
             rt.native_sms_tx = None;
             rt.native_gw_tx = None;
@@ -2383,7 +2513,7 @@ impl OpenConnectDesktopBackend {
 
     fn try_auto_generate_totp(&self) -> Option<String> {
         let profile_id = {
-            let rt = self.runtime.lock().unwrap();
+            let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             let recently_sent = rt
                 .last_auto_totp_at
                 .map(|t| t.elapsed() < Duration::from_secs(25))
@@ -2398,7 +2528,10 @@ impl OpenConnectDesktopBackend {
         };
         let secret = zeroize::Zeroizing::new(self.storage.get_totp_secret(&profile_id)?);
         let code = crate::totp::generate_totp_now(&secret).ok()?;
-        self.runtime.lock().unwrap().last_auto_totp_at = Some(Instant::now());
+        self.runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_auto_totp_at = Some(Instant::now());
         self.emit_log(
             "INFO",
             "[GPClient Open] Auto-submitting RFC 6238 TOTP code.".to_string(),
@@ -2407,13 +2540,26 @@ impl OpenConnectDesktopBackend {
     }
 
     fn wait_for_native_sms(&self, prompt: &str) -> Option<String> {
+        let expected_gen = CURRENT_NATIVE_GEN.with(|c| c.get());
+        if let Some(exp) = expected_gen
+            && self
+                .runtime
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .session_generation
+                != exp
+        {
+            return None;
+        }
         if let Some(code) = self.try_auto_generate_totp() {
             return Some(code);
         }
         let (tx, rx) = mpsc::channel::<Option<String>>();
         let snap = {
-            let mut rt = self.runtime.lock().unwrap();
-            if rt.user_requested_disconnect {
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if rt.user_requested_disconnect
+                || expected_gen.is_some_and(|exp| rt.session_generation != exp)
+            {
                 return None;
             }
             rt.native_sms_tx = Some(tx);
@@ -2434,10 +2580,13 @@ impl OpenConnectDesktopBackend {
         gateways: &[GatewayOption],
         message: &str,
     ) -> Option<GatewayOption> {
+        let expected_gen = CURRENT_NATIVE_GEN.with(|c| c.get());
         let (tx, rx) = mpsc::channel::<Option<String>>();
         let snap = {
-            let mut rt = self.runtime.lock().unwrap();
-            if rt.user_requested_disconnect {
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if rt.user_requested_disconnect
+                || expected_gen.is_some_and(|exp| rt.session_generation != exp)
+            {
                 return None;
             }
             rt.native_gw_tx = Some(tx);
@@ -2461,10 +2610,13 @@ impl OpenConnectDesktopBackend {
         login_url: &str,
         expected_host: &str,
     ) -> Option<(Option<String>, String)> {
+        let expected_gen = CURRENT_NATIVE_GEN.with(|c| c.get());
         let (tx, rx) = mpsc::channel::<Option<(Option<String>, String)>>();
         let snap = {
-            let mut rt = self.runtime.lock().unwrap();
-            if rt.user_requested_disconnect {
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if rt.user_requested_disconnect
+                || expected_gen.is_some_and(|exp| rt.session_generation != exp)
+            {
                 return None;
             }
             rt.native_saml_tx = Some(tx);
@@ -2704,7 +2856,17 @@ impl OpenConnectDesktopBackend {
             None => Vec::new(),
         };
 
-        let script_override = self.maybe_prepare_custom_vpnc_script(&oc_path, portal_profile, settings);
+        let expected_gen = CURRENT_NATIVE_GEN.with(|c| c.get());
+        {
+            let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if rt.user_requested_disconnect
+                || expected_gen.is_some_and(|exp| rt.session_generation != exp)
+                || rt.process.as_ref().is_some_and(|p| p.is_running())
+            {
+                return Ok(());
+            }
+        }
+        let script_override = self.maybe_prepare_custom_vpnc_script(&oc_path, portal_profile, settings)?;
         let args = OpenConnectDesktopBackend::build_cookie_tunnel_args_with_script(
             &gateway.host,
             portal_profile,
@@ -2722,9 +2884,11 @@ impl OpenConnectDesktopBackend {
         };
 
         let session_gen = {
-            let mut rt = self.runtime.lock().unwrap();
-            if rt.user_requested_disconnect {
-                rt.native_auth_active = false;
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if rt.user_requested_disconnect
+                || expected_gen.is_some_and(|exp| rt.session_generation != exp)
+                || rt.process.as_ref().is_some_and(|p| p.is_running())
+            {
                 return Ok(());
             }
             rt.native_auth_active = false;
@@ -2744,6 +2908,7 @@ impl OpenConnectDesktopBackend {
             rt.last_connect_error = None;
             rt.session_generation = rt.session_generation.wrapping_add(1);
             let cur_gen = rt.session_generation;
+            NativeGenGuard::update(cur_gen);
             rt.pending_password.zeroize();
             rt.session_password.zeroize();
             rt.pending_cert_password.zeroize();
@@ -2808,11 +2973,37 @@ impl OpenConnectDesktopBackend {
             }
         };
 
-        self.runtime.lock().unwrap().process = Some(Arc::clone(&proc));
+        self.runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .process = Some(Arc::clone(&proc));
 
-        // Feed the gateway JNLP session cookie directly to openconnect's --cookie-on-stdin
+        // Feed the gateway JNLP session cookie to openconnect's --cookie-on-stdin, waiting
+        // gracefully if an interactive certificate approval or PKCS#12 passphrase prompt is active.
+        let cookie_backend = Arc::clone(self);
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(80));
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while Instant::now() < deadline {
+                let (same_gen, wait_prompt, disconnected) = {
+                    let rt = cookie_backend
+                        .runtime
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    (
+                        rt.session_generation == session_gen,
+                        rt.cert_prompt_active || rt.status.state == VpnState::WaitingForCertApproval,
+                        rt.user_requested_disconnect,
+                    )
+                };
+                if !same_gen || disconnected || !proc.is_running() {
+                    return;
+                }
+                if !wait_prompt {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(120));
+            }
             let _ = proc.send_line(&jnlp_cookie);
         });
 
@@ -2821,9 +3012,11 @@ impl OpenConnectDesktopBackend {
 
     fn run_native_gp_direct_saml_flow(
         self: &Arc<Self>,
+        auth_gen: u64,
         profile: VpnProfile,
         settings: AppSettings,
     ) {
+        let _gen_guard = NativeGenGuard::enter(auth_gen);
         let username = profile.username.trim().to_string();
         let identity = GpClientIdentity::from_settings(&settings);
         let pin_opt = {
@@ -2908,11 +3101,13 @@ impl OpenConnectDesktopBackend {
 
     fn run_native_gp_portal_flow(
         self: &Arc<Self>,
+        auth_gen: u64,
         portal_profile: VpnProfile,
         password: String,
         settings: AppSettings,
         force_portal_discovery: bool,
     ) {
+        let _gen_guard = NativeGenGuard::enter(auth_gen);
         let password = zeroize::Zeroizing::new(password);
         let username = portal_profile.username.trim().to_string();
         let skip_local_dns = !settings.proxy_url.trim().is_empty();
@@ -3656,6 +3851,7 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
         password: String,
         settings: &AppSettings,
     ) -> Result<(), String> {
+        let password = zeroize::Zeroizing::new(password);
         if password.is_empty() && profile.protocol != VpnProtocol::Gp {
             return Err("A password is required to connect.".to_string());
         }
@@ -3666,15 +3862,17 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
         if profile.protocol == VpnProtocol::Gp
             && (!profile.use_direct_gateway || password.is_empty())
         {
-            let snap = {
-                let mut rt = self.runtime.lock().unwrap();
+            let (auth_gen, snap) = {
+                let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                 if rt.native_auth_active
+                    || rt.status.state == VpnState::Disconnecting
                     || rt.process.as_ref().map(|p| p.is_running()).unwrap_or(false)
                 {
                     return Err("A VPN connection is already active.".to_string());
                 }
                 rt.native_auth_active = true;
                 rt.session_generation = rt.session_generation.wrapping_add(1);
+                let cur_gen = rt.session_generation;
                 rt.process = None;
                 rt.telemetry_running = false;
                 rt.native_sms_tx = None;
@@ -3693,26 +3891,41 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
                     active_server: profile.server.clone(),
                     ..VpnStatusSnapshot::default()
                 };
-                rt.status.clone()
+                (cur_gen, rt.status.clone())
             };
             self.emit_state(snap);
 
             let backend = Arc::clone(self);
             let portal_profile = profile.clone();
             let settings_clone = settings.clone();
+            let pw_owned = (*password).clone();
             if portal_profile.use_direct_gateway {
                 std::thread::spawn(move || {
-                    backend.run_native_gp_direct_saml_flow(portal_profile, settings_clone);
+                    backend.run_native_gp_direct_saml_flow(auth_gen, portal_profile, settings_clone);
                 });
             } else {
                 std::thread::spawn(move || {
-                    backend.run_native_gp_portal_flow(portal_profile, password, settings_clone, false);
+                    backend.run_native_gp_portal_flow(
+                        auth_gen,
+                        portal_profile,
+                        pw_owned,
+                        settings_clone,
+                        false,
+                    );
                 });
             }
             return Ok(());
         }
 
-        self.start_process_internal(profile, password, settings, false, false, None, None)
+        self.start_process_internal(
+            profile,
+            (*password).clone(),
+            settings,
+            false,
+            false,
+            None,
+            None,
+        )
     }
 
     fn submit_sms(&self, code: &str) -> Result<(), String> {
@@ -3757,7 +3970,10 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
             return Err("SAML session cookie cannot be empty.".to_string());
         }
         let (tx_opt, snap) = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if rt.status.state != VpnState::WaitingForSaml || rt.native_saml_tx.is_none() {
+                return Err("No pending SAML / SSO login challenge.".to_string());
+            }
             rt.status.state = VpnState::Connecting;
             rt.status.message = "Verifying SAML session...".to_string();
             rt.status.pending_saml_url = None;
@@ -3977,7 +4193,7 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
 
         #[cfg(windows)]
         if cleanup_nrpt {
-            spawn_windows_nrpt_cleanup();
+            run_windows_nrpt_cleanup_sync();
         }
         #[cfg(not(windows))]
         let _ = cleanup_nrpt;
@@ -4057,7 +4273,7 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
                 }
                 #[cfg(windows)]
                 if fallback_nrpt {
-                    spawn_windows_nrpt_cleanup();
+                    run_windows_nrpt_cleanup_sync();
                 }
                 #[cfg(not(windows))]
                 let _ = fallback_nrpt;
@@ -4283,44 +4499,26 @@ pub fn is_safe_file_arg(raw: &str) -> bool {
 }
 
 /// Validates a custom OpenConnect `--csd-wrapper` HIP script path before execution.
-/// When running elevated on Windows, strictly requires an admin-protected path (prevents
-/// Medium->High LPE via user-writable scripts); on Unix rejects relative or world-writable paths.
+/// When running elevated on Windows, strictly requires a local fixed admin-protected path;
+/// on Unix canonicalizes symlinks and rejects world-writable (or non-root when euid==0) paths.
 fn is_trusted_csd_wrapper(raw: &str) -> bool {
     if !is_safe_file_arg(raw) {
         return false;
     }
     let p = Path::new(raw.trim());
-    if !p.is_file() {
-        return false;
-    }
     #[cfg(windows)]
     {
-        if crate::models::windows_is_elevated() {
-            return crate::models::windows_is_admin_protected_path(p);
+        if crate::models::windows_is_elevated()
+            && (!crate::models::is_windows_local_fixed_path(p)
+                || !crate::models::windows_is_admin_protected_path(p))
+        {
+            return false;
         }
-        true
+        p.is_file()
     }
     #[cfg(not(windows))]
     {
-        use std::os::unix::fs::MetadataExt;
-        if !p.is_absolute() {
-            return false;
-        }
-        let Ok(meta) = std::fs::metadata(p) else {
-            return false;
-        };
-        if !meta.is_file() || (meta.mode() & 0o002) != 0 {
-            return false;
-        }
-        if let Some(parent) = p.parent() {
-            let Ok(pm) = std::fs::metadata(parent) else {
-                return false;
-            };
-            if (pm.mode() & 0o002) != 0 {
-                return false;
-            }
-        }
-        true
+        crate::models::unix_is_trusted_exec_path(p)
     }
 }
 
@@ -4349,26 +4547,15 @@ fn resolve_verified_openconnect_path(configured_raw: &str) -> Result<String, Str
             return Ok(verified.to_string_lossy().to_string());
         }
     }
-    if !configured.is_empty()
-        && crate::models::is_valid_openconnect_filename(configured)
-        && Path::new(configured).is_file()
-    {
+    if !configured.is_empty() && crate::models::is_valid_openconnect_filename(configured) {
+        let p = Path::new(configured);
         #[cfg(windows)]
-        let path_trusted = !crate::models::windows_is_elevated()
-            || crate::models::windows_is_admin_protected_path(Path::new(configured));
+        let path_trusted = (!crate::models::windows_is_elevated()
+            || (crate::models::is_windows_local_fixed_path(p)
+                && crate::models::windows_is_admin_protected_path(p)))
+            && p.is_file();
         #[cfg(not(windows))]
-        let path_trusted = {
-            use std::os::unix::fs::MetadataExt;
-            let p = Path::new(configured);
-            p.is_absolute()
-                && std::fs::metadata(p)
-                    .map(|m| m.is_file() && (m.mode() & 0o002) == 0)
-                    .unwrap_or(false)
-                && p.parent()
-                    .and_then(|par| std::fs::metadata(par).ok())
-                    .map(|pm| (pm.mode() & 0o002) == 0)
-                    .unwrap_or(false)
-        };
+        let path_trusted = crate::models::unix_is_trusted_exec_path(p);
         if path_trusted {
             return Ok(configured.to_string());
         }
@@ -4518,7 +4705,7 @@ fn resolve_default_vpnc_script(openconnect_path: &str) -> Option<String> {
             "/usr/local/etc/vpnc/vpnc-script",
             "/etc/vpnc/vpnc-script",
         ] {
-            if Path::new(c).exists() {
+            if crate::models::unix_is_trusted_exec_path(Path::new(c)) {
                 return Some(c.to_string());
             }
         }
@@ -4532,7 +4719,7 @@ fn resolve_default_vpnc_script(openconnect_path: &str) -> Option<String> {
             "/etc/vpnc/vpnc-script",
             "/usr/libexec/vpnc-script",
         ] {
-            if Path::new(c).exists() {
+            if crate::models::unix_is_trusted_exec_path(Path::new(c)) {
                 return Some(c.to_string());
             }
         }
@@ -4541,26 +4728,189 @@ fn resolve_default_vpnc_script(openconnect_path: &str) -> Option<String> {
 }
 
 #[cfg(windows)]
+fn run_windows_nrpt_cleanup_locked() {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = Command::new(crate::models::windows_system32_exe(
+        r"WindowsPowerShell\v1.0\powershell.exe",
+    ))
+    .args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        "Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq 'GPClientOpen' } | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue; Clear-DnsClientCache -ErrorAction SilentlyContinue",
+    ])
+    .creation_flags(CREATE_NO_WINDOW)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .status();
+}
+
+#[cfg(windows)]
+fn run_windows_nrpt_cleanup_sync() {
+    let _guard = WINDOWS_NRPT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    run_windows_nrpt_cleanup_locked();
+}
+
+#[cfg(windows)]
 fn spawn_windows_nrpt_cleanup() {
-    std::thread::spawn(|| {
-        use std::os::windows::process::CommandExt;
-        use std::process::{Command, Stdio};
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = Command::new(crate::models::windows_system32_exe(r"WindowsPowerShell\v1.0\powershell.exe"))
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                "Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq 'GPClientOpen' } | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue; Clear-DnsClientCache -ErrorAction SilentlyContinue",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    });
+    std::thread::spawn(run_windows_nrpt_cleanup_sync);
+}
+
+#[cfg(windows)]
+pub fn cleanup_stale_windows_nrpt_rules_async() {
+    spawn_windows_nrpt_cleanup();
+}
+
+/// Runs a user-configured Windows automation hook strictly under the non-elevated interactive
+/// desktop Shell token (`CreateProcessWithTokenW`), failing closed if de-elevation is unavailable.
+#[cfg(windows)]
+fn run_windows_deelevated_hook(command: &str, extra_env: &[(&str, &str)]) -> Result<i32, String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+    use windows_sys::Win32::Security::{
+        DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TokenElevation, TokenPrimary,
+        TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+        TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessWithTokenW, GetExitCodeProcess, OpenProcess, OpenProcessToken,
+        TerminateProcess, WaitForSingleObject, PROCESS_INFORMATION,
+        PROCESS_QUERY_LIMITED_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetShellWindow, GetWindowThreadProcessId, SW_HIDE,
+    };
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+
+    if command.contains('\0') {
+        return Err("Hook command contains invalid NUL byte.".to_string());
+    }
+
+    unsafe {
+        let hwnd = GetShellWindow();
+        if hwnd.is_null() {
+            return Err("Interactive non-elevated Shell window not available; refusing to run hook as Administrator.".to_string());
+        }
+        let mut shell_pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut shell_pid);
+        if shell_pid == 0 {
+            return Err("Could not identify desktop Shell process; refusing elevated hook.".to_string());
+        }
+        let shell_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, shell_pid);
+        if shell_proc.is_null() || shell_proc == INVALID_HANDLE_VALUE {
+            return Err("Could not open Shell process for hook de-elevation.".to_string());
+        }
+        let mut shell_tok: HANDLE = null_mut();
+        let ok_open = OpenProcessToken(shell_proc, TOKEN_DUPLICATE | TOKEN_QUERY, &mut shell_tok);
+        CloseHandle(shell_proc);
+        if ok_open == 0 || shell_tok.is_null() {
+            return Err("Could not obtain Shell token for hook de-elevation.".to_string());
+        }
+        let mut primary_tok: HANDLE = null_mut();
+        let ok_dup = DuplicateTokenEx(
+            shell_tok,
+            TOKEN_QUERY
+                | TOKEN_DUPLICATE
+                | TOKEN_ASSIGN_PRIMARY
+                | TOKEN_ADJUST_DEFAULT
+                | TOKEN_ADJUST_SESSIONID,
+            null(),
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut primary_tok,
+        );
+        CloseHandle(shell_tok);
+        if ok_dup == 0 || primary_tok.is_null() {
+            return Err("Could not duplicate non-elevated Shell token.".to_string());
+        }
+
+        // Verify the duplicated token is genuinely non-elevated before launching the user hook.
+        let mut elev = TOKEN_ELEVATION { TokenIsElevated: 1 };
+        let mut ret_len: u32 = 0;
+        let ok_info = GetTokenInformation(
+            primary_tok,
+            TokenElevation,
+            (&mut elev as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        );
+        if ok_info == 0 || elev.TokenIsElevated != 0 {
+            CloseHandle(primary_tok);
+            return Err("Desktop Shell token is elevated; refusing to run hook as Administrator.".to_string());
+        }
+
+        let cmd_exe = crate::models::windows_system32_exe("cmd.exe");
+        let exe_wide: Vec<u16> = cmd_exe
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let full_cmd = format!("\"{}\" /C {command}", cmd_exe.display());
+        let mut cmd_wide: Vec<u16> = OsStr::new(&full_cmd)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        // Build clean Unicode env block with hook metadata (excluding any proxy secrets).
+        let mut env_entries: Vec<(String, String)> = std::env::vars()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("https_proxy") && !k.eq_ignore_ascii_case("http_proxy"))
+            .collect();
+        for &(k, v) in extra_env {
+            env_entries.retain(|(ek, _)| !ek.eq_ignore_ascii_case(k));
+            env_entries.push((k.to_string(), v.to_string()));
+        }
+        env_entries.sort_by_key(|a| a.0.to_ascii_uppercase());
+        let mut env_block: Vec<u16> = Vec::new();
+        for (k, v) in env_entries {
+            env_block.extend(OsStr::new(&format!("{k}={v}")).encode_wide());
+            env_block.push(0);
+        }
+        env_block.push(0);
+
+        let mut si: STARTUPINFOW = std::mem::zeroed();
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE as u16;
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+
+        let created = CreateProcessWithTokenW(
+            primary_tok,
+            0,
+            exe_wide.as_ptr(),
+            cmd_wide.as_mut_ptr(),
+            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            env_block.as_ptr().cast(),
+            null(),
+            &si,
+            &mut pi,
+        );
+        CloseHandle(primary_tok);
+        if created == 0 {
+            return Err("CreateProcessWithTokenW failed while starting de-elevated hook.".to_string());
+        }
+        CloseHandle(pi.hThread);
+        let wait_rc = WaitForSingleObject(pi.hProcess, 30_000);
+        let res = if wait_rc == WAIT_OBJECT_0 {
+            let mut code: u32 = 0;
+            GetExitCodeProcess(pi.hProcess, &mut code);
+            Ok(code as i32)
+        } else {
+            TerminateProcess(pi.hProcess, 1);
+            Err("Automation hook timed out after 30s and was terminated.".to_string())
+        };
+        CloseHandle(pi.hProcess);
+        res
+    }
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -5030,18 +5380,26 @@ var __gpSysRoot = \"{sys_root_js}\";\r\n\
 var __gpCscript = __gpSysRoot + \"\\\\System32\\\\cscript.exe\";\r\n\
 var __gpPowershell = __gpSysRoot + \"\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe\";\r\n\
 var __gpIpconfig = __gpSysRoot + \"\\\\System32\\\\ipconfig.exe\";\r\n\
-function __gpRunCmd(cmd) {{\r\n\
-    var comspec = __gpSysRoot + \"\\\\System32\\\\cmd.exe\";\r\n\
-    var ex = __gpWs.Exec('\"' + comspec + '\" /C \"' + cmd + '\" 2>&1');\r\n\
+__gpEnv(\"https_proxy\") = \"\";\r\n\
+__gpEnv(\"HTTPS_PROXY\") = \"\";\r\n\
+function __gpRunDirect(cmdLine) {{\r\n\
+    var ex = __gpWs.Exec(cmdLine);\r\n\
     ex.StdIn.Close();\r\n\
-    var out = ex.StdOut.ReadAll();\r\n\
-    while (ex.Status === 0) {{ WScript.Sleep(20); }}\r\n\
+    var out = \"\";\r\n\
+    while (ex.Status === 0) {{\r\n\
+        if (!ex.StdOut.AtEndOfStream) {{ out += ex.StdOut.ReadAll(); }}\r\n\
+        if (!ex.StdErr.AtEndOfStream) {{ out += ex.StdErr.ReadAll(); }}\r\n\
+        WScript.Sleep(20);\r\n\
+    }}\r\n\
+    if (!ex.StdOut.AtEndOfStream) {{ out += ex.StdOut.ReadAll(); }}\r\n\
+    if (!ex.StdErr.AtEndOfStream) {{ out += ex.StdErr.ReadAll(); }}\r\n\
     return {{ code: ex.ExitCode, out: out }};\r\n\
 }}\r\n\
 function __gpCleanupNrpt() {{\r\n\
-    __gpRunCmd('\"' + __gpPowershell + '\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object {{ $_.Comment -eq \\'GPClientOpen\\' }} | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue; Clear-DnsClientCache -ErrorAction SilentlyContinue\"');\r\n\
+    __gpRunDirect('\"' + __gpPowershell + '\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object {{ $_.Comment -eq \\'GPClientOpen\\' }} | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue; Clear-DnsClientCache -ErrorAction SilentlyContinue\"');\r\n\
 }}\r\n\
 var __gpOrigDnsList = __gpParseIpv4List(__gpOrigDns);\r\n\
+var __gpEffDnsList = __gpCustomDns.length > 0 ? __gpCustomDns : __gpOrigDnsList;\r\n\
 if (__gpHasCustomInc) {{\r\n\
     var __gpFinalInc = [];\r\n\
     var __gpIncSeen = {{}};\r\n\
@@ -5053,12 +5411,12 @@ if (__gpHasCustomInc) {{\r\n\
             __gpFinalInc.push(row);\r\n\
         }}\r\n\
     }}\r\n\
-    if (__gpCustomDns.length === 0 && __gpIncHosts.length > 0 && __gpOrigDnsList.length > 0) {{\r\n\
-        for (var di = 0; di < __gpOrigDnsList.length; di++) {{\r\n\
-            var dKey = __gpOrigDnsList[di] + \"/32\";\r\n\
+    if (__gpIncHosts.length > 0 && __gpEffDnsList.length > 0) {{\r\n\
+        for (var di = 0; di < __gpEffDnsList.length; di++) {{\r\n\
+            var dKey = __gpEffDnsList[di] + \"/32\";\r\n\
             if (!__gpIncSeen[dKey]) {{\r\n\
                 __gpIncSeen[dKey] = true;\r\n\
-                __gpFinalInc.push([__gpOrigDnsList[di], \"255.255.255.255\", \"32\"]);\r\n\
+                __gpFinalInc.push([__gpEffDnsList[di], \"255.255.255.255\", \"32\"]);\r\n\
             }}\r\n\
         }}\r\n\
     }}\r\n\
@@ -5100,20 +5458,20 @@ if (__gpHasCustomInc) {{\r\n\
     }}\r\n\
     __gpEnv(\"CISCO_SPLIT_EXC\") = String(__gpExcIdx);\r\n\
 }}\r\n\
-var __gpRunRes = __gpRunCmd('\"' + __gpCscript + '\" //nologo \"' + __gpBaseScript + '\"');\r\n\
+var __gpRunRes = __gpRunDirect('\"' + __gpCscript + '\" //nologo \"' + __gpBaseScript + '\"');\r\n\
 if (__gpRunRes.out) {{ WScript.StdOut.Write(__gpRunRes.out); }}\r\n\
 var __gpExitCode = __gpRunRes.code;\r\n\
-if (__gpReason === \"connect\" && __gpExitCode === 0 && __gpHasCustomInc && __gpCustomDns.length === 0 && __gpIncHosts.length > 0 && __gpOrigDnsList.length > 0) {{\r\n\
-    WScript.Echo(\"[GPClient Open] Split-DNS context: tun=\" + __gpTrim(__gpEnv(\"TUNIDX\")) + \" ip=\" + __gpTrim(__gpEnv(\"INTERNAL_IP4_ADDRESS\")) + \" dns=\" + __gpOrigDnsList.join(\",\") + (__gpNonce ? \" nonce=\" + __gpNonce : \"\"));\r\n\
-}} else if (__gpReason === \"disconnect\" && __gpHasCustomInc && __gpCustomDns.length === 0 && __gpIncHosts.length > 0) {{\r\n\
+if (__gpReason === \"connect\" && __gpExitCode === 0 && __gpHasCustomInc && __gpIncHosts.length > 0 && __gpEffDnsList.length > 0) {{\r\n\
+    WScript.Echo(\"[GPClient Open] Split-DNS context: tun=\" + __gpTrim(__gpEnv(\"TUNIDX\")) + \" ip=\" + __gpTrim(__gpEnv(\"INTERNAL_IP4_ADDRESS\")) + \" dns=\" + __gpEffDnsList.join(\",\") + (__gpNonce ? \" nonce=\" + __gpNonce : \"\"));\r\n\
+}} else if (__gpReason === \"disconnect\" && __gpHasCustomInc && __gpIncHosts.length > 0) {{\r\n\
     __gpCleanupNrpt();\r\n\
-    __gpRunCmd('\"' + __gpIpconfig + '\" /flushdns');\r\n\
+    __gpRunDirect('\"' + __gpIpconfig + '\" /flushdns');\r\n\
 }}\r\n\
 WScript.Quit(__gpExitCode);\r\n"
         );
         Some(script)
     } else {
-        let mut s = String::from("#!/bin/sh\n");
+        let mut s = String::from("#!/bin/sh\nunset https_proxy HTTPS_PROXY\n");
         if has_custom_inc {
             s.push_str(&format!("export CISCO_SPLIT_INC={}\n", inc.len()));
             for (i, (ip, prefix, mask)) in inc.iter().enumerate() {
@@ -5216,7 +5574,9 @@ pub fn apply_openconnect_inspector_line(status: &mut VpnStatusSnapshot, line: &s
         let list = &trimmed[idx + "DNS servers:".len()..];
         let parsed: Vec<String> = list
             .split_whitespace()
-            .filter(|tok| tok.parse::<Ipv4Addr>().is_ok() || tok.contains(':'))
+            .filter(|tok| {
+                tok.parse::<Ipv4Addr>().is_ok() || tok.parse::<std::net::Ipv6Addr>().is_ok()
+            })
             .map(|s| s.to_string())
             .collect();
         if !parsed.is_empty() && status.dns_servers != parsed {
@@ -5468,23 +5828,51 @@ fn read_desktop_vpn_counters(assigned_ip: &str) -> Option<(u64, u64)> {
 
     #[cfg(target_os = "linux")]
     {
-        let _ = assigned_ip;
-        let entries = std::fs::read_dir("/sys/class/net").ok()?;
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("tun") || name.starts_with("gpd") {
-                let rx = std::fs::read_to_string(entry.path().join("statistics/rx_bytes"))
-                    .ok()?
-                    .trim()
-                    .parse::<u64>()
-                    .ok()?;
-                let tx = std::fs::read_to_string(entry.path().join("statistics/tx_bytes"))
-                    .ok()?
-                    .trim()
-                    .parse::<u64>()
-                    .ok()?;
-                return Some((rx, tx));
+        // Match the exact TUN/GPD interface holding `assigned_ip` first so Docker/WireGuard/OpenVPN
+        // interfaces do not corrupt VPN traffic telemetry.
+        let mut matched_iface: Option<String> = None;
+        if !assigned_ip.is_empty()
+            && let Some(ip_bin) = crate::desktop_os::resolve_trusted_linux_bin("ip")
+            && let Ok(out) = std::process::Command::new(ip_bin)
+                .args(["-4", "-o", "addr", "show"])
+                .output()
+        {
+            let needle = format!(" {assigned_ip}/");
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if line.contains(&needle) {
+                    let cols: Vec<&str> = line.split_whitespace().collect();
+                    if cols.len() >= 2 {
+                        matched_iface = Some(cols[1].to_string());
+                        break;
+                    }
+                }
             }
+        }
+        let read_iface = |name: &str| -> Option<(u64, u64)> {
+            let base = std::path::Path::new("/sys/class/net").join(name);
+            let rx = std::fs::read_to_string(base.join("statistics/rx_bytes"))
+                .ok()?
+                .trim()
+                .parse::<u64>()
+                .ok()?;
+            let tx = std::fs::read_to_string(base.join("statistics/tx_bytes"))
+                .ok()?
+                .trim()
+                .parse::<u64>()
+                .ok()?;
+            Some((rx, tx))
+        };
+        if let Some(ref iface) = matched_iface {
+            return read_iface(iface);
+        }
+        let entries = std::fs::read_dir("/sys/class/net").ok()?;
+        let tuns: Vec<String> = entries
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with("tun") || n.starts_with("gpd"))
+            .collect();
+        if tuns.len() == 1 {
+            return read_iface(&tuns[0]);
         }
         None
     }

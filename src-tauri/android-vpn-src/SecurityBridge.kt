@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.KeyguardManager
 import android.content.Context
 import android.os.Build
+import android.os.Looper
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -18,6 +19,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -36,6 +38,8 @@ object SecurityBridge {
 
     @Volatile
     private var activityRef: WeakReference<Activity>? = null
+
+    private val biometricLock = ReentrantLock()
 
     fun attachActivity(activity: Activity) {
         activityRef = WeakReference(activity)
@@ -145,56 +149,68 @@ object SecurityBridge {
 
     @JvmStatic
     fun authenticateBiometric(title: String, subtitle: String): Boolean {
-        val act = activityRef?.get() as? FragmentActivity ?: return false
-        if (act.isFinishing || act.isDestroyed) return false
-
-        val latch = CountDownLatch(1)
-        val granted = AtomicBoolean(false)
-        val promptRef = AtomicReference<BiometricPrompt?>(null)
-
-        act.runOnUiThread {
-            try {
-                val executor = ContextCompat.getMainExecutor(act)
-                val callback = object : BiometricPrompt.AuthenticationCallback() {
-                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                        granted.set(true)
-                        latch.countDown()
-                    }
-
-                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                        granted.set(false)
-                        latch.countDown()
-                    }
-                }
-                val prompt = BiometricPrompt(act, executor, callback)
-                promptRef.set(prompt)
-                val infoBuilder = BiometricPrompt.PromptInfo.Builder()
-                    .setTitle(title.ifBlank { "GPClient Open" })
-                    .setSubtitle(subtitle)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    infoBuilder.setAllowedAuthenticators(strongAuthenticators())
-                } else {
-                    @Suppress("DEPRECATION")
-                    infoBuilder.setDeviceCredentialAllowed(true)
-                }
-                prompt.authenticate(infoBuilder.build())
-            } catch (e: Throwable) {
-                Log.e(TAG, "BiometricPrompt failed", e)
-                granted.set(false)
-                latch.countDown()
-            }
-        }
-
-        val completed = latch.await(60, TimeUnit.SECONDS)
-        if (!completed) {
-            act.runOnUiThread {
-                try {
-                    promptRef.get()?.cancelAuthentication()
-                } catch (_: Throwable) {
-                }
-            }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            Log.e(TAG, "Refusing to block main UI thread in authenticateBiometric")
             return false
         }
-        return granted.get()
+        if (!biometricLock.tryLock()) {
+            Log.w(TAG, "Rejected overlapping BiometricPrompt request")
+            return false
+        }
+        try {
+            val act = activityRef?.get() as? FragmentActivity ?: return false
+            if (act.isFinishing || act.isDestroyed) return false
+
+            val latch = CountDownLatch(1)
+            val granted = AtomicBoolean(false)
+            val promptRef = AtomicReference<BiometricPrompt?>(null)
+
+            act.runOnUiThread {
+                try {
+                    val executor = ContextCompat.getMainExecutor(act)
+                    val callback = object : BiometricPrompt.AuthenticationCallback() {
+                        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                            granted.set(true)
+                            latch.countDown()
+                        }
+
+                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                            granted.set(false)
+                            latch.countDown()
+                        }
+                    }
+                    val prompt = BiometricPrompt(act, executor, callback)
+                    promptRef.set(prompt)
+                    val infoBuilder = BiometricPrompt.PromptInfo.Builder()
+                        .setTitle(title.ifBlank { "GPClient Open" })
+                        .setSubtitle(subtitle)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        infoBuilder.setAllowedAuthenticators(strongAuthenticators())
+                    } else {
+                        @Suppress("DEPRECATION")
+                        infoBuilder.setDeviceCredentialAllowed(true)
+                    }
+                    prompt.authenticate(infoBuilder.build())
+                } catch (e: Throwable) {
+                    Log.e(TAG, "BiometricPrompt failed", e)
+                    granted.set(false)
+                    latch.countDown()
+                }
+            }
+
+            val completed = latch.await(60, TimeUnit.SECONDS)
+            if (!completed) {
+                act.runOnUiThread {
+                    try {
+                        promptRef.get()?.cancelAuthentication()
+                    } catch (_: Throwable) {
+                    }
+                }
+                return false
+            }
+            return granted.get()
+        } finally {
+            biometricLock.unlock()
+        }
     }
 }

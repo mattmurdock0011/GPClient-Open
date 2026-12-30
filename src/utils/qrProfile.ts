@@ -272,20 +272,26 @@ export function parseProfileFromQrUri(rawInput: string): ParsedQrProfile {
     data.p && VALID_PROTOCOLS.includes(data.p) ? data.p : "gp";
 
   let encryptedPassword: EncryptedPasswordBlob | null = null;
-  if (
-    data.enc &&
-    typeof data.enc === "object" &&
-    typeof data.enc.s === "string" &&
-    typeof data.enc.iv === "string" &&
-    typeof data.enc.ct === "string"
-  ) {
+  if (data.enc !== undefined && data.enc !== null) {
     if (
-      data.v === 2 &&
-      (typeof data.enc.it !== "number" ||
+      typeof data.enc !== "object" ||
+      Array.isArray(data.enc) ||
+      typeof data.enc.s !== "string" ||
+      typeof data.enc.iv !== "string" ||
+      typeof data.enc.ct !== "string"
+    ) {
+      throw new Error("INVALID_QR");
+    }
+    if (data.enc.it !== undefined) {
+      if (
+        typeof data.enc.it !== "number" ||
         !Number.isSafeInteger(data.enc.it) ||
         data.enc.it < 50_000 ||
-        data.enc.it > 1_000_000)
-    ) {
+        data.enc.it > 1_000_000
+      ) {
+        throw new Error("INVALID_QR");
+      }
+    } else if (data.v === 2) {
       throw new Error("INVALID_QR");
     }
     encryptedPassword = {

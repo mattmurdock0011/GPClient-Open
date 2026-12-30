@@ -13,11 +13,11 @@ node scripts/sync-android-project.mjs
 npx tauri android build --apk --aab --target aarch64 --target armv7
 ```
 
-- **Google Play Upload Bundle:** `dist-android/GPClient-Open_<ver>_android-arm.aab`
-- **Direct Sideload / GitHub Release APK:** `dist-android/GPClient-Open_<ver>_android-arm.apk`
+- **Google Play Upload Bundle:** `src-tauri/gen/android/app/build/outputs/bundle/universalRelease/app-universal-release.aab`
+- **Direct Sideload / GitHub Release APK:** `src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk`
 - **Verify Signature Before Upload:**
   ```bash
-  apksigner verify --verbose --print-certs dist-android/GPClient-Open_<ver>_android-arm.apk
+  apksigner verify --verbose --print-certs src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk
   ```
 - **Target API Compliance:** `compileSdk = 36`, `targetSdk = 35`, `minSdk = 26` (Android 8.0+), Java 17 bytecode, R8 shrinking enabled (`isMinifyEnabled` / `optimization.enable = true`).
 
@@ -69,7 +69,7 @@ Under **App content → Foreground service permissions**:
 - **Full Description Highlights:**
   - Root gerektirmeyen 7 kurumsal VPN protokolü: Palo Alto GlobalProtect (tek SMS, SAML/SSO, HIP, UDP ESP + GPST TLS), Cisco AnyConnect, Fortinet FortiGate, Ivanti/Pulse, Juniper NC, F5 BIG-IP APM ve Array Networks
   - Yerleşik RFC 6238 TOTP kimlik doğrulayıcı + QR tarayıcı, donanım destekli `AndroidKeyStore` AES-256-GCM şifre kasası, `FLAG_SECURE` ve biyometrik kilit
-  - Uygulama bazlı bölünmüş tünel, özel rota/DNS, Yerel LAN erişimi, kurumsal proxy (`--proxy`), Kill Switch ve Always-On VPN uyumluluğu
+  - Uygulama bazlı bölünmüş tünel, özel rota/DNS, Yerel LAN erişimi, kurumsal proxy (`--proxy`) ve aktif oturum Kill Switch (IPv6 sızıntı koruması)
   - PC ↔ Telefon PIN şifreli QR profil aktarımı ve `.gpclient` çoklu profil yedeği
   - Reklamsız, telemetrisiz, %100 açık kaynak (GPL-3.0)
 
@@ -80,7 +80,7 @@ Under **App content → Foreground service permissions**:
 - **Full Description Highlights:**
   - Native rootless support for all 7 corporate protocols: Palo Alto GlobalProtect (single-SMS, SAML/SSO, HIP, UDP ESP + GPST TLS), Cisco AnyConnect, Fortinet FortiGate, Ivanti/Pulse, Juniper NC, F5 BIG-IP APM, and Array Networks
   - Built-in RFC 6238 TOTP authenticator + QR scanner, hardware-backed `AndroidKeyStore` AES-256-GCM vault, `FLAG_SECURE` screen protection, and biometric lock
-  - Per-app split tunneling, custom CIDR/hostname routes & DNS, Allow Local LAN, corporate HTTP/SOCKS5 proxy, Kill Switch, and Always-On VPN compatibility
+  - Per-app split tunneling, custom CIDR/hostname routes & DNS, Allow Local LAN, corporate HTTP/SOCKS5 proxy, and active-session Kill Switch (IPv6 leak shield)
   - Encrypted QR profile transfer (8-digit PIN) and multi-profile `.gpclient` vault backups
   - Zero ads, zero telemetry, 100% open source (GPL-3.0)
 
@@ -89,8 +89,7 @@ Under **App content → Foreground service permissions**:
 ## 4. Release QA Checklist
 
 - [ ] `npm run build` passes with 0 TypeScript/Vite errors and no chunk > 500 kB warnings.
-- [ ] `node detect.js src --platform universal --json` returns 0 findings.
-- [ ] `cd src-tauri && cargo check --all-targets && cargo test --lib` passes with 0 warnings and all tests green.
+- [ ] `cd src-tauri && cargo clippy --all-targets -- -D warnings && cargo test --lib` passes with 0 warnings and all tests green.
 - [ ] `node scripts/sync-android-project.mjs` synced and `npx tauri android build --apk --aab --target aarch64 --target armv7` passes with 0 warnings.
 - [ ] `apksigner verify --print-certs` confirms valid release signature on APK/AAB.
 - [ ] Secret & personal data leak scan returns `0` matches across tracked files.

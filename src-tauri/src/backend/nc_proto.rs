@@ -148,9 +148,10 @@ pub fn parse_oncp_kmp_config(payload: &[u8]) -> NcTunnelConfig {
     };
 
     for &start in start_offsets {
-        if !cfg.ip_address.is_empty() {
-            break;
-        }
+        let mut candidate = NcTunnelConfig {
+            mtu: 1380,
+            ..Default::default()
+        };
         let mut pos = start;
         while pos + 4 <= payload.len() {
             let group = payload[pos];
@@ -169,33 +170,39 @@ pub fn parse_oncp_kmp_config(payload: &[u8]) -> NcTunnelConfig {
             match (group, attr) {
                 (ONCP_KMP_GROUP_IPV4, ONCP_ATTR_IP_ADDR) if len == 4 => {
                     let ip = Ipv4Addr::new(val[0], val[1], val[2], val[3]);
-                    if ip != Ipv4Addr::UNSPECIFIED {
-                        cfg.ip_address = ip.to_string();
+                    if crate::backend::gp_auth::is_usable_tunnel_ipv4(ip) {
+                        candidate.ip_address = ip.to_string();
                     }
                 }
                 (ONCP_KMP_GROUP_IPV4, ONCP_ATTR_NETMASK) if len == 4 => {
-                    cfg.netmask = Ipv4Addr::new(val[0], val[1], val[2], val[3]).to_string();
+                    candidate.netmask = Ipv4Addr::new(val[0], val[1], val[2], val[3]).to_string();
                 }
                 (ONCP_KMP_GROUP_IPV4, ONCP_ATTR_DNS) if len == 4 => {
                     let ip = Ipv4Addr::new(val[0], val[1], val[2], val[3]);
-                    if ip != Ipv4Addr::UNSPECIFIED {
+                    if crate::backend::gp_auth::is_usable_tunnel_ipv4(ip)
+                        && candidate.dns_servers.len() < 8
+                    {
                         let s = ip.to_string();
-                        if !cfg.dns_servers.contains(&s) {
-                            cfg.dns_servers.push(s);
+                        if !candidate.dns_servers.contains(&s) {
+                            candidate.dns_servers.push(s);
                         }
                     }
                 }
                 (ONCP_KMP_GROUP_IPV4 | ONCP_KMP_GROUP_ROUTES, ONCP_ATTR_INCLUDE_ROUTE) if len == 8 => {
-                    if let Some(cidr) = bytes_to_cidr(val)
-                        && !cfg.include_routes.contains(&cidr) {
-                            cfg.include_routes.push(cidr);
-                        }
+                    if candidate.include_routes.len() < 512
+                        && let Some(cidr) = bytes_to_cidr(val)
+                        && !candidate.include_routes.contains(&cidr)
+                    {
+                        candidate.include_routes.push(cidr);
+                    }
                 }
                 (ONCP_KMP_GROUP_IPV4 | ONCP_KMP_GROUP_ROUTES, ONCP_ATTR_EXCLUDE_ROUTE) if len == 8 => {
-                    if let Some(cidr) = bytes_to_cidr(val)
-                        && !cfg.exclude_routes.contains(&cidr) {
-                            cfg.exclude_routes.push(cidr);
-                        }
+                    if candidate.exclude_routes.len() < 512
+                        && let Some(cidr) = bytes_to_cidr(val)
+                        && !candidate.exclude_routes.contains(&cidr)
+                    {
+                        candidate.exclude_routes.push(cidr);
+                    }
                 }
                 (ONCP_KMP_GROUP_IPV4, ONCP_ATTR_MTU) if len == 2 || len == 4 => {
                     let m = if len == 2 {
@@ -204,11 +211,15 @@ pub fn parse_oncp_kmp_config(payload: &[u8]) -> NcTunnelConfig {
                         u32::from_be_bytes([val[0], val[1], val[2], val[3]])
                     };
                     if (576..=1500).contains(&m) {
-                        cfg.mtu = m;
+                        candidate.mtu = m;
                     }
                 }
                 _ => {}
             }
+        }
+        if !candidate.ip_address.is_empty() {
+            cfg = candidate;
+            break;
         }
     }
 
@@ -227,8 +238,10 @@ pub fn parse_oncp_kmp_config(payload: &[u8]) -> NcTunnelConfig {
             }
             match key.as_str() {
                 "ip" | "ipaddr" | "client_ip" => {
-                    if val.parse::<Ipv4Addr>().is_ok() {
-                        cfg.ip_address = val.to_string();
+                    if let Ok(ip) = val.parse::<Ipv4Addr>()
+                        && crate::backend::gp_auth::is_usable_tunnel_ipv4(ip)
+                    {
+                        cfg.ip_address = ip.to_string();
                     }
                 }
                 "netmask" => {
@@ -244,14 +257,25 @@ pub fn parse_oncp_kmp_config(payload: &[u8]) -> NcTunnelConfig {
                 }
                 "dns" | "dns1" | "dns2" => {
                     for tok in val.split([',', ' ', ';']) {
+                        if cfg.dns_servers.len() >= 8 {
+                            break;
+                        }
                         let t = tok.trim();
-                        if t.parse::<Ipv4Addr>().is_ok() && !cfg.dns_servers.contains(&t.to_string()) {
-                            cfg.dns_servers.push(t.to_string());
+                        if let Ok(ip) = t.parse::<Ipv4Addr>()
+                            && crate::backend::gp_auth::is_usable_tunnel_ipv4(ip)
+                        {
+                            let s = ip.to_string();
+                            if !cfg.dns_servers.contains(&s) {
+                                cfg.dns_servers.push(s);
+                            }
                         }
                     }
                 }
                 "include" | "split_include" | "route" => {
                     for tok in val.split([',', ' ', ';']) {
+                        if cfg.include_routes.len() >= 512 {
+                            break;
+                        }
                         if let Some(cidr) = normalize_cidr(tok)
                             && !cfg.include_routes.contains(&cidr) {
                                 cfg.include_routes.push(cidr);

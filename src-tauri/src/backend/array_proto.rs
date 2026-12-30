@@ -70,10 +70,18 @@ pub fn extract_array_session_cookie(set_cookies: &[String], body: &str) -> Optio
     if let Some(cap) = ARRAY_COOKIE_RE.captures(body)
         && let Some(val) = cap.get(1)
     {
-        let s = val.as_str().trim().trim_matches('"').trim_matches('\'');
+        let raw_token = val.as_str().trim();
+        let s = raw_token.trim_matches('"').trim_matches('\'');
+        // Reject JavaScript identifier expressions such as `AN_global_var_cookie=document.cookie;`.
+        let looks_like_js_expr = s.eq_ignore_ascii_case("document.cookie")
+            || s.starts_with("document.")
+            || s.starts_with("window.")
+            || s.starts_with("location.");
         if s.len() >= 12
+            && !looks_like_js_expr
             && !s.eq_ignore_ascii_case("deleted")
             && !s.eq_ignore_ascii_case("null")
+            && s.bytes().any(|b| b.is_ascii_digit())
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
         {
@@ -105,6 +113,18 @@ pub fn parse_array_login_response(
     set_cookies: &[String],
     body: &str,
 ) -> ArrayLoginOutcome {
+    if status >= 400 {
+        if let Some(cap) = ERR_RE.captures(body)
+            && let Some(msg) = cap.get(1)
+        {
+            let clean = msg.as_str().trim();
+            if !clean.is_empty() {
+                return ArrayLoginOutcome::Error(format!("Array VPN login failed: {clean}"));
+            }
+        }
+        return ArrayLoginOutcome::Error(format!("Array VPN authentication failed (HTTP {status})."));
+    }
+
     if let Some(session_cookie) = extract_array_session_cookie(set_cookies, body) {
         return ArrayLoginOutcome::Authenticated { session_cookie };
     }
@@ -214,8 +234,10 @@ pub fn parse_array_addrcfg(body: &str) -> Result<ArrayTunnelConfig, String> {
         }
         match key.as_str() {
             "ip" | "assign_ip" | "client_ip" | "ipaddr" | "x-an-ip" => {
-                if val.parse::<Ipv4Addr>().is_ok() {
-                    cfg.ip_address = val.to_string();
+                if let Ok(ip) = val.parse::<Ipv4Addr>()
+                    && crate::backend::gp_auth::is_usable_tunnel_ipv4(ip)
+                {
+                    cfg.ip_address = ip.to_string();
                 }
             }
             "netmask" | "mask" | "x-an-netmask" => {
@@ -236,14 +258,25 @@ pub fn parse_array_addrcfg(body: &str) -> Result<ArrayTunnelConfig, String> {
             }
             "dns" | "dns1" | "dns2" | "dns_server" | "x-an-dns" => {
                 for tok in val.split([',', ' ', ';']) {
+                    if cfg.dns_servers.len() >= 8 {
+                        break;
+                    }
                     let t = tok.trim();
-                    if t.parse::<Ipv4Addr>().is_ok() && !cfg.dns_servers.contains(&t.to_string()) {
-                        cfg.dns_servers.push(t.to_string());
+                    if let Ok(ip) = t.parse::<Ipv4Addr>()
+                        && crate::backend::gp_auth::is_usable_tunnel_ipv4(ip)
+                    {
+                        let s = ip.to_string();
+                        if !cfg.dns_servers.contains(&s) {
+                            cfg.dns_servers.push(s);
+                        }
                     }
                 }
             }
             "route" | "include" | "split_include" | "x-an-include" => {
                 for tok in val.split([',', ';']) {
+                    if cfg.include_routes.len() >= 512 {
+                        break;
+                    }
                     if let Some(cidr) = normalize_route(tok)
                         && !cfg.include_routes.contains(&cidr) {
                             cfg.include_routes.push(cidr);
@@ -252,6 +285,9 @@ pub fn parse_array_addrcfg(body: &str) -> Result<ArrayTunnelConfig, String> {
             }
             "exclude" | "split_exclude" | "x-an-exclude" => {
                 for tok in val.split([',', ';']) {
+                    if cfg.exclude_routes.len() >= 512 {
+                        break;
+                    }
                     if let Some(cidr) = normalize_route(tok)
                         && !cfg.exclude_routes.contains(&cidr) {
                             cfg.exclude_routes.push(cidr);
@@ -362,6 +398,17 @@ mod tests {
                 session_cookie: "arr_tok_987654".to_string()
             }
         );
+
+        // Must reject JS snippets like `AN_global_var_cookie = document.cookie` or HTTP 401 failures
+        let js_false_pos = "<script>var AN_global_var_cookie = document.cookie;</script>";
+        assert!(matches!(
+            parse_array_login_response(200, &[], js_false_pos),
+            ArrayLoginOutcome::Error(_)
+        ));
+        assert!(matches!(
+            parse_array_login_response(401, &cookies, ""),
+            ArrayLoginOutcome::Error(_)
+        ));
 
         let html = r#"
 <form action="/prx/000/http/localhost/login" method="post">

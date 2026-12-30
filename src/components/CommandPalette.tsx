@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import type { Dictionary } from "../i18n";
 import { PROTOCOL_OPTIONS, type RouteId, type VpnProfile, type VpnStatusSnapshot } from "../types/vpn";
 import { IconClose, IconSearch, IconStar } from "./Icons";
@@ -77,23 +77,25 @@ export function CommandPalette({
   const items = useMemo<CommandItem[]>(() => {
     const list: CommandItem[] = [];
 
-    const sortedProfiles = [...profiles].sort(
-      (a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))
-    );
-    for (const p of sortedProfiles) {
-      const proto = PROTOCOL_OPTIONS.find((x) => x.value === p.protocol)?.short ?? p.protocol;
-      list.push({
-        id: `prof:${p.id}`,
-        group: "profiles",
-        label: p.name,
-        meta: `${proto} • ${p.server}`,
-        pinned: Boolean(p.pinned),
-        keywords: `${p.name} ${p.server} ${p.username} ${proto} ${p.protocol}`.toLowerCase(),
-        onSelect: () => {
-          onClose();
-          onSelectAndConnectProfile(p.id);
-        },
-      });
+    if (!isBusyOrConnected) {
+      const sortedProfiles = [...profiles].sort(
+        (a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))
+      );
+      for (const p of sortedProfiles) {
+        const proto = PROTOCOL_OPTIONS.find((x) => x.value === p.protocol)?.short ?? p.protocol;
+        list.push({
+          id: `prof:${p.id}`,
+          group: "profiles",
+          label: p.name,
+          meta: `${proto} • ${p.server}`,
+          pinned: Boolean(p.pinned),
+          keywords: `${p.name} ${p.server} ${p.username} ${proto} ${p.protocol}`.toLowerCase(),
+          onSelect: () => {
+            onClose();
+            onSelectAndConnectProfile(p.id);
+          },
+        });
+      }
     }
 
     if (isBusyOrConnected) {
@@ -349,15 +351,18 @@ export function CommandPalette({
             lastGroup = item.group;
             const isActive = idx === activeIndex;
             return (
-              <div key={item.id}>
+              <Fragment key={item.id}>
                 {showHeader && (
-                  <div className="cmd-palette-group-label">{groupLabels[item.group]}</div>
+                  <div className="cmd-palette-group-label" role="presentation">
+                    {groupLabels[item.group]}
+                  </div>
                 )}
                 <button
                   id={`cmd-opt-${item.id}`}
                   ref={isActive ? (el) => el?.scrollIntoView({ block: "nearest" }) : undefined}
                   type="button"
                   role="option"
+                  tabIndex={-1}
                   aria-selected={isActive}
                   className={`cmd-palette-item ${isActive ? "active" : ""}`}
                   onMouseEnter={() => setActiveIndex(idx)}
@@ -369,7 +374,7 @@ export function CommandPalette({
                   </span>
                   {item.meta && <span className="cmd-palette-item-meta">{item.meta}</span>}
                 </button>
-              </div>
+              </Fragment>
             );
           })
         )}

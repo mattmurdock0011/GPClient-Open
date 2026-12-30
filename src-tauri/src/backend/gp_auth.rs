@@ -142,22 +142,34 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAllCertsVerifier {
         Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
 
+    #[allow(deprecated)] // ring avoids CMake/NASM cross-compile deps on Android NDK
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
     }
 
+    #[allow(deprecated)]
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
     }
 
     #[allow(deprecated)] // ring avoids CMake/NASM cross-compile deps on Android NDK
@@ -430,22 +442,34 @@ impl rustls::client::danger::ServerCertVerifier for CaptureLeafCertVerifier {
         Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
 
+    #[allow(deprecated)] // ring avoids CMake/NASM cross-compile deps on Android NDK
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
     }
 
+    #[allow(deprecated)]
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
     }
 
     #[allow(deprecated)]
@@ -636,8 +660,8 @@ pub fn build_android_rustls_config_pinned(
     Ok(cfg)
 }
 
-/// Validates a corporate HTTP/HTTPS/SOCKS5 proxy URL (`--proxy`).
-/// Rejects unsupported schemes, control characters, whitespace, or shell metacharacters.
+/// Validates a corporate HTTP/HTTPS/SOCKS5 proxy URL (`--proxy`) using WHATWG URL parsing
+/// (eliminating backslash/query/fragment parser differentials between raw sockets and `reqwest`).
 pub fn validate_proxy_url(raw: &str) -> Result<Option<String>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -647,45 +671,55 @@ pub fn validate_proxy_url(raw: &str) -> Result<Option<String>, String> {
         || trimmed.chars().any(|c| {
             c.is_whitespace()
                 || c.is_control()
-                || matches!(c, '"' | '\'' | '`' | ';' | '|' | '&' | '<' | '>')
+                || matches!(c, '"' | '\'' | '`' | ';' | '|' | '&' | '<' | '>' | '\\' | '?' | '#')
         })
     {
         return Err("Invalid proxy URL: whitespace or forbidden characters detected.".to_string());
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let rest = if let Some(r) = lower.strip_prefix("http://") {
-        r
-    } else if let Some(r) = lower.strip_prefix("https://") {
-        r
-    } else if let Some(r) = lower.strip_prefix("socks5://") {
-        r
-    } else if let Some(r) = lower.strip_prefix("socks5h://") {
-        r
-    } else {
+    let parsed = tauri::Url::parse(trimmed)
+        .map_err(|_| "Invalid proxy URL syntax.".to_string())?;
+    let scheme = parsed.scheme();
+    if !matches!(scheme, "http" | "https" | "socks5" | "socks5h") {
         return Err(
             "Unsupported proxy scheme (use http://, https://, socks5://, or socks5h://)."
                 .to_string(),
         );
-    };
-    let authority = rest.split('/').next().unwrap_or("");
-    let host_port = authority.rsplit_once('@').map(|(_, hp)| hp).unwrap_or(authority);
-    let Some((host, _)) = crate::models::parse_host_port(host_port, 8080) else {
+    }
+    if parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || (!parsed.path().is_empty() && parsed.path() != "/")
+    {
+        return Err("Proxy URL must not contain a path, query string, or fragment.".to_string());
+    }
+    let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
         return Err("Proxy URL must include a valid hostname or IP address.".to_string());
     };
-    if host.is_empty() {
-        return Err("Proxy URL must include a valid hostname or IP address.".to_string());
+    if host.starts_with('-') {
+        return Err("Proxy URL hostname is invalid.".to_string());
     }
     Ok(Some(trimmed.to_string()))
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ParsedProxy {
     pub is_socks5: bool,
     pub is_https: bool,
     pub host: String,
     pub port: u16,
     pub auth: Option<(String, String)>,
+}
+
+impl std::fmt::Debug for ParsedProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParsedProxy")
+            .field("is_socks5", &self.is_socks5)
+            .field("is_https", &self.is_https)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("has_auth", &self.auth.is_some())
+            .finish()
+    }
 }
 
 impl Drop for ParsedProxy {
@@ -701,22 +735,19 @@ impl Drop for ParsedProxy {
 pub fn parse_proxy_parts(proxy_url: &str) -> Result<ParsedProxy, String> {
     let clean = validate_proxy_url(proxy_url)?
         .ok_or_else(|| "Empty proxy URL.".to_string())?;
-    let (scheme, rest) = clean
-        .split_once("://")
-        .ok_or_else(|| "Missing proxy scheme.".to_string())?;
-    let scheme_l = scheme.to_ascii_lowercase();
-    let is_socks5 = scheme_l == "socks5" || scheme_l == "socks5h";
-    let is_https = scheme_l == "https";
-    let authority = rest.split('/').next().unwrap_or("");
-    let (auth, host_port) = match authority.rsplit_once('@') {
-        Some((creds, hp)) => {
-            let (u, p) = creds.split_once(':').unwrap_or((creds, ""));
-            let dec_u = decode(u).map(|s| s.into_owned()).unwrap_or_else(|_| u.to_string());
-            let dec_p = decode(p).map(|s| s.into_owned()).unwrap_or_else(|_| p.to_string());
-            (Some((dec_u, dec_p)), hp)
-        }
-        None => (None, authority),
-    };
+    let parsed = tauri::Url::parse(&clean)
+        .map_err(|_| "Invalid proxy URL syntax.".to_string())?;
+    let scheme = parsed.scheme();
+    let is_socks5 = scheme == "socks5" || scheme == "socks5h";
+    let is_https = scheme == "https";
+    let raw_host = parsed
+        .host_str()
+        .ok_or_else(|| "Proxy hostname cannot be empty.".to_string())?;
+    let host = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host)
+        .to_string();
     let default_port = if is_socks5 {
         1080
     } else if is_https {
@@ -724,11 +755,16 @@ pub fn parse_proxy_parts(proxy_url: &str) -> Result<ParsedProxy, String> {
     } else {
         8080
     };
-    let (host, port) = crate::models::parse_host_port(host_port, default_port)
-        .ok_or_else(|| "Invalid proxy host or port number.".to_string())?;
-    if host.is_empty() {
-        return Err("Proxy hostname cannot be empty.".to_string());
-    }
+    let port = parsed.port().unwrap_or(default_port);
+    let auth = if !parsed.username().is_empty() || parsed.password().is_some() {
+        let u = parsed.username();
+        let p = parsed.password().unwrap_or("");
+        let dec_u = decode(u).map(|s| s.into_owned()).unwrap_or_else(|_| u.to_string());
+        let dec_p = decode(p).map(|s| s.into_owned()).unwrap_or_else(|_| p.to_string());
+        Some((dec_u, dec_p))
+    } else {
+        None
+    };
     Ok(ParsedProxy {
         is_socks5,
         is_https,
@@ -736,6 +772,24 @@ pub fn parse_proxy_parts(proxy_url: &str) -> Result<ParsedProxy, String> {
         port,
         auth,
     })
+}
+
+fn connect_any_addr(host: &str, port: u16, timeout: Duration, label: &str) -> Result<TcpStream, String> {
+    let addrs: Vec<std::net::SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|_| format!("DNS resolution failed for {host}."))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("DNS resolution failed for {host}."));
+    }
+    let mut last_err = String::new();
+    for addr in addrs.iter().take(6) {
+        match TcpStream::connect_timeout(addr, timeout) {
+            Ok(s) => return Ok(s),
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    Err(format!("{label} ({host}:{port}): {last_err}"))
 }
 
 /// Connects a TCP stream to `target_host:target_port`, directly or via an HTTP `CONNECT` / SOCKS5 proxy.
@@ -759,13 +813,7 @@ pub fn connect_tcp_stream(
     };
 
     let Some(proxy) = proxy_clean else {
-        let addr = (target_host, target_port)
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut it| it.next())
-            .ok_or_else(|| format!("DNS resolution failed for {target_host}."))?;
-        return TcpStream::connect_timeout(&addr, timeout)
-            .map_err(|e| format!("TCP connection failed ({target_host}:{target_port}): {e}"));
+        return connect_any_addr(target_host, target_port, timeout, "TCP connection failed");
     };
 
     if proxy.is_https {
@@ -774,14 +822,7 @@ pub fn connect_tcp_stream(
         );
     }
 
-    let proxy_addr = (proxy.host.as_str(), proxy.port)
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut it| it.next())
-        .ok_or_else(|| format!("Could not resolve proxy host {}.", proxy.host))?;
-
-    let mut stream = TcpStream::connect_timeout(&proxy_addr, timeout)
-        .map_err(|e| format!("Proxy connection failed ({}:{}): {e}", proxy.host, proxy.port))?;
+    let mut stream = connect_any_addr(&proxy.host, proxy.port, timeout, "Proxy connection failed")?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
@@ -911,7 +952,12 @@ Proxy-Connection: Keep-Alive\r\n\r\n"
         let mut resp = Vec::with_capacity(512);
         let mut one = [0u8; 1];
         let mut complete = false;
+        let hdr_deadline = std::time::Instant::now() + timeout.max(Duration::from_secs(5));
         while resp.len() < 8192 {
+            let Some(rem) = hdr_deadline.checked_duration_since(std::time::Instant::now()) else {
+                return Err("HTTP proxy CONNECT response timed out.".to_string());
+            };
+            let _ = stream.set_read_timeout(Some(rem));
             stream
                 .read_exact(&mut one)
                 .map_err(|e| format!("HTTP proxy CONNECT reply error: {e}"))?;
@@ -921,6 +967,7 @@ Proxy-Connection: Keep-Alive\r\n\r\n"
                 break;
             }
         }
+        let _ = stream.set_read_timeout(Some(timeout));
         if !complete {
             return Err("HTTP proxy CONNECT response header exceeded 8 KB limit.".to_string());
         }
@@ -1065,17 +1112,17 @@ pub fn resolve_same_origin_https_action(origin: &str, raw_action: &str) -> Resul
         return Err("Rejected insecure http:// login form action (cleartext downgrade blocked).".to_string());
     } else if act.to_ascii_lowercase().starts_with("https://") {
         tauri::Url::parse(act).map_err(|_| "Malformed HTTPS form action URL.".to_string())?
-    } else if act.starts_with('/') {
+    } else {
+        // Resolve both root-relative (`/path`) and document-relative (`login.cgi`) actions
+        // directly against the base URL using standard RFC 3986 resolution.
         origin_url
             .join(act)
-            .map_err(|_| "Invalid relative form action path.".to_string())?
-    } else {
-        origin_url
-            .join(&format!("/{act}"))
             .map_err(|_| "Invalid relative form action path.".to_string())?
     };
 
     if resolved.scheme() != "https"
+        || !resolved.username().is_empty()
+        || resolved.password().is_some()
         || !resolved
             .host_str()
             .zip(origin_url.host_str())
@@ -1102,29 +1149,35 @@ pub fn sanitize_http_header_token(raw: &str) -> String {
         .to_string()
 }
 
-fn normalize_origin(host: &str) -> (String, String) {
-    if let Some((bare_host, port)) = crate::models::parse_host_port(host, 443) {
-        let host_fmt = if bare_host.contains(':') {
-            format!("[{bare_host}]")
-        } else {
-            bare_host.clone()
-        };
-        let authority = if port == 443 {
-            host_fmt
-        } else {
-            format!("{host_fmt}:{port}")
-        };
-        return (format!("https://{authority}"), authority);
+pub(crate) fn read_response_text_limited(resp: reqwest::blocking::Response, max_bytes: usize) -> String {
+    let mut out = String::new();
+    let _ = resp.take(max_bytes as u64).read_to_string(&mut out);
+    out
+}
+
+pub(crate) fn is_usable_tunnel_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() && !ip.is_broadcast()
+}
+
+/// Strictly normalizes a VPN portal/gateway host into `("https://authority", "authority")`,
+/// failing closed on `@`, `?`, `#`, `\`, leading `-`, whitespace, or control chars.
+fn normalize_origin(host: &str) -> Result<(String, String), String> {
+    if !crate::models::is_safe_server_endpoint(host) {
+        return Err("Invalid VPN server host address.".to_string());
     }
-    let clean = host
-        .trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("HTTPS://")
-        .trim_start_matches("http://")
-        .trim_start_matches("HTTP://")
-        .trim_end_matches('/')
-        .to_string();
-    (format!("https://{clean}"), clean)
+    let (bare_host, port) = crate::models::parse_host_port(host, 443)
+        .ok_or_else(|| "Invalid VPN server host or port.".to_string())?;
+    let host_fmt = if bare_host.contains(':') {
+        format!("[{bare_host}]")
+    } else {
+        bare_host
+    };
+    let authority = if port == 443 {
+        host_fmt
+    } else {
+        format!("{host_fmt}:{port}")
+    };
+    Ok((format!("https://{authority}"), authority))
 }
 
 fn collect_error_source_chain(
@@ -1279,7 +1332,9 @@ pub fn describe_reqwest_error(err: &reqwest::Error) -> String {
 /// Formats a `reqwest::Error` with its real underlying cause (DNS, timeout, proxy, TLS, TCP connect)
 /// without leaking long query-string URLs into logs or the UI.
 pub fn format_reqwest_error(action: &str, host: &str, err: &reqwest::Error) -> String {
-    let (_, clean_host) = normalize_origin(host);
+    let clean_host = normalize_origin(host)
+        .map(|(_, h)| h)
+        .unwrap_or_default();
     let display_host = if !clean_host.is_empty() {
         clean_host
     } else {
@@ -1341,7 +1396,7 @@ pub fn prelogin(
     is_gateway: bool,
     identity: &GpClientIdentity,
 ) -> Result<GpHttpOutcome<String>, String> {
-    let (origin, _) = normalize_origin(host);
+    let (origin, _) = normalize_origin(host)?;
     let path = if is_gateway {
         "ssl-vpn/prelogin.esp"
     } else {
@@ -1388,7 +1443,9 @@ pub fn prelogin(
                 }
                 #[cfg(any(target_os = "android", target_os = "ios"))]
                 {
-                    let (_, display_host) = normalize_origin(host);
+                    let display_host = normalize_origin(host)
+                        .map(|(_, h)| h)
+                        .unwrap_or_else(|_| "server".to_string());
                     return Err(format!(
                         "TLS certificate verification failed for {display_host}: {detail}. Pin the server certificate or enable Ignore Certificate Errors in SSL/TLS settings."
                     ));
@@ -1399,7 +1456,7 @@ pub fn prelogin(
     };
 
     let status = resp.status();
-    let body = resp.text().unwrap_or_default();
+    let body = read_response_text_limited(resp, 2 * 1024 * 1024);
     if !status.is_success() {
         return Err(format!("Prelogin HTTP error ({}): {}", status.as_u16(), body.trim()));
     }
@@ -1438,7 +1495,7 @@ pub fn portal_getconfig_with_prelogin_cookie(
     region: &str,
     identity: &GpClientIdentity,
 ) -> Result<GpHttpOutcome<PortalPolicyResult>, String> {
-    let (origin, clean_host) = normalize_origin(portal_host);
+    let (origin, clean_host) = normalize_origin(portal_host)?;
     let url = format!("{origin}/global-protect/getconfig.esp");
 
     let mut form: Vec<(&str, String)> = vec![
@@ -1471,12 +1528,15 @@ pub fn portal_getconfig_with_prelogin_cookie(
     let resp = send_res
         .map_err(|e| format_reqwest_error("Portal SAML session request failed", portal_host, &e))?;
     let status = resp.status();
-    let body = zeroize::Zeroizing::new(resp.text().unwrap_or_default());
+    let body = zeroize::Zeroizing::new(read_response_text_limited(resp, 2 * 1024 * 1024));
     if status.as_u16() == 512 || status.as_u16() == 401 {
         return Err("SAML session cookie was rejected or expired.".to_string());
     }
     if !status.is_success() {
         return Err(format!("Portal SAML error (HTTP {}).", status.as_u16()));
+    }
+    if let Some((input_str, message)) = parse_mfa_challenge(&body) {
+        return Ok(GpHttpOutcome::MfaChallenge { input_str, message });
     }
     if let Some(err_msg) = parse_gp_error(&body) {
         return Err(err_msg);
@@ -1497,7 +1557,7 @@ pub fn portal_getconfig(
     region: &str,
     identity: &GpClientIdentity,
 ) -> Result<GpHttpOutcome<PortalPolicyResult>, String> {
-    let (origin, clean_host) = normalize_origin(portal_host);
+    let (origin, clean_host) = normalize_origin(portal_host)?;
     let url = format!("{origin}/global-protect/getconfig.esp");
 
     let mut form: Vec<(&str, String)> = vec![
@@ -1533,7 +1593,7 @@ pub fn portal_getconfig(
         .map_err(|e| format_reqwest_error("Portal getconfig request failed", portal_host, &e))?;
 
     let status = resp.status();
-    let body = zeroize::Zeroizing::new(resp.text().unwrap_or_default());
+    let body = zeroize::Zeroizing::new(read_response_text_limited(resp, 2 * 1024 * 1024));
 
     if status.as_u16() == 512 || status.as_u16() == 401 || status.as_u16() == 403 {
         let msg = if input_str.is_empty() {
@@ -1591,7 +1651,7 @@ pub fn gateway_login(
     identity: &GpClientIdentity,
     skip_local_dns: bool,
 ) -> Result<GpHttpOutcome<String>, String> {
-    let (origin, clean_host) = normalize_origin(&gateway.host);
+    let (origin, clean_host) = normalize_origin(&gateway.host)?;
     let url = format!("{origin}/ssl-vpn/login.esp");
 
     let (passwd, prelogin_cookie_val, portal_cookie, prelogon_cookie, input_str) = match auth {
@@ -1678,7 +1738,7 @@ pub fn gateway_login(
         .map_err(|e| format_reqwest_error("Gateway login request failed", &gateway.host, &e))?;
 
     let status = resp.status();
-    let body = zeroize::Zeroizing::new(resp.text().unwrap_or_default());
+    let body = zeroize::Zeroizing::new(read_response_text_limited(resp, 2 * 1024 * 1024));
 
     if status.as_u16() == 512 || status.as_u16() == 401 || status.as_u16() == 403 {
         let msg = match auth {
@@ -1969,11 +2029,11 @@ pub fn gateway_getconfig(
     jnlp_cookie: &str,
     identity: &GpClientIdentity,
 ) -> Result<GatewayTunnelConfig, String> {
-    let (origin, _) = normalize_origin(gateway_host);
+    let (origin, _) = normalize_origin(gateway_host)?;
     let url = format!("{origin}/ssl-vpn/getconfig.esp");
 
     let body = zeroize::Zeroizing::new(format!(
-        "client-type=1&protocol-version=p1&internal=no&app-version={}&ipv6-support=no&clientos={}&os-version={}&hmac-algo=sha1,md5,sha256&enc-algo=aes-128-cbc,aes-256-cbc&{}",
+        "client-type=1&protocol-version=p1&internal=no&app-version={}&ipv6-support=no&clientos={}&os-version={}&hmac-algo=sha256,sha1&enc-algo=aes-256-cbc,aes-128-cbc&{}",
         encode(&identity.client_version),
         encode(identity.client_os),
         encode(&identity.os_version),
@@ -1989,7 +2049,7 @@ pub fn gateway_getconfig(
     drop(body);
 
     let status = resp.status();
-    let text = zeroize::Zeroizing::new(resp.text().unwrap_or_default());
+    let text = zeroize::Zeroizing::new(read_response_text_limited(resp, 2 * 1024 * 1024));
     if !status.is_success() {
         return Err(format!("Failed to fetch gateway configuration (HTTP {}).", status.as_u16()));
     }
@@ -2003,7 +2063,9 @@ pub fn gateway_getconfig(
 /// Calls `POST /ssl-vpn/logout.esp` to cleanly invalidate the gateway session on disconnect.
 #[allow(dead_code)]
 pub fn gateway_logout(client: &Client, gateway_host: &str, jnlp_cookie: &str) {
-    let (origin, _) = normalize_origin(gateway_host);
+    let Ok((origin, _)) = normalize_origin(gateway_host) else {
+        return;
+    };
     let url = format!("{origin}/ssl-vpn/logout.esp");
     let body = zeroize::Zeroizing::new(jnlp_cookie.to_string());
     let _ = client
@@ -2032,10 +2094,14 @@ fn normalize_gp_ipv4_cidr(raw: &str) -> Option<String> {
 }
 
 pub fn parse_gateway_config_xml(xml: &str) -> Result<GatewayTunnelConfig, String> {
+    const MAX_DNS_SERVERS: usize = 8;
+    const MAX_ROUTES: usize = 512;
     let doc = Document::parse(xml).map_err(|e| format!("Gateway configuration XML error: {e}"))?;
 
     let ip_address = find_descendant_text_ci(&doc, "ip-address")
-        .and_then(|s| s.trim().parse::<std::net::Ipv4Addr>().ok().map(|ip| ip.to_string()))
+        .and_then(|s| s.trim().parse::<std::net::Ipv4Addr>().ok())
+        .filter(|&ip| is_usable_tunnel_ipv4(ip))
+        .map(|ip| ip.to_string())
         .ok_or_else(|| "Gateway configuration did not include a valid IPv4 VPN address (ip-address).".to_string())?;
 
     let mtu = find_descendant_text_ci(&doc, "mtu")
@@ -2052,7 +2118,14 @@ pub fn parse_gateway_config_xml(xml: &str) -> Result<GatewayTunnelConfig, String
     let mut dns_servers = Vec::new();
     for node in doc.descendants().filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("dns")) {
         for member in node.children().filter(|c| c.is_element() && c.tag_name().name().eq_ignore_ascii_case("member")) {
-            if let Some(ip) = member.text().and_then(|s| s.trim().parse::<std::net::Ipv4Addr>().ok()) {
+            if dns_servers.len() >= MAX_DNS_SERVERS {
+                break;
+            }
+            if let Some(ip) = member
+                .text()
+                .and_then(|s| s.trim().parse::<std::net::Ipv4Addr>().ok())
+                .filter(|&ip| is_usable_tunnel_ipv4(ip))
+            {
                 let s = ip.to_string();
                 if !dns_servers.iter().any(|d| d == &s) {
                     dns_servers.push(s);
@@ -2064,6 +2137,9 @@ pub fn parse_gateway_config_xml(xml: &str) -> Result<GatewayTunnelConfig, String
     let mut include_routes = Vec::new();
     for node in doc.descendants().filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("access-routes")) {
         for member in node.children().filter(|c| c.is_element() && c.tag_name().name().eq_ignore_ascii_case("member")) {
+            if include_routes.len() >= MAX_ROUTES {
+                break;
+            }
             if let Some(cidr) = member.text().and_then(normalize_gp_ipv4_cidr)
                 && !include_routes.iter().any(|r| r == &cidr)
             {
@@ -2081,6 +2157,9 @@ pub fn parse_gateway_config_xml(xml: &str) -> Result<GatewayTunnelConfig, String
         .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("exclude-access-routes"))
     {
         for member in node.children().filter(|c| c.is_element() && c.tag_name().name().eq_ignore_ascii_case("member")) {
+            if exclude_routes.len() >= MAX_ROUTES {
+                break;
+            }
             if let Some(cidr) = member.text().and_then(normalize_gp_ipv4_cidr)
                 && !exclude_routes.iter().any(|r| r == &cidr)
             {
@@ -2128,9 +2207,10 @@ fn parse_ipsec_block(doc: &Document<'_>) -> Option<EspParams> {
 
     let udp_port = child_text("udp-port")
         .and_then(|s| s.parse::<u16>().ok())
+        .filter(|&p| p > 0)
         .unwrap_or(4501);
-    let c2s_spi = parse_hex_u32(&child_text("c2s-spi")?)?;
-    let s2c_spi = parse_hex_u32(&child_text("s2c-spi")?)?;
+    let c2s_spi = parse_hex_u32(&child_text("c2s-spi")?).filter(|&s| s != 0)?;
+    let s2c_spi = parse_hex_u32(&child_text("s2c-spi")?).filter(|&s| s != 0)?;
     let enc_algo = match child_text("enc-algo")?.to_ascii_lowercase().as_str() {
         "aes-128-cbc" | "aes128" => EspEncAlgo::Aes128Cbc,
         "aes-256-cbc" | "aes256" => EspEncAlgo::Aes256Cbc,
@@ -2143,8 +2223,10 @@ fn parse_ipsec_block(doc: &Document<'_>) -> Option<EspParams> {
     };
     let enc_key_hex = zeroize::Zeroizing::new(child_text("ekey")?);
     let hmac_key_hex = zeroize::Zeroizing::new(child_text("akey")?);
-    let enc_key = decode_hex(&enc_key_hex)?;
-    let hmac_key = decode_hex(&hmac_key_hex)?;
+    let enc_key_guard = zeroize::Zeroizing::new(decode_hex(&enc_key_hex)?);
+    let hmac_key_guard = zeroize::Zeroizing::new(decode_hex(&hmac_key_hex)?);
+    let enc_key = (*enc_key_guard).clone();
+    let hmac_key = (*hmac_key_guard).clone();
     let gw_address = find_descendant_text_ci(doc, "gw-address");
 
     Some(EspParams {
@@ -2231,8 +2313,14 @@ pub fn parse_saml_callback_url_for_host(
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("globalprotectcallback:"))
     {
         let rest = &trimmed[22..];
-        let payload = decode(rest).map(|c| c.into_owned()).unwrap_or_else(|_| rest.to_string());
-        let decoded_text = decode_base64_str(&payload).unwrap_or(payload);
+        let payload = zeroize::Zeroizing::new(
+            decode(rest)
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|_| rest.to_string()),
+        );
+        let decoded_text = zeroize::Zeroizing::new(
+            decode_base64_str(&payload).unwrap_or_else(|| (*payload).clone()),
+        );
         if let Ok(doc) = Document::parse(&decoded_text) {
             let cookie = find_descendant_text_ci(&doc, "prelogin-cookie")
                 .or_else(|| find_descendant_text_ci(&doc, "portal-userauthcookie"))?;
@@ -2245,19 +2333,22 @@ pub fn parse_saml_callback_url_for_host(
         }
         return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if !lower.starts_with("https://") {
+    if !trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
         return None;
     }
-    // Fail closed: HTTPS query-string callbacks require a known expected host (portal/gateway)
-    // so an attacker-controlled third-party redirect cannot inject a forged cookie when host is unknown.
+    // Fail closed: HTTPS query-string callbacks require a known expected host & port (portal/gateway)
+    // so an attacker-controlled third-party redirect or alternate port cannot inject a forged cookie.
     let exp = expected_host.map(str::trim).filter(|s| !s.is_empty())?;
-    let (nav_host, _) = crate::models::parse_host_port(trimmed, 443)?;
-    let (exp_bare, _) = crate::models::parse_host_port(exp, 443)?;
-    if !nav_host.eq_ignore_ascii_case(&exp_bare) {
+    let (nav_host, nav_port) = crate::models::parse_host_port(trimmed, 443)?;
+    let (exp_bare, exp_port) = crate::models::parse_host_port(exp, 443)?;
+    if !nav_host.eq_ignore_ascii_case(&exp_bare) || nav_port != exp_port {
         return None;
     }
-    if let Some((_, query)) = trimmed.split_once('?') {
+    if let Some((_, query_with_frag)) = trimmed.split_once('?') {
+        let query = query_with_frag.split('#').next().unwrap_or("");
         return parse_cookie_from_query(query);
     }
     None
@@ -2344,7 +2435,10 @@ pub fn extract_otp_from_sms(sms: &str) -> Option<String> {
     static STRIP_TIME: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\b\d{1,2}:\d{2}(?::\d{2})?\b").unwrap());
     static STRIP_PHONE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)(?:\+?\d{1,3}[\s-]?)?(?:\(?0?\d{3}\)?[\s-]?\d{3}[\s-]?\d{2}[\s-]?\d{2}|444[\s-]?\d{4})").unwrap()
+        Regex::new(
+            r"(?i)(?:\+?\d{1,3}[\s.-]?)?(?:\(?0?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{2}[\s.-]?\d{2}|\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}|444[\s.-]?\d{4})",
+        )
+        .unwrap()
     });
     static STRIP_MERSIS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\b[Bb]\d{3}\b").unwrap());
@@ -2608,7 +2702,7 @@ pub fn submit_hip_report_if_needed(
     force_submit: bool,
     known_md5: Option<&str>,
 ) -> Result<Option<String>, String> {
-    let (origin, _) = normalize_origin(gateway_host);
+    let (origin, _) = normalize_origin(gateway_host)?;
     let user = extract_cookie_param(jnlp_cookie, "user");
     let domain = extract_cookie_param(jnlp_cookie, "domain");
     let (md5, generate_time, xml) =
@@ -2633,7 +2727,7 @@ pub fn submit_hip_report_if_needed(
         drop(check_body);
         if let Ok(resp) = check_res
         {
-            let text = resp.text().unwrap_or_default();
+            let text = read_response_text_limited(resp, 2 * 1024 * 1024);
             if let Ok(doc) = Document::parse(&text)
                 && let Some(flag) = find_descendant_text_ci(&doc, "hip-report-needed") {
                     if flag.eq_ignore_ascii_case("yes") {
@@ -2668,7 +2762,7 @@ pub fn submit_hip_report_if_needed(
     drop(submit_body);
 
     let status = resp.status();
-    let body_text = resp.text().unwrap_or_default();
+    let body_text = read_response_text_limited(resp, 2 * 1024 * 1024);
     if !status.is_success() {
         return Err(format!("HIP report was not accepted (HTTP {}).", status.as_u16()));
     }
@@ -2729,7 +2823,7 @@ pub fn check_github_latest_release(
         return Err(format!("GitHub update check failed (HTTP {}).", resp.status().as_u16()));
     }
 
-    let raw_body = resp.text().unwrap_or_default();
+    let raw_body = read_response_text_limited(resp, 2 * 1024 * 1024);
     let json: serde_json::Value = serde_json::from_str(&raw_body)
         .map_err(|e| format!("Failed to parse release response: {e}"))?;
 
@@ -2816,10 +2910,12 @@ pub fn check_github_latest_release(
                     .filter(|u| u.starts_with("https://github.com/mattmurdock0011/GPClient-Open/releases/download/")),
             )
                 && let Ok(sums_resp) = client.get(sums_url).send()
-                    && sums_resp.status().is_success()
-                        && let Ok(sums_text) = sums_resp.text() {
+                    && sums_resp.status().is_success() {
+                        let sums_text = read_response_text_limited(sums_resp, 256 * 1024);
+                        if !sums_text.is_empty() {
                             asset_sha256 = parse_sha256sums_for_asset(&sums_text, target_name);
                         }
+                    }
     }
 
     Ok(crate::models::UpdateCheckResult {
@@ -3365,14 +3461,21 @@ thisForm.inputStr.value = "5ef64e83000119ed";"#;
             Some((Some("bob".to_string()), "tok456".to_string()))
         );
 
-        // normalize_origin must handle uppercase schemes and bracketed IPv6 hosts
+        // normalize_origin must handle uppercase schemes, bracketed IPv6 hosts, and reject userinfo injection
         assert_eq!(
-            normalize_origin("HTTPS://vpn.example.com:8443/"),
+            normalize_origin("HTTPS://vpn.example.com:8443/").unwrap(),
             ("https://vpn.example.com:8443".to_string(), "vpn.example.com:8443".to_string())
         );
         assert_eq!(
-            normalize_origin("https://[2001:db8::1]:4443/"),
+            normalize_origin("https://[2001:db8::1]:4443/").unwrap(),
             ("https://[2001:db8::1]:4443".to_string(), "[2001:db8::1]:4443".to_string())
+        );
+        assert!(normalize_origin("vpn.corp.com@attacker.example").is_err());
+        assert!(validate_proxy_url(r"http://evil.example\@corp-proxy.local:8080").is_err());
+        assert!(validate_proxy_url("http://corp-proxy.local:8080?x=@evil.example:8080").is_err());
+        assert_eq!(
+            extract_otp_from_sms("Call 800-555-1234 for help. 987654"),
+            Some("987654".to_string())
         );
 
         // parse_gateway_config_xml must reject non-IPv4 <ip-address> and sanitize/mask DNS & routes

@@ -232,11 +232,14 @@ pub fn copy_to_desktop_clipboard(text: &str) -> Result<(), String> {
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        for (bin, args) in [
+        for (bin_name, args) in [
             ("wl-copy", &[][..]),
             ("xclip", &["-selection", "clipboard"][..]),
             ("xsel", &["--clipboard", "--input"][..]),
         ] {
+            let Some(bin) = resolve_trusted_linux_bin(bin_name) else {
+                continue;
+            };
             if let Ok(mut child) = Command::new(bin)
                 .args(args)
                 .stdin(Stdio::piped())
@@ -256,17 +259,30 @@ pub fn copy_to_desktop_clipboard(text: &str) -> Result<(), String> {
     }
 }
 
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios"))))]
+pub(crate) fn resolve_trusted_linux_bin(name: &str) -> Option<PathBuf> {
+    for dir in ["/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/local/bin"] {
+        let p = PathBuf::from(dir).join(name);
+        if crate::models::unix_is_trusted_exec_path(&p) {
+            return Some(p);
+        }
+    }
+    None
+}
+
 /// Escapes an executable path for a double-quoted XDG Desktop Entry `Exec=` field.
+/// Per Freedesktop Desktop Entry Spec, general string unescaping runs BEFORE `Exec` quote parsing,
+/// so `\`, `"`, `$`, and `` ` `` must be double-escaped (`\\\\`, `\\"`, `\\$`, `` \\` ``).
 #[allow(dead_code)]
 fn escape_xdg_exec_arg(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 8);
+    let mut out = String::with_capacity(input.len() + 12);
     for ch in input.chars() {
         match ch {
             '\r' | '\n' | '\0' => {}
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '$' => out.push_str("\\$"),
-            '`' => out.push_str("\\`"),
+            '\\' => out.push_str("\\\\\\\\"),
+            '"' => out.push_str("\\\\\""),
+            '$' => out.push_str("\\\\$"),
+            '`' => out.push_str("\\\\`"),
             '%' => out.push_str("%%"),
             _ => out.push(ch),
         }
@@ -282,7 +298,7 @@ mod tests {
     fn escapes_xdg_desktop_entry_exec_special_chars() {
         assert_eq!(
             escape_xdg_exec_arg("/opt/GP\"$HOME`id`%u\\bin\nEvil"),
-            r#"/opt/GP\"\$HOME\`id\`%%u\\binEvil"#
+            r#"/opt/GP\\"$HOME\\`id\\`%%u\\\\binEvil"#.replace("$HOME", r#"\\$HOME"#)
         );
     }
 }

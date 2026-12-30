@@ -153,12 +153,19 @@ mod ios_runtime {
 
     fn strip_proxy_credentials(raw: &str) -> String {
         let trimmed = raw.trim();
-        if let Some((scheme, rest)) = trimmed.split_once("://")
-            && let Some((_, host_part)) = rest.rsplit_once('@')
-        {
-            return format!("{scheme}://{host_part}");
+        if trimmed.is_empty() {
+            return String::new();
         }
-        trimmed.to_string()
+        let Ok(mut parsed) = tauri::Url::parse(trimmed) else {
+            // Fail closed: never persist malformed proxy strings that could still embed credentials.
+            return String::new();
+        };
+        if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h") {
+            return String::new();
+        }
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.to_string().trim_end_matches('/').to_string()
     }
 
     pub struct IosVpnBackend {
@@ -358,8 +365,22 @@ mod ios_runtime {
             let Ok(raw) = unsafe { CStr::from_ptr(json_ptr) }.to_str() else {
                 return -2;
             };
+            if raw.len() > 64 * 1024 {
+                return -3;
+            }
             match serde_json::from_str::<IosTunnelStartRequest>(raw) {
-                Ok(req) if crate::models::is_safe_gateway_host(&req.server) => 0,
+                Ok(req)
+                    if crate::models::is_safe_server_endpoint(&req.server)
+                        && matches!(
+                            req.protocol.as_str(),
+                            "gp" | "anyconnect" | "fortinet" | "pulse" | "nc" | "f5" | "array"
+                        )
+                        && req.mtu.is_none_or(|m| (576..=1500).contains(&m))
+                        && (req.proxy_url.trim().is_empty()
+                            || crate::backend::gp_auth::validate_proxy_url(&req.proxy_url).is_ok()) =>
+                {
+                    0
+                }
                 _ => -3,
             }
         }))

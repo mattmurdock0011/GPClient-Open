@@ -1,8 +1,9 @@
-# iOS (iPhone / iPad) Build & Network Extension Guide
+# iOS (iPhone / iPad) Network Extension Foundation Guide
 
-GPClient Open includes the pure-Rust protocol cores (all 7 enterprise protocols), C-ABI FFI bridge (`src-tauri/src/backend/ios_ffi.rs`), and Swift `NEPacketTunnelProvider` + hardware Keychain / Face ID sources under `src-tauri/ios-vpn-src/`.
+> **Status: Developer Preview / Source Foundation.**  
+> The pure-Rust protocol codecs (all 7 enterprise protocols), C-ABI validation/Keychain/biometric FFI (`src-tauri/src/backend/ios_ffi.rs`), and Swift `NEPacketTunnelProvider` / `IosVpnManager` / `IosSecurityBridge` scaffolding live under `src-tauri/ios-vpn-src/`. The native iOS packet-pumping loop and Xcode extension target linking require macOS + Apple Developer provisioning to complete and verify end-to-end before App Store / TestFlight distribution.
 
-Because Apple requires **Xcode on macOS** and an **Apple Developer Program** team with the **Network Extensions (`packet-tunnel-provider`)** capability to sign `.ipa` binaries, follow these steps on a Mac:
+Because Apple requires **Xcode on macOS** and an **Apple Developer Program** team with the **Network Extensions (`packet-tunnel-provider`)** capability to compile and sign iOS VPN extensions, follow these steps on a Mac:
 
 ## 1. Prerequisites (macOS)
 - Xcode 16+ with iOS 18+ SDK & Command Line Tools
@@ -21,6 +22,7 @@ npm ci
 npx tauri ios init --ci
 node scripts/sync-ios-project.mjs
 ```
+`sync-ios-project.mjs` copies the Swift sources, entitlements, and C-ABI header and ensures `AppIdentifierPrefix`, `NSFaceIDUsageDescription`, and `NSCameraUsageDescription` are present in the main app's `Info.plist`.
 
 ## 3. Attach the Packet Tunnel Extension Target in Xcode
 1. Open `src-tauri/gen/apple/*.xcodeproj` in Xcode.
@@ -30,8 +32,5 @@ node scripts/sync-ios-project.mjs
 5. Set the Objective-C Bridging Header for both targets to `gpclient_ios.h` and link the static Rust library (`libgpclient_open_lib.a`).
 6. Select your Apple Developer Team under **Signing & Capabilities** for both targets.
 
-## 4. Build & Distribute via TestFlight / App Store
-```bash
-npx tauri ios build --export-method app-store-connect
-```
-Then upload the signed `.ipa` using Xcode Organizer or `xcrun altool` / Transporter.
+## 4. Local Device Testing (Xcode)
+Build and run on a physical iOS device from Xcode (the iOS Simulator does not support `NEPacketTunnelProvider` tunnels) to verify Keychain sharing, Face ID/Touch ID prompts, and tunnel extension integration.

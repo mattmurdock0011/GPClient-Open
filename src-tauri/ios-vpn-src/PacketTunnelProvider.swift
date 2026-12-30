@@ -64,7 +64,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         let _ = IosSecurityBridge.loadSecret(account: profileId)
         let proxyUrl = ((parsed["proxyUrl"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let remoteAddr = proxyUrl.isEmpty ? (Self.resolveNumericAddress(server) ?? server) : server
         stateLock.lock()
         self.activeGatewayHost = server
         stateLock.unlock()
@@ -73,50 +72,83 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let killSwitch = (parsed["killSwitch"] as? Bool) ?? false
         let allowLan = (parsed["allowLan"] as? Bool) ?? false
         let customDns = (parsed["customDns"] as? [String]) ?? []
-        let includeCidrs = (parsed["customIncludeRoutes"] as? [String]) ?? ["0.0.0.0/0"]
+        let includeCidrs = ((parsed["customIncludeRoutes"] as? [String]) ?? ["0.0.0.0/0"])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
         var excludeCidrs = killSwitch ? [] : ((parsed["customExcludeRoutes"] as? [String]) ?? [])
         if allowLan && !killSwitch {
             excludeCidrs.append(contentsOf: ["192.168.0.0/16", "172.16.0.0/12", "169.254.0.0/16"])
         }
 
-        // Configure NEPacketTunnelNetworkSettings (IPv4 routes, IPv6 leak shield, DNS, MTU, Kill Switch)
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: remoteAddr)
-        settings.mtu = NSNumber(value: max(576, min(1500, mtu)))
-
-        let ipv4 = NEIPv4Settings(addresses: ["10.250.0.2"], subnetMasks: ["255.255.255.255"])
-        let parsedIncludes = killSwitch ? [NEIPv4Route.default()] : includeCidrs.compactMap(Self.parseIpv4Route)
-        ipv4.includedRoutes = parsedIncludes.isEmpty ? [NEIPv4Route.default()] : parsedIncludes
-        ipv4.excludedRoutes = killSwitch ? [] : excludeCidrs.compactMap(Self.parseIpv4Route)
-        settings.ipv4Settings = ipv4
-
-        let isFullIpv4Tunnel = killSwitch || includeCidrs.isEmpty || includeCidrs.contains("0.0.0.0/0")
-        if isFullIpv4Tunnel {
-            let ipv6 = NEIPv6Settings(addresses: ["fd00:4750::2"], networkPrefixLengths: [128])
-            ipv6.includedRoutes = [NEIPv6Route.default()]
-            settings.ipv6Settings = ipv6
-        }
-
-        let validCustomDns = customDns.filter { Self.isValidIpv4($0) || Self.isValidIpv6($0) }
-        if !validCustomDns.isEmpty {
-            let dns = NEDNSSettings(servers: validCustomDns)
-            dns.matchDomains = [""]
-            settings.dnsSettings = dns
-        }
-
-        os_log("Applying NEPacketTunnelNetworkSettings for %{public}@ (MTU=%d)", log: logger, type: .info, server, mtu)
-        self.setTunnelNetworkSettings(settings) { [weak self] error in
-            guard let self = self else { return }
-            if let error = error {
-                os_log("Failed to apply iOS tunnel settings: %{public}@", log: self.logger, type: .error, error.localizedDescription)
-                completionHandler(error)
+        // Dispatch blocking DNS resolution onto background queue so Network Extension startup never stalls.
+        queue.async { [weak self] in
+            guard let self else {
+                completionHandler(NSError(domain: "org.gpclientopen.ios", code: 1003))
                 return
             }
-            self.stateLock.lock()
-            self.isRunning = true
-            self.assignedIpv4 = "10.250.0.2"
-            self.stateLock.unlock()
-            self.startPacketReadLoop()
-            completionHandler(nil)
+            // Apple requires tunnelRemoteAddress to be a numeric IP literal (never a raw URL/hostname).
+            let remoteAddr: String
+            if proxyUrl.isEmpty {
+                remoteAddr = Self.resolveNumericAddress(server) ?? "127.0.0.1"
+            } else {
+                remoteAddr = Self.resolveNumericAddress(proxyUrl) ?? "127.0.0.1"
+            }
+
+            // Configure NEPacketTunnelNetworkSettings (IPv4 routes, IPv6 leak shield, DNS, MTU, Kill Switch)
+            let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: remoteAddr)
+            settings.mtu = NSNumber(value: max(576, min(1500, mtu)))
+
+            let ipv4 = NEIPv4Settings(addresses: ["10.250.0.2"], subnetMasks: ["255.255.255.255"])
+            let parsedIncludes = killSwitch ? [NEIPv4Route.default()] : includeCidrs.compactMap(Self.parseIpv4Route)
+            ipv4.includedRoutes = parsedIncludes.isEmpty ? [NEIPv4Route.default()] : parsedIncludes
+            ipv4.excludedRoutes = killSwitch ? [] : excludeCidrs.compactMap(Self.parseIpv4Route)
+            settings.ipv4Settings = ipv4
+
+            let hasSplitDefaultPair = includeCidrs.contains("0.0.0.0/1") && includeCidrs.contains("128.0.0.0/1")
+            let isFullIpv4Tunnel = killSwitch
+                || includeCidrs.isEmpty
+                || includeCidrs.contains("0.0.0.0/0")
+                || hasSplitDefaultPair
+            if isFullIpv4Tunnel {
+                let ipv6 = NEIPv6Settings(addresses: ["fd00:4750::2"], networkPrefixLengths: [128])
+                ipv6.includedRoutes = [NEIPv6Route.default()]
+                settings.ipv6Settings = ipv6
+            }
+
+            let validCustomDns = customDns
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { Self.isValidIpv4($0) || Self.isValidIpv6($0) }
+            if !validCustomDns.isEmpty {
+                let dns = NEDNSSettings(servers: validCustomDns)
+                if isFullIpv4Tunnel {
+                    dns.matchDomains = [""]
+                }
+                settings.dnsSettings = dns
+            } else if killSwitch {
+                // Prevent default interface DNS leaks when Kill Switch is active without custom DNS.
+                let sinkDns = NEDNSSettings(servers: ["10.250.0.1"])
+                sinkDns.matchDomains = [""]
+                settings.dnsSettings = sinkDns
+            }
+
+            os_log("Applying NEPacketTunnelNetworkSettings for %{public}@ (MTU=%d)", log: self.logger, type: .info, server, mtu)
+            self.setTunnelNetworkSettings(settings) { [weak self] error in
+                guard let self else {
+                    completionHandler(error ?? NSError(domain: "org.gpclientopen.ios", code: 1004))
+                    return
+                }
+                if let error = error {
+                    os_log("Failed to apply iOS tunnel settings: %{public}@", log: self.logger, type: .error, error.localizedDescription)
+                    completionHandler(error)
+                    return
+                }
+                self.stateLock.lock()
+                self.isRunning = true
+                self.assignedIpv4 = "10.250.0.2"
+                self.stateLock.unlock()
+                self.startPacketReadLoop()
+                completionHandler(nil)
+            }
         }
     }
 
@@ -211,17 +243,25 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         guard getaddrinfo(host, nil, &hints, &res) == 0, let head = res else { return nil }
         defer { freeaddrinfo(head) }
         var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-        let ai = head.pointee
-        if ai.ai_family == AF_INET, let sin = UnsafeRawPointer(ai.ai_addr)?.assumingMemoryBound(to: sockaddr_in.self) {
-            var addr = sin.pointee.sin_addr
-            if inet_ntop(AF_INET, &addr, &buf, socklen_t(buf.count)) != nil {
-                return String(cString: buf)
+        var cursor: UnsafeMutablePointer<addrinfo>? = head
+        while let current = cursor {
+            let ai = current.pointee
+            if ai.ai_family == AF_INET,
+               let sin = UnsafeRawPointer(ai.ai_addr)?.assumingMemoryBound(to: sockaddr_in.self)
+            {
+                var addr = sin.pointee.sin_addr
+                if inet_ntop(AF_INET, &addr, &buf, socklen_t(buf.count)) != nil {
+                    return String(cString: buf)
+                }
+            } else if ai.ai_family == AF_INET6,
+                      let sin6 = UnsafeRawPointer(ai.ai_addr)?.assumingMemoryBound(to: sockaddr_in6.self)
+            {
+                var addr = sin6.pointee.sin6_addr
+                if inet_ntop(AF_INET6, &addr, &buf, socklen_t(buf.count)) != nil {
+                    return String(cString: buf)
+                }
             }
-        } else if ai.ai_family == AF_INET6, let sin6 = UnsafeRawPointer(ai.ai_addr)?.assumingMemoryBound(to: sockaddr_in6.self) {
-            var addr = sin6.pointee.sin6_addr
-            if inet_ntop(AF_INET6, &addr, &buf, socklen_t(buf.count)) != nil {
-                return String(cString: buf)
-            }
+            cursor = ai.ai_next
         }
         return nil
     }

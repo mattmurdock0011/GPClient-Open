@@ -126,6 +126,7 @@ pub fn managed_policy_candidates(config_dir: &Path) -> Vec<PathBuf> {
     paths
 }
 
+#[cfg(not(all(unix, not(any(target_os = "android", target_os = "ios")))))]
 fn is_policy_file_trusted(path: &Path) -> bool {
     #[cfg(windows)]
     {
@@ -134,32 +135,6 @@ fn is_policy_file_trusted(path: &Path) -> bool {
         }
         true
     }
-    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let Some(parent) = path.parent() else {
-            return false;
-        };
-        let Ok(parent_meta) = fs::symlink_metadata(parent) else {
-            return false;
-        };
-        if parent_meta.file_type().is_symlink()
-            || !parent_meta.is_dir()
-            || (parent_meta.mode() & 0o022) != 0
-        {
-            return false;
-        }
-        if let Ok(meta) = fs::symlink_metadata(path) {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return false;
-            }
-            let mode = meta.mode();
-            // Require non-group/world-writable file; owner must be root (0) or current uid.
-            let my_uid = unsafe { libc::getuid() };
-            return (meta.uid() == 0 || meta.uid() == my_uid) && (mode & 0o022) == 0;
-        }
-        false
-    }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
         let _ = path;
@@ -167,15 +142,72 @@ fn is_policy_file_trusted(path: &Path) -> bool {
     }
 }
 
+#[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+fn read_trusted_unix_policy_file(path: &Path) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let euid = unsafe { libc::geteuid() };
+    // Verify every ancestor directory up to `/` is not a symlink and not group/world-writable.
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        let Ok(dm) = fs::symlink_metadata(dir) else {
+            return None;
+        };
+        if dm.file_type().is_symlink() || !dm.is_dir() || (dm.mode() & 0o022) != 0 {
+            return None;
+        }
+        if dm.uid() != 0 && (euid == 0 || dm.uid() != euid) {
+            return None;
+        }
+        cur = dir.parent();
+    }
+
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || (meta.mode() & 0o022) != 0 {
+        return None;
+    }
+    if meta.uid() != 0 && (euid == 0 || meta.uid() != euid) {
+        return None;
+    }
+    let mut raw = String::new();
+    let mut limited = (&mut file).take(2 * 1024 * 1024);
+    limited.read_to_string(&mut raw).ok()?;
+    Some(raw)
+}
+
 pub fn load_managed_policy(config_dir: &Path) -> Option<ManagedPolicy> {
     for candidate in managed_policy_candidates(config_dir) {
-        if !is_policy_file_trusted(&candidate) {
+        #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+        {
+            if let Some(raw) = read_trusted_unix_policy_file(&candidate)
+                && let Ok(policy) = serde_json::from_str::<ManagedPolicy>(&raw)
+            {
+                return Some(policy);
+            }
             continue;
         }
-        if let Ok(raw) = fs::read_to_string(&candidate)
-            && let Ok(policy) = serde_json::from_str::<ManagedPolicy>(&raw)
+        #[cfg(not(all(unix, not(any(target_os = "android", target_os = "ios")))))]
         {
-            return Some(policy);
+            if !is_policy_file_trusted(&candidate) {
+                if candidate.exists() {
+                    eprintln!(
+                        "[GPClient Open] Ignoring untrusted managed-profiles.json at {}",
+                        candidate.display()
+                    );
+                }
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(&candidate)
+                && let Ok(policy) = serde_json::from_str::<ManagedPolicy>(&raw)
+            {
+                return Some(policy);
+            }
         }
     }
     None

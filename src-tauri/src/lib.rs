@@ -66,6 +66,10 @@ pub fn run() {
 
             #[cfg(desktop)]
             {
+                // Sweep any stale Windows NRPT split-DNS rules left behind by a prior crash/power loss.
+                #[cfg(windows)]
+                backend::openconnect::cleanup_stale_windows_nrpt_rules_async();
+
                 let args: Vec<String> = std::env::args().collect();
                 let start_hidden = args.iter().any(|a| a == "--minimized")
                     || (initial_settings.on_manual_launch == "minimized"
@@ -1093,15 +1097,21 @@ fn open_desktop_saml_window(
                     std::sync::atomic::Ordering::SeqCst,
                     std::sync::atomic::Ordering::SeqCst,
                 );
-                *ACTIVE_SAML_URL.lock().unwrap() = None;
+                *ACTIVE_SAML_URL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                let mut submitted = false;
                 if let Some(st) = app_for_nav.try_state::<AppState>() {
                     let _ = st.backend.submit_saml(&cookie, user.as_deref());
+                    submitted = true;
                 }
                 cookie.zeroize();
                 if let Some(ref mut u) = user {
                     u.zeroize();
                 }
-                if let Some(w) = app_for_nav.get_webview_window(&label_for_nav) {
+                // `submit_saml` transitions state and triggers `close_all_desktop_saml_windows`;
+                // only close directly if state was unavailable to avoid double-closing the WebView.
+                if !submitted
+                    && let Some(w) = app_for_nav.get_webview_window(&label_for_nav)
+                {
                     let _ = w.close();
                 }
                 return false;

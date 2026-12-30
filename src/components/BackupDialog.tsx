@@ -24,6 +24,9 @@ export function BackupDialog({
 }: BackupDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const exportTabRef = useRef<HTMLButtonElement>(null);
+  const importTabRef = useRef<HTMLButtonElement>(null);
+  const fileReadGenRef = useRef<number>(0);
 
   const [mode, setMode] = useState<"export" | "import">("export");
   const [passphrase, setPassphrase] = useState("");
@@ -51,7 +54,9 @@ export function BackupDialog({
       dlg.showModal();
     }
     if (!open && dlg.open) {
+      fileReadGenRef.current += 1;
       setPassphrase("");
+      setShowPass(false);
       setImportFileText("");
       setImportFileName("");
       dlg.close();
@@ -64,7 +69,8 @@ export function BackupDialog({
     e.preventDefault();
     setError(null);
     setStatusMsg(null);
-    if (profiles.length === 0) {
+    const exportableProfiles = profiles.filter((p) => !p.managed);
+    if (exportableProfiles.length === 0) {
       setError(t.errNoProfiles);
       return;
     }
@@ -76,8 +82,8 @@ export function BackupDialog({
     try {
       let passwordsById: Record<string, string | null> = {};
       if (includePasswords) {
-        const idsWithPasswords = profiles
-          .filter((p) => p.hasSavedPassword && !p.managed)
+        const idsWithPasswords = exportableProfiles
+          .filter((p) => p.hasSavedPassword)
           .map((p) => p.id);
         if (idsWithPasswords.length > 0) {
           // Rust enforces biometric verification ONCE for the entire batch on Android.
@@ -95,7 +101,7 @@ export function BackupDialog({
         }
       }
       const encryptedJson = await createEncryptedBackupFile(
-        profiles,
+        exportableProfiles,
         passwordsById,
         passphrase
       );
@@ -111,7 +117,7 @@ export function BackupDialog({
       document.body.removeChild(a);
       window.setTimeout(() => URL.revokeObjectURL(url), 5000);
       setPassphrase("");
-      setStatusMsg(t.exportDone.replace("{count}", String(profiles.length)));
+      setStatusMsg(t.exportDone.replace("{count}", String(exportableProfiles.length)));
     } catch (err) {
       setError(String(err));
     } finally {
@@ -123,6 +129,7 @@ export function BackupDialog({
     const f = e.target.files?.[0];
     e.target.value = "";
     if (!f) return;
+    const readGen = ++fileReadGenRef.current;
     if (f.size > 10 * 1024 * 1024) {
       setImportFileName("");
       setImportFileText("");
@@ -133,8 +140,12 @@ export function BackupDialog({
     setError(null);
     setStatusMsg(null);
     const reader = new FileReader();
-    reader.onload = () => setImportFileText(String(reader.result || ""));
+    reader.onload = () => {
+      if (fileReadGenRef.current !== readGen) return;
+      setImportFileText(String(reader.result || ""));
+    };
     reader.onerror = () => {
+      if (fileReadGenRef.current !== readGen) return;
       setImportFileText("");
       setError(t.errInvalidFile);
     };
@@ -196,37 +207,75 @@ export function BackupDialog({
         </div>
 
         <div className="dialog-body">
-          <div className="segmented" role="tablist">
+          <div className="segmented" role="tablist" aria-label={t.title}>
             <button
+              ref={exportTabRef}
+              id="backup-tab-export"
               type="button"
               role="tab"
+              tabIndex={mode === "export" ? 0 : -1}
               aria-selected={mode === "export"}
+              aria-controls="backup-tabpanel"
               className={`segmented-btn ${mode === "export" ? "active" : ""}`}
               onClick={() => {
                 setMode("export");
                 setPassphrase("");
+                setShowPass(false);
                 setError(null);
                 setStatusMsg(null);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "ArrowRight" || e.key === "ArrowLeft" || e.key === "End") {
+                  e.preventDefault();
+                  setMode("import");
+                  setPassphrase("");
+                  setShowPass(false);
+                  setError(null);
+                  setStatusMsg(null);
+                  importTabRef.current?.focus();
+                }
               }}
             >
               {t.exportTab}
             </button>
             <button
+              ref={importTabRef}
+              id="backup-tab-import"
               type="button"
               role="tab"
+              tabIndex={mode === "import" ? 0 : -1}
               aria-selected={mode === "import"}
+              aria-controls="backup-tabpanel"
               className={`segmented-btn ${mode === "import" ? "active" : ""}`}
               onClick={() => {
                 setMode("import");
                 setPassphrase("");
+                setShowPass(false);
                 setError(null);
                 setStatusMsg(null);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "Home") {
+                  e.preventDefault();
+                  setMode("export");
+                  setPassphrase("");
+                  setShowPass(false);
+                  setError(null);
+                  setStatusMsg(null);
+                  exportTabRef.current?.focus();
+                }
               }}
             >
               {t.importTab}
             </button>
           </div>
 
+          <div
+            id="backup-tabpanel"
+            role="tabpanel"
+            aria-labelledby={mode === "export" ? "backup-tab-export" : "backup-tab-import"}
+            style={{ display: "contents" }}
+          >
           <p className="setting-desc" style={{ margin: 0 }}>
             {mode === "export" ? t.exportDesc : t.importDesc}
           </p>
@@ -299,6 +348,7 @@ export function BackupDialog({
                 {showPass ? <IconEyeOff /> : <IconEye />}
               </button>
             </div>
+          </div>
           </div>
         </div>
 

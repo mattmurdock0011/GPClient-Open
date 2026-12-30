@@ -37,6 +37,7 @@ interface ConnectViewProps {
   receivedSmsOtp?: { code: string; seq: number } | null;
   sessionExpiryWarnMinutes?: number;
   setupHint?: string | null;
+  pauseTotpPolling?: boolean;
   dict: Dictionary;
   onSelectProfile: (id: string) => void;
   onTogglePin: (id: string) => void;
@@ -92,6 +93,7 @@ export function ConnectView({
   receivedSmsOtp = null,
   sessionExpiryWarnMinutes = 10,
   setupHint = null,
+  pauseTotpPolling = false,
   dict,
   onSelectProfile,
   onTogglePin,
@@ -131,11 +133,28 @@ export function ConnectView({
   const [probingGateways, setProbingGateways] = useState(false);
   const smsInputRef = useRef<HTMLInputElement>(null);
   const smsSubmitBtnRef = useRef<HTMLButtonElement>(null);
+  const gwProbeGenRef = useRef<number>(0);
 
   const selectedProfile = useMemo(
     () => profiles.find((p) => p.id === activeProfileId) ?? profiles[0] ?? null,
     [profiles, activeProfileId]
   );
+
+  const isBusyOrConnected =
+    status.state === "connected" ||
+    status.state === "connecting" ||
+    status.state === "waiting_for_sms" ||
+    status.state === "verifying_sms" ||
+    status.state === "waiting_for_gateway_selection" ||
+    status.state === "waiting_for_saml" ||
+    status.state === "waiting_for_cert_approval";
+
+  const activeStatusProfile = useMemo(() => {
+    if (isBusyOrConnected && status.activeProfileId) {
+      return profiles.find((p) => p.id === status.activeProfileId) ?? selectedProfile;
+    }
+    return selectedProfile;
+  }, [isBusyOrConnected, status.activeProfileId, profiles, selectedProfile]);
 
   const availableEnvs = useMemo(() => {
     const present = new Set<string>();
@@ -172,6 +191,7 @@ export function ConnectView({
       setBwHistory([]);
       return;
     }
+    setNowMs(Date.now());
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, [status.state]);
@@ -214,39 +234,62 @@ export function ConnectView({
   }, [bwHistory, status.rxBps, status.txBps]);
 
   useEffect(() => {
-    if (!selectedProfile?.hasTotpSecret) {
-      setLiveTotp(null);
+    if (pauseTotpPolling || !activeStatusProfile?.hasTotpSecret) {
+      if (!activeStatusProfile?.hasTotpSecret) setLiveTotp(null);
       return;
     }
     let active = true;
-    const poll = async () => {
+    let fetching = false;
+    const fetchOnce = async () => {
+      if (!active || fetching || document.visibilityState === "hidden") return;
+      fetching = true;
       try {
-        const snap = await vpnApi.getProfileTotpCode(selectedProfile.id);
+        const snap = await vpnApi.getProfileTotpCode(activeStatusProfile.id);
         if (active) setLiveTotp(snap);
       } catch {
         if (active) setLiveTotp(null);
+      } finally {
+        fetching = false;
       }
     };
-    void poll();
-    const id = window.setInterval(() => void poll(), 1000);
+    void fetchOnce();
+    const id = window.setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      setLiveTotp((prev) => {
+        if (!prev || prev.secondsRemaining <= 1) {
+          void fetchOnce();
+          return prev;
+        }
+        return { ...prev, secondsRemaining: prev.secondsRemaining - 1 };
+      });
+    }, 1000);
+    const onVis = () => {
+      if (document.visibilityState === "visible") void fetchOnce();
+    };
+    document.addEventListener("visibilitychange", onVis);
     return () => {
       active = false;
       window.clearInterval(id);
+      document.removeEventListener("visibilitychange", onVis);
     };
-  }, [selectedProfile?.id, selectedProfile?.hasTotpSecret]);
+  }, [pauseTotpPolling, activeStatusProfile?.id, activeStatusProfile?.hasTotpSecret]);
 
   const probePendingGateways = async (gws: typeof status.pendingGateways) => {
     if (gws.length === 0) return;
+    const gen = ++gwProbeGenRef.current;
     setProbingGateways(true);
     try {
       const results = await vpnApi.probeGatewaysLatency(gws);
+      if (gwProbeGenRef.current !== gen) return;
       const next: Record<string, number | null> = {};
       for (const r of results) {
         next[r.host] = r.latencyMs;
       }
       setGatewayLatencies(next);
+    } catch {
+      // Ignore transient network failures during latency probing
     } finally {
-      setProbingGateways(false);
+      if (gwProbeGenRef.current === gen) setProbingGateways(false);
     }
   };
 
@@ -290,6 +333,9 @@ export function ConnectView({
       setSelectedGateway(status.pendingGateways[0].name);
       setGatewayLatencies({});
       void probePendingGateways(status.pendingGateways);
+    } else {
+      gwProbeGenRef.current += 1;
+      setProbingGateways(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [status.state, pendingGatewaysKey]);
@@ -300,15 +346,6 @@ export function ConnectView({
     setSmsAutoFilled(true);
     window.setTimeout(() => smsSubmitBtnRef.current?.focus(), 60);
   }, [status.state, receivedSmsOtp]);
-
-  const isBusyOrConnected =
-    status.state === "connected" ||
-    status.state === "connecting" ||
-    status.state === "waiting_for_sms" ||
-    status.state === "verifying_sms" ||
-    status.state === "waiting_for_gateway_selection" ||
-    status.state === "waiting_for_saml" ||
-    status.state === "waiting_for_cert_approval";
 
   const statusGlyphKind: "connected" | "warning" | "error" | "idle" =
     status.state === "connected"
@@ -328,6 +365,7 @@ export function ConnectView({
 
   const handlePrimaryAction = async () => {
     setActionError(null);
+    setShowQuickPassword(false);
     if (isBusyOrConnected) {
       try {
         await onDisconnect();
@@ -407,10 +445,12 @@ export function ConnectView({
           </div>
           {setupHint && <span className="field-help">{setupHint}</span>}
           <div className="banner-actions">
-            <button type="button" className="btn btn-primary" onClick={() => void onLaunchSetup()}>
-              <IconDownload size={14} />
-              <span>{dict.connect.setupOpenConnectBtn}</span>
-            </button>
+            {!envInfo.lockedSettings?.includes("openconnectPath") && (
+              <button type="button" className="btn btn-primary" onClick={() => void onLaunchSetup()}>
+                <IconDownload size={14} />
+                <span>{dict.connect.setupOpenConnectBtn}</span>
+              </button>
+            )}
             <button type="button" className="btn" onClick={() => void onRefreshEnv()}>
               <IconRefresh size={14} />
               <span>{dict.connect.rescanEngineBtn}</span>
@@ -435,7 +475,7 @@ export function ConnectView({
                       ? `${selectedProfile.name} (${selectedProfile.server})`
                       : dict.connect.emptyTitle)}
                 </p>
-                {liveTotp && selectedProfile?.hasTotpSecret && (
+                {liveTotp && activeStatusProfile?.hasTotpSecret && (
                   <button
                     type="button"
                     className="totp-live-pill totp-live-pill-inline"
@@ -552,7 +592,10 @@ export function ConnectView({
                 <button
                   type="button"
                   className="btn btn-sm btn-primary"
-                  onClick={() => void onRefreshSession()}
+                  onClick={() => {
+                    setActionError(null);
+                    void onRefreshSession().catch((err) => setActionError(String(err)));
+                  }}
                 >
                   <IconRefresh size={12} />
                   <span>{dict.connect.refreshSessionBtn}</span>
@@ -827,7 +870,7 @@ export function ConnectView({
               {dict.connect.certFingerprint}: {status.pendingCertPin}
             </div>
           )}
-          {!selectedProfile?.managed && (
+          {!activeStatusProfile?.managed && (
             <label className="checkbox-row">
               <input
                 type="checkbox"
@@ -846,7 +889,7 @@ export function ConnectView({
                 try {
                   await onRespondCert(
                     true,
-                    !selectedProfile?.managed && saveCertPin,
+                    !activeStatusProfile?.managed && saveCertPin,
                     status.pendingCertPin
                   );
                 } catch (err) {
@@ -896,7 +939,7 @@ export function ConnectView({
                         void handlePrimaryAction();
                       }
                     }}
-                    autoComplete="current-password"
+                    autoComplete="off"
                   />
                   <button
                     type="button"
@@ -942,6 +985,7 @@ export function ConnectView({
           <div className="env-filter-bar" role="group" aria-label={dict.profileDialog.environmentLabel}>
             <button
               type="button"
+              aria-pressed={envFilter === "all"}
               className={`env-filter-chip ${envFilter === "all" ? "active" : ""}`}
               onClick={() => setEnvFilter("all")}
             >
@@ -951,6 +995,7 @@ export function ConnectView({
               <button
                 key={env}
                 type="button"
+                aria-pressed={envFilter === env}
                 className={`env-filter-chip ${envFilter === env ? "active" : ""}`}
                 onClick={() => setEnvFilter(env)}
               >
@@ -991,6 +1036,12 @@ export function ConnectView({
                   <span>{dict.connect.importQrBtn}</span>
                 </button>
               </div>
+            </div>
+          </div>
+        ) : filteredProfiles.length === 0 ? (
+          <div className="setting-group">
+            <div className="setting-row">
+              <span className="setting-desc">{dict.connect.noSearchResults}</span>
             </div>
           </div>
         ) : (

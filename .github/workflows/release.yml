@@ -7,9 +7,8 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.9.6)"
+        description: "Release tag (e.g. v1.9.11)"
         required: true
-        default: "v1.9.6"
 
 permissions:
   contents: read
@@ -27,6 +26,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          persist-credentials: false
 
       - name: Prepare draft GitHub Release
         id: create
@@ -44,6 +44,22 @@ jobs:
             echo "Invalid release tag format: $TAG" >&2
             exit 1
           fi
+
+          python3 - "${TAG#v}" <<'PY'
+          import json, re, sys
+          expected = sys.argv[1]
+          pkg_ver = json.load(open("package.json", encoding="utf-8"))["version"]
+          tauri_ver = json.load(open("src-tauri/tauri.conf.json", encoding="utf-8"))["version"]
+          cargo_text = open("src-tauri/Cargo.toml", encoding="utf-8").read()
+          m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo_text)
+          cargo_ver = m.group(1) if m else ""
+          if not (pkg_ver == expected and tauri_ver == expected and cargo_ver == expected):
+              sys.stderr.write(
+                  f"Version mismatch for tag v{expected}: package.json={pkg_ver}, "
+                  f"tauri.conf.json={tauri_ver}, Cargo.toml={cargo_ver}\n"
+              )
+              sys.exit(1)
+          PY
 
           SECTION=$(python3 - "$TAG" <<'PY'
           import sys
@@ -131,6 +147,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -183,6 +200,7 @@ jobs:
           RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
           TAG: ${{ needs.create-release.outputs.tag }}
         run: |
+          $ErrorActionPreference = 'Stop'
           $ver = $env:TAG.TrimStart('v')
           $stage = "portable-stage"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
@@ -193,6 +211,9 @@ jobs:
           $zipName = "GPClient-Open_${ver}_windows-x64-portable.zip"
           Compress-Archive -Path "$stage/*" -DestinationPath $zipName -Force
           gh release upload $env:TAG $zipName --clobber
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release upload failed with exit code $LASTEXITCODE"
+          }
           Write-Host "Uploaded ${zipName}"
 
   android-build:
@@ -205,6 +226,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -363,5 +385,5 @@ jobs:
 
           gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
             -F draft=false \
-            -f make_latest=true >/dev/null
+            -f make_latest=legacy >/dev/null
           echo "Release ${RELEASE_ID} published with SHA256SUMS.txt."

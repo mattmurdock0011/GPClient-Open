@@ -76,10 +76,14 @@ object SmsConsentBridge {
                                         Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
                                         Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
                                 )) != 0
-                                if (resolved?.packageName != "com.google.android.gms" || hasDangerousFlags) {
+                                if (resolved?.packageName != "com.google.android.gms"
+                                    || hasDangerousFlags
+                                    || consentIntent.selector != null
+                                ) {
                                     Log.w(TAG, "Rejected untrusted SMS consent intent target: ${resolved?.packageName}")
                                     return
                                 }
+                                consentIntent.component = resolved
                                 act.runOnUiThread {
                                     try {
                                         @Suppress("DEPRECATION")
@@ -130,12 +134,27 @@ object SmsConsentBridge {
                 }
                 .addOnFailureListener { err ->
                     Log.w(TAG, "SMS User Consent unavailable on this device: ${err.message}")
-                    stopListening(appCtx)
+                    stopListeningIfMatch(appCtx, receiver)
                 }
             true
         } catch (e: Throwable) {
             Log.w(TAG, "startListening failed: ${e.message}")
             false
+        }
+    }
+
+    private fun stopListeningIfMatch(context: Context?, expected: BroadcastReceiver) {
+        synchronized(lock) {
+            if (registeredReceiver !== expected) return
+            val ctx = registeredAppContext ?: context?.applicationContext
+            registeredReceiver = null
+            registeredAppContext = null
+            if (ctx != null) {
+                try {
+                    ctx.unregisterReceiver(expected)
+                } catch (_: Throwable) {
+                }
+            }
         }
     }
 

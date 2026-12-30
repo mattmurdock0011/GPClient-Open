@@ -43,7 +43,7 @@ const tauriConfPath = path.join(root, "src-tauri", "tauri.conf.json");
 const plistDest = path.join(extDest, "Info.plist");
 if (fs.existsSync(tauriConfPath) && fs.existsSync(plistDest)) {
   const conf = JSON.parse(fs.readFileSync(tauriConfPath, "utf8"));
-  const ver = String(conf.version || "1.9.10");
+  const ver = String(conf.version || "1.9.11");
   const parts = ver.split(".").map((n) => Number.parseInt(n, 10) || 0);
   const buildCode = String((parts[0] || 0) * 10000 + (parts[1] || 0) * 100 + (parts[2] || 0));
   let plist = fs.readFileSync(plistDest, "utf8");
@@ -56,6 +56,47 @@ if (fs.existsSync(tauriConfPath) && fs.existsSync(plistDest)) {
     `$1${buildCode}$2`
   );
   fs.writeFileSync(plistDest, plist, "utf8");
+}
+
+// Inject AppIdentifierPrefix, Face ID, and Camera usage strings into the main iOS app Info.plist
+// so IosSecurityBridge.resolvedAccessGroup(), Face ID unlock, and QR camera scanning work reliably.
+const findMainAppPlists = (dir) => {
+  const results = [];
+  if (!fs.existsSync(dir)) return results;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (entry.name === "PacketTunnelExtension" || entry.name.endsWith(".xcodeproj")) continue;
+      results.push(...findMainAppPlists(full));
+    } else if (entry.name === "Info.plist") {
+      results.push(full);
+    }
+  }
+  return results;
+};
+
+const requiredMainPlistEntries = [
+  ["AppIdentifierPrefix", "$(AppIdentifierPrefix)"],
+  ["NSFaceIDUsageDescription", "Unlock GPClient Open and protect exported VPN credentials."],
+  ["NSCameraUsageDescription", "Scan VPN profile and TOTP authenticator QR codes."],
+];
+
+for (const appPlistPath of findMainAppPlists(appleRoot)) {
+  let content = fs.readFileSync(appPlistPath, "utf8");
+  let changed = false;
+  for (const [key, val] of requiredMainPlistEntries) {
+    if (!content.includes(`<key>${key}</key>`)) {
+      const idx = content.lastIndexOf("</dict>");
+      if (idx !== -1) {
+        const snippet = `\t<key>${key}</key>\n\t<string>${val}</string>\n`;
+        content = content.slice(0, idx) + snippet + content.slice(idx);
+        changed = true;
+      }
+    }
+  }
+  if (changed) {
+    fs.writeFileSync(appPlistPath, content, "utf8");
+  }
 }
 
 console.log("Synced iOS PacketTunnelProvider, Keychain/Biometric bridge, C-ABI header, and entitlements.");

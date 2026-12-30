@@ -176,7 +176,15 @@ export function AppSelect<T extends string>({
       setOpen(false);
     } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
       const ch = e.key.toLowerCase();
-      const idx = options.findIndex((o) => o.label.toLowerCase().startsWith(ch));
+      const start = ((open ? highlightedIdx : selectedIndex) + 1) % options.length;
+      let idx = -1;
+      for (let offset = 0; offset < options.length; offset++) {
+        const cand = (start + offset) % options.length;
+        if (options[cand].label.toLowerCase().startsWith(ch)) {
+          idx = cand;
+          break;
+        }
+      }
       if (idx >= 0) {
         if (open) setHighlightedIdx(idx);
         else onChange(options[idx].value);
@@ -235,6 +243,7 @@ export function AppSelect<T extends string>({
                 id={`${listboxId}-opt-${idx}`}
                 type="button"
                 role="option"
+                tabIndex={-1}
                 aria-selected={isSelected}
                 data-opt-idx={idx}
                 className={`app-select-option ${isSelected ? "selected" : ""} ${

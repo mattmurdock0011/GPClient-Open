@@ -240,7 +240,9 @@ pub fn parse_cstp_connect_headers(raw_headers: &str) -> Result<CstpTunnelConfig,
         let val = v.trim();
         match key.as_str() {
             "x-cstp-address" => {
-                if let Ok(ip) = val.parse::<std::net::Ipv4Addr>() {
+                if let Ok(ip) = val.parse::<std::net::Ipv4Addr>()
+                    && crate::backend::gp_auth::is_usable_tunnel_ipv4(ip)
+                {
                     ip_address = ip.to_string();
                 }
             }
@@ -251,7 +253,10 @@ pub fn parse_cstp_connect_headers(raw_headers: &str) -> Result<CstpTunnelConfig,
                     }
             }
             "x-cstp-dns" => {
-                if let Ok(ip) = val.parse::<std::net::Ipv4Addr>() {
+                if dns_servers.len() < 8
+                    && let Ok(ip) = val.parse::<std::net::Ipv4Addr>()
+                    && crate::backend::gp_auth::is_usable_tunnel_ipv4(ip)
+                {
                     let s = ip.to_string();
                     if !dns_servers.iter().any(|d| d == &s) {
                         dns_servers.push(s);
@@ -259,7 +264,8 @@ pub fn parse_cstp_connect_headers(raw_headers: &str) -> Result<CstpTunnelConfig,
                 }
             }
             "x-cstp-split-include" => {
-                if let Some((net, mask)) = val.split_once('/')
+                if include_routes.len() < 512
+                    && let Some((net, mask)) = val.split_once('/')
                     && let Ok(net_ip) = net.trim().parse::<std::net::Ipv4Addr>()
                     && let Some(prefix) = netmask_to_prefix(mask)
                 {
@@ -272,7 +278,8 @@ pub fn parse_cstp_connect_headers(raw_headers: &str) -> Result<CstpTunnelConfig,
                 }
             }
             "x-cstp-split-exclude" => {
-                if let Some((net, mask)) = val.split_once('/')
+                if exclude_routes.len() < 512
+                    && let Some((net, mask)) = val.split_once('/')
                     && let Ok(net_ip) = net.trim().parse::<std::net::Ipv4Addr>()
                     && let Some(prefix) = netmask_to_prefix(mask)
                 {

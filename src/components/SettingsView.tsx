@@ -42,7 +42,7 @@ interface SettingsViewProps {
   biometricAvailable: boolean;
   setupHint: string | null;
   dict: Dictionary;
-  onUpdateSettings: (next: AppSettings) => Promise<void>;
+  onUpdateSettings: (partial: Partial<AppSettings>) => Promise<void>;
   onResetSettings: () => Promise<void>;
   onClearSessionHistory: () => Promise<void>;
   onRevokePin: (profile: VpnProfile) => Promise<void>;
@@ -153,6 +153,25 @@ export function SettingsView({
   const [proxyDraft, setProxyDraft] = useState(settings.proxyUrl ?? "");
   const [hipScriptDraft, setHipScriptDraft] = useState(settings.hipScriptPath ?? "");
   const [ocPathDraft, setOcPathDraft] = useState(settings.openconnectPath ?? "");
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+  const bioToggleInFlightRef = useRef<boolean>(false);
+
+  const latestDraftsRef = useRef({
+    proxyUrl: proxyDraft,
+    hipScriptPath: hipScriptDraft,
+    openconnectPath: ocPathDraft,
+    savedProxyUrl: settings.proxyUrl ?? "",
+    savedHipScriptPath: settings.hipScriptPath ?? "",
+    savedOpenconnectPath: settings.openconnectPath ?? "",
+  });
+  latestDraftsRef.current = {
+    proxyUrl: proxyDraft,
+    hipScriptPath: hipScriptDraft,
+    openconnectPath: ocPathDraft,
+    savedProxyUrl: settings.proxyUrl ?? "",
+    savedHipScriptPath: settings.hipScriptPath ?? "",
+    savedOpenconnectPath: settings.openconnectPath ?? "",
+  };
 
   useEffect(() => {
     setProxyDraft(settings.proxyUrl ?? "");
@@ -164,9 +183,31 @@ export function SettingsView({
     setOcPathDraft(settings.openconnectPath ?? "");
   }, [settings.openconnectPath]);
 
+  useEffect(() => {
+    setSettingsError(null);
+  }, [section]);
+
   const patch = (partial: Partial<AppSettings>) => {
-    void onUpdateSettings({ ...settings, ...partial }).catch(() => {});
+    setSettingsError(null);
+    void onUpdateSettings(partial).catch((err) => {
+      setSettingsError(String(err));
+    });
   };
+  const patchRef = useRef(patch);
+  patchRef.current = patch;
+
+  useEffect(() => {
+    return () => {
+      const d = latestDraftsRef.current;
+      const dirty: Partial<AppSettings> = {};
+      if (d.proxyUrl !== d.savedProxyUrl) dirty.proxyUrl = d.proxyUrl;
+      if (d.hipScriptPath !== d.savedHipScriptPath) dirty.hipScriptPath = d.hipScriptPath;
+      if (d.openconnectPath !== d.savedOpenconnectPath) dirty.openconnectPath = d.openconnectPath;
+      if (Object.keys(dirty).length > 0) {
+        patchRef.current(dirty);
+      }
+    };
+  }, [section]);
 
   const handlePickCertificate = async () => {
     try {
@@ -293,6 +334,12 @@ export function SettingsView({
 
   return (
     <div className="content-container">
+      {settingsError && (
+        <div className="notice-banner error" role="alert">
+          <IconInfo size={16} />
+          <span>{settingsError}</span>
+        </div>
+      )}
       {/* 1. GENERAL */}
       {section === "settings/general" && (
         <>
@@ -603,13 +650,17 @@ export function SettingsView({
                   <input
                     id="inp-proxy-url"
                     type="text"
-                    className="text-input mono"
-                    style={{ maxWidth: 260, width: "100%" }}
+                    className="text-input mono settings-inline-input"
                     value={proxyDraft}
                     disabled={lockedSet.has("proxyUrl")}
                     onChange={(e) => setProxyDraft(e.target.value)}
                     onBlur={() => {
                       if (proxyDraft !== (settings.proxyUrl ?? "")) {
+                        patch({ proxyUrl: proxyDraft });
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && proxyDraft !== (settings.proxyUrl ?? "")) {
                         patch({ proxyUrl: proxyDraft });
                       }
                     }}
@@ -897,7 +948,7 @@ export function SettingsView({
                 </div>
                 <div className="setting-control setting-control-inline">
                   <span className="setting-desc desktop-only">
-                    {hasCustomTunables ? "Custom" : dict.common.standardLabel}
+                    {hasCustomTunables ? dict.common.customLabel : dict.common.standardLabel}
                   </span>
                   <button
                     type="button"
@@ -978,13 +1029,17 @@ export function SettingsView({
                           <input
                             id="inp-hip-script"
                             type="text"
-                            className="text-input mono"
-                            style={{ maxWidth: 220, width: "100%" }}
+                            className="text-input mono settings-inline-input"
                             value={hipScriptDraft}
                             disabled={lockedSet.has("allowDesktopHooks") || !settings.allowDesktopHooks}
                             onChange={(e) => setHipScriptDraft(e.target.value)}
                             onBlur={() => {
                               if (hipScriptDraft !== settings.hipScriptPath) {
+                                patch({ hipScriptPath: hipScriptDraft });
+                              }
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && hipScriptDraft !== settings.hipScriptPath) {
                                 patch({ hipScriptPath: hipScriptDraft });
                               }
                             }}
@@ -1092,11 +1147,20 @@ export function SettingsView({
                   onLabel={dict.common.on}
                   offLabel={dict.common.off}
                   onChange={async (v) => {
-                    const ok = await vpnApi.authenticateBiometric(
-                      dict.settings.auth.biometricLockTitle,
-                      dict.settings.auth.biometricLockDesc
-                    );
-                    if (ok) patch({ biometricLock: v });
+                    if (bioToggleInFlightRef.current) return;
+                    bioToggleInFlightRef.current = true;
+                    setSettingsError(null);
+                    try {
+                      const ok = await vpnApi.authenticateBiometric(
+                        dict.settings.auth.biometricLockTitle,
+                        dict.settings.auth.biometricLockDesc
+                      );
+                      if (ok) patch({ biometricLock: v });
+                    } catch (err) {
+                      setSettingsError(String(err));
+                    } finally {
+                      bioToggleInFlightRef.current = false;
+                    }
                   }}
                 />
               )}
@@ -1496,11 +1560,11 @@ export function SettingsView({
                                 : [{ name: "OpenConnect", extensions: ["*"] }];
                             const picked = await vpnApi.pickFile(filters);
                             if (picked) {
-                              await onUpdateSettings({ ...settings, openconnectPath: picked });
+                              await onUpdateSettings({ openconnectPath: picked });
                               await onRefreshEnv();
                             }
-                          } catch {
-                            // Ignore picker/update failure
+                          } catch (err) {
+                            setSettingsError(String(err));
                           }
                         }}
                       >
@@ -1519,6 +1583,11 @@ export function SettingsView({
                           patch({ openconnectPath: ocPathDraft });
                         }
                       }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && ocPathDraft !== settings.openconnectPath) {
+                          patch({ openconnectPath: ocPathDraft });
+                        }
+                      }}
                       spellCheck={false}
                     />
                     {envInfo?.openconnectVersion && (
@@ -1526,7 +1595,7 @@ export function SettingsView({
                     )}
                     {setupHint && <span className="field-help">{setupHint}</span>}
                     <div className="banner-actions" style={{ marginTop: 6 }}>
-                      {!envInfo?.openconnectAvailable && (
+                      {!envInfo?.openconnectAvailable && !lockedSet.has("openconnectPath") && (
                         <button type="button" className="btn btn-primary" onClick={() => void onLaunchSetup()}>
                           <IconDownload size={14} />
                           <span>{dict.connect.setupOpenConnectBtn}</span>
@@ -1595,7 +1664,7 @@ export function SettingsView({
               <div className="about-title-row">
                 <h1 className="about-title">{dict.appName}</h1>
                 <span className="about-version">
-                  v{envInfo?.appVersion || "1.9.10"}
+                  v{envInfo?.appVersion || "1.9.11"}
                 </span>
                 <span className="tag saved">{dict.settings.about.openSourceBadge}</span>
               </div>
@@ -1729,7 +1798,7 @@ export function SettingsView({
               <h2 className="section-heading">{dict.settings.about.platformHeading}</h2>
               <div className="setting-group">
                 <div className="setting-row">
-                  <span className="setting-title">Backend / OS</span>
+                  <span className="setting-title">{dict.settings.about.platformBackendLabel}</span>
                   <span className="setting-mono">
                     {envInfo.backendKind} ({envInfo.os}/{envInfo.arch})
                   </span>

@@ -11,8 +11,7 @@ use crate::models::{
 };
 
 static SCRUB_AUTH_HEADER_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(Authorization|Proxy-Authorization)\s*:\s*(?:(?:Bearer|Basic|Digest|Negotiate|NTLM)\s+)?[^\s;\r\n]+")
-        .unwrap()
+    Regex::new(r"(?i)\b(Authorization|Proxy-Authorization)\s*:\s*[^\r\n]+").unwrap()
 });
 static SCRUB_BEARER_TOKEN_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}").unwrap()
@@ -22,13 +21,16 @@ static SCRUB_COOKIE_HEADER_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 });
 static SCRUB_SECRET_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)([\"']?(?:authcookie|portal-userauthcookie|portal-prelogonuserauthcookie|prelogin-cookie|persistent-cookie|userauthcookie|client-cookie|cookie|SVPNCOOKIE|DSID|MRHSession|AN_global_var_cookie|an_session|X-AN-Session|X-CSTP-Session|sess|webvpn|SAMLResponse|SAMLRequest|session-token|session_token|sessionToken|totp_secret|totpSecret|inputStr|passphrase|password|passwd|passcode|credential|secret|token|ekey|akey)[\"']?)(\s*[=:]\s*)([\"']?)([^\s&;\"'\r\n]+)"#,
+        r#"(?i)([\"']?(?:authcookie|portal-userauthcookie|portal-prelogonuserauthcookie|prelogin-cookie|persistent-cookie|userauthcookie|client-cookie|cookie|SVPNCOOKIE|DSID|MRHSession|AN_global_var_cookie|an_session|X-AN-Session|X-CSTP-Session-ID|X-CSTP-Session|X-CSTP-Master-Key|sess|webvpn|SAMLResponse|SAMLRequest|SAMLart|session-token|session_token|sessionToken|totp_secret|totpSecret|inputStr|key-password|passphrase|password|passwd|passcode|credential|secret|token|ekey|akey)[\"']?)(\s*[=:]\s*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s&;\"'\r\n]+))"#,
     )
     .unwrap()
 });
+static SCRUB_CLI_FLAG_SECRET_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(--(?:cookie|key-password|token-secret|passwd))\s+([^\s\r\n]+)").unwrap()
+});
 static SCRUB_XML_SECRET_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?is)<(portal-userauthcookie|portal-prelogonuserauthcookie|prelogin-cookie|persistent-cookie|authcookie|session-token|Session_ID|SAMLResponse|ekey|akey|passwd|password|inputStr)(?:\s[^>]*)?>([^<]+)</(portal-userauthcookie|portal-prelogonuserauthcookie|prelogin-cookie|persistent-cookie|authcookie|session-token|Session_ID|SAMLResponse|ekey|akey|passwd|password|inputStr)>",
+        r"(?is)<(portal-userauthcookie|portal-prelogonuserauthcookie|prelogin-cookie|persistent-cookie|authcookie|session-token|Session_ID|SAMLResponse|ekey|akey|passwd|password|inputStr|argument)(?:\s[^>]*)?>(?:<!\[CDATA\[(.*?)\]\]>|([^<]+))</(portal-userauthcookie|portal-prelogonuserauthcookie|prelogin-cookie|persistent-cookie|authcookie|session-token|Session_ID|SAMLResponse|ekey|akey|passwd|password|inputStr|argument)>",
     )
     .unwrap()
 });
@@ -92,6 +94,7 @@ pub fn run_network_diagnostics(
 }
 
 fn probe_public_ip(identity: &GpClientIdentity, url: &str, proxy_url: Option<&str>) -> Option<String> {
+    use std::io::Read;
     let client = gp_auth::build_http_client_pinned_with_proxy(identity, false, None, proxy_url).ok()?;
     let resp = client
         .get(url)
@@ -101,7 +104,8 @@ fn probe_public_ip(identity: &GpClientIdentity, url: &str, proxy_url: Option<&st
     if !resp.status().is_success() {
         return None;
     }
-    let text = resp.text().ok()?;
+    let mut text = String::new();
+    resp.take(1024).read_to_string(&mut text).ok()?;
     let trimmed = text.trim();
     if trimmed.is_empty() || trimmed.len() > 64 {
         return None;
@@ -127,17 +131,22 @@ fn detect_system_dns_servers() -> Vec<String> {
         use std::process::Command;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-        if let Ok(res) = Command::new(crate::models::windows_system32_exe("netsh.exe"))
-            .args(["interface", "ip", "show", "dnsservers"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            let text = String::from_utf8_lossy(&res.stdout);
-            for line in text.lines() {
-                for token in line.split_whitespace() {
-                    let clean = token.trim_matches(|c| c == ',' || c == ';');
-                    if clean.parse::<Ipv4Addr>().is_ok() && !out.contains(&clean.to_string()) {
-                        out.push(clean.to_string());
+        for family in ["ip", "ipv6"] {
+            if let Ok(res) = Command::new(crate::models::windows_system32_exe("netsh.exe"))
+                .args(["interface", family, "show", "dnsservers"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                let text = String::from_utf8_lossy(&res.stdout);
+                for line in text.lines() {
+                    for token in line.split_whitespace() {
+                        let clean = token.trim_matches(|c| c == ',' || c == ';');
+                        let bare = clean.split('%').next().unwrap_or(clean);
+                        if (bare.parse::<Ipv4Addr>().is_ok() || bare.parse::<Ipv6Addr>().is_ok())
+                            && !out.contains(&bare.to_string())
+                        {
+                            out.push(bare.to_string());
+                        }
                     }
                 }
             }
@@ -188,10 +197,21 @@ pub fn scrub_sensitive_line(line: &str) -> String {
     let pass0 = SCRUB_AUTH_HEADER_REGEX.replace_all(line, "$1: [REDACTED]");
     let pass1 = SCRUB_BEARER_TOKEN_REGEX.replace_all(&pass0, "$1 [REDACTED]");
     let pass2 = SCRUB_COOKIE_HEADER_REGEX.replace_all(&pass1, "$1: [REDACTED]");
-    let pass3 = SCRUB_SECRET_REGEX.replace_all(&pass2, "$1$2$3[REDACTED]");
-    let pass4 = SCRUB_XML_SECRET_REGEX.replace_all(&pass3, "<$1>[REDACTED]</$3>");
+    let pass3 = SCRUB_SECRET_REGEX.replace_all(&pass2, |caps: &regex::Captures| {
+        let key = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let sep = caps.get(2).map(|m| m.as_str()).unwrap_or("=");
+        if caps.get(3).is_some() {
+            format!("{key}{sep}\"[REDACTED]\"")
+        } else if caps.get(4).is_some() {
+            format!("{key}{sep}'[REDACTED]'")
+        } else {
+            format!("{key}{sep}[REDACTED]")
+        }
+    });
+    let pass4 = SCRUB_CLI_FLAG_SECRET_REGEX.replace_all(&pass3, "$1 [REDACTED]");
+    let pass5 = SCRUB_XML_SECRET_REGEX.replace_all(&pass4, "<$1>[REDACTED]</$4>");
     SCRUB_URL_CREDS_REGEX
-        .replace_all(&pass4, "$1[REDACTED]@")
+        .replace_all(&pass5, "$1[REDACTED]@")
         .into_owned()
 }
 
@@ -298,7 +318,7 @@ mod tests {
 
     #[test]
     fn scrubs_cookies_passwords_and_bearer_tokens_from_logs() {
-        let raw = "POST /ssl-vpn/login.esp authcookie=SECRET123&portal-userauthcookie=XYZ999 SVPNCOOKIE=forti_tok DSID=pulse_sid_88 MRHSession=f5_mrh_77 AN_global_var_cookie=arr_tok_55 --proxy=http://alice:SuperSecret@proxy.corp:8080 otpauth://totp/Corp?secret=JBSWY3DPEHPK3PXP Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig Proxy-Authorization: Basic dXNlcjpwYXNz";
+        let raw = "POST /ssl-vpn/login.esp authcookie=SECRET123&portal-userauthcookie=XYZ999 SVPNCOOKIE=forti_tok DSID=pulse_sid_88 MRHSession=f5_mrh_77 AN_global_var_cookie=arr_tok_55 --proxy=http://alice:SuperSecret@proxy.corp:8080 otpauth://totp/Corp?secret=JBSWY3DPEHPK3PXP\nAuthorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig\nProxy-Authorization: Basic dXNlcjpwYXNz";
         let scrubbed = scrub_sensitive_line(raw);
         assert!(!scrubbed.contains("SECRET123"));
         assert!(!scrubbed.contains("XYZ999"));
@@ -324,16 +344,28 @@ mod tests {
         assert!(!scrubbed_cookie.contains("TopSecretCookie999"));
         assert_eq!(scrubbed_cookie, "Cookie: [REDACTED]");
 
-        let extra_raw = "sess=SESS_VAL_1&SAMLResponse=BASE64_SAML_ASSERTION X-AN-Session: ARR_HDR_99 <session-token type=\"gp\">TOK_XML_2</session-token> <Session_ID>SID_XML_3</Session_ID>";
+        let digest_line = r#"Authorization: Digest username="alice", realm="vpn", response="deadbeef9876543210""#;
+        let scrubbed_digest = scrub_sensitive_line(digest_line);
+        assert!(!scrubbed_digest.contains("deadbeef9876543210"));
+        assert_eq!(scrubbed_digest, "Authorization: [REDACTED]");
+
+        let extra_raw = "sess=SESS_VAL_1&SAMLResponse=BASE64_SAML_ASSERTION X-AN-Session: ARR_HDR_99 X-CSTP-Master-Key: MASTERHEX99 password=\"my spaced secret\" --cookie CLI_COOKIE_77 <session-token type=\"gp\">TOK_XML_2</session-token> <Session_ID>SID_XML_3</Session_ID> <argument><![CDATA[CDATA_SECRET_88]]></argument>";
         let extra_scrubbed = scrub_sensitive_line(extra_raw);
         assert!(!extra_scrubbed.contains("SESS_VAL_1"));
         assert!(!extra_scrubbed.contains("BASE64_SAML_ASSERTION"));
         assert!(!extra_scrubbed.contains("ARR_HDR_99"));
+        assert!(!extra_scrubbed.contains("MASTERHEX99"));
+        assert!(!extra_scrubbed.contains("my spaced secret"));
+        assert!(!extra_scrubbed.contains("CLI_COOKIE_77"));
         assert!(!extra_scrubbed.contains("TOK_XML_2"));
         assert!(!extra_scrubbed.contains("SID_XML_3"));
+        assert!(!extra_scrubbed.contains("CDATA_SECRET_88"));
         assert!(extra_scrubbed.contains("sess=[REDACTED]"));
         assert!(extra_scrubbed.contains("X-AN-Session: [REDACTED]"));
+        assert!(extra_scrubbed.contains("X-CSTP-Master-Key: [REDACTED]"));
+        assert!(extra_scrubbed.contains("--cookie [REDACTED]"));
         assert!(extra_scrubbed.contains("<session-token>[REDACTED]</session-token>"));
         assert!(extra_scrubbed.contains("<Session_ID>[REDACTED]</Session_ID>"));
+        assert!(extra_scrubbed.contains("<argument>[REDACTED]</argument>"));
     }
 }
