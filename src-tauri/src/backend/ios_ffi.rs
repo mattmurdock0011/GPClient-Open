@@ -351,16 +351,19 @@ mod ios_runtime {
     /// Validates a JSON start payload from Swift before launching a tunnel session inside the Extension.
     #[unsafe(no_mangle)]
     pub extern "C" fn gpclient_rust_validate_start_json(json_ptr: *const c_char) -> i32 {
-        if json_ptr.is_null() {
-            return -1;
-        }
-        let Ok(raw) = unsafe { CStr::from_ptr(json_ptr) }.to_str() else {
-            return -2;
-        };
-        match serde_json::from_str::<IosTunnelStartRequest>(raw) {
-            Ok(req) if !req.server.trim().is_empty() => 0,
-            _ => -3,
-        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if json_ptr.is_null() {
+                return -1;
+            }
+            let Ok(raw) = unsafe { CStr::from_ptr(json_ptr) }.to_str() else {
+                return -2;
+            };
+            match serde_json::from_str::<IosTunnelStartRequest>(raw) {
+                Ok(req) if crate::models::is_safe_gateway_host(&req.server) => 0,
+                _ => -3,
+            }
+        }))
+        .unwrap_or(-4)
     }
 }
 

@@ -462,10 +462,16 @@ class GpVpnService : VpnService() {
 
     private fun parseCidr(cidr: String): Pair<String, Int>? {
         val parts = cidr.split("/")
+        if (parts.size > 2) return null
         val addr = parts[0].trim()
         if (addr.isEmpty()) return null
         val ipLong = ipv4ToLong(addr) ?: return null
-        val prefix = (if (parts.size > 1) parts[1].trim().toIntOrNull() ?: 32 else 32).coerceIn(0, 32)
+        val prefix = if (parts.size == 2) {
+            parts[1].trim().toIntOrNull() ?: return null
+        } else {
+            32
+        }
+        if (prefix !in 0..32) return null
         val mask = if (prefix == 0) 0L else ((0xFFFF_FFFFL shl (32 - prefix)) and 0xFFFF_FFFFL)
         return Pair(longToIpv4(ipLong and mask), prefix)
     }

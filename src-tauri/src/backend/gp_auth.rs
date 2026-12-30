@@ -1471,7 +1471,7 @@ pub fn portal_getconfig_with_prelogin_cookie(
     let resp = send_res
         .map_err(|e| format_reqwest_error("Portal SAML session request failed", portal_host, &e))?;
     let status = resp.status();
-    let body = resp.text().unwrap_or_default();
+    let body = zeroize::Zeroizing::new(resp.text().unwrap_or_default());
     if status.as_u16() == 512 || status.as_u16() == 401 {
         return Err("SAML session cookie was rejected or expired.".to_string());
     }
@@ -1533,7 +1533,7 @@ pub fn portal_getconfig(
         .map_err(|e| format_reqwest_error("Portal getconfig request failed", portal_host, &e))?;
 
     let status = resp.status();
-    let body = resp.text().unwrap_or_default();
+    let body = zeroize::Zeroizing::new(resp.text().unwrap_or_default());
 
     if status.as_u16() == 512 || status.as_u16() == 401 || status.as_u16() == 403 {
         let msg = if input_str.is_empty() {
@@ -1678,7 +1678,7 @@ pub fn gateway_login(
         .map_err(|e| format_reqwest_error("Gateway login request failed", &gateway.host, &e))?;
 
     let status = resp.status();
-    let body = resp.text().unwrap_or_default();
+    let body = zeroize::Zeroizing::new(resp.text().unwrap_or_default());
 
     if status.as_u16() == 512 || status.as_u16() == 401 || status.as_u16() == 403 {
         let msg = match auth {
@@ -1989,7 +1989,7 @@ pub fn gateway_getconfig(
     drop(body);
 
     let status = resp.status();
-    let text = resp.text().unwrap_or_default();
+    let text = zeroize::Zeroizing::new(resp.text().unwrap_or_default());
     if !status.is_success() {
         return Err(format!("Failed to fetch gateway configuration (HTTP {}).", status.as_u16()));
     }
@@ -2141,8 +2141,10 @@ fn parse_ipsec_block(doc: &Document<'_>) -> Option<EspParams> {
         "sha256" | "hmac-sha256" | "sha-256" => EspHmacAlgo::Sha256,
         _ => return None,
     };
-    let enc_key = decode_hex(&child_text("ekey")?)?;
-    let hmac_key = decode_hex(&child_text("akey")?)?;
+    let enc_key_hex = zeroize::Zeroizing::new(child_text("ekey")?);
+    let hmac_key_hex = zeroize::Zeroizing::new(child_text("akey")?);
+    let enc_key = decode_hex(&enc_key_hex)?;
+    let hmac_key = decode_hex(&hmac_key_hex)?;
     let gw_address = find_descendant_text_ci(doc, "gw-address");
 
     Some(EspParams {
@@ -2224,7 +2226,10 @@ pub fn parse_saml_callback_url_for_host(
     expected_host: Option<&str>,
 ) -> Option<(Option<String>, String)> {
     let trimmed = raw_url.trim();
-    if trimmed.len() >= 22 && trimmed[..22].eq_ignore_ascii_case("globalprotectcallback:") {
+    if trimmed
+        .get(..22)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("globalprotectcallback:"))
+    {
         let rest = &trimmed[22..];
         let payload = decode(rest).map(|c| c.into_owned()).unwrap_or_else(|_| rest.to_string());
         let decoded_text = decode_base64_str(&payload).unwrap_or(payload);
@@ -2791,6 +2796,7 @@ pub fn check_github_latest_release(
             asset_download_url = a
                 .get("browser_download_url")
                 .and_then(|v| v.as_str())
+                .filter(|u| u.starts_with("https://github.com/mattmurdock0011/GPClient-Open/releases/download/"))
                 .map(|s| s.to_string());
             asset_size_bytes = a.get("size").and_then(|v| v.as_u64());
             asset_sha256 = a
@@ -3391,5 +3397,11 @@ thisForm.inputStr.value = "5ef64e83000119ed";"#;
         let ident = GpClientIdentity::from_settings(&s);
         assert!(!ident.client_version.contains('\r') && !ident.client_version.contains('\n'));
         assert!(!ident.computer.contains('\n'));
+
+        // Multi-byte UTF-8 input crossing byte offset 22 must never panic in parse_saml_callback_url_for_host
+        assert_eq!(
+            parse_saml_callback_url_for_host("aüüüüüüüüüüüüüüüüüüüü", Some("vpn.example.com")),
+            None
+        );
     }
 }

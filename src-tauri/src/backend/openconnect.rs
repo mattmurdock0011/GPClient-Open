@@ -3720,6 +3720,9 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
         if trimmed.is_empty() {
             return Err("SMS / OTP code cannot be empty.".to_string());
         }
+        if trimmed.chars().any(char::is_control) {
+            return Err("SMS / OTP code contains invalid control characters.".to_string());
+        }
 
         let (native_tx, proc_opt, snap) = {
             let mut rt = self.runtime.lock().unwrap();
@@ -3773,6 +3776,7 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
             let mut rt = self.runtime.lock().unwrap();
             if let Some(tx) = rt.native_saml_tx.take() {
                 rt.native_auth_active = false;
+                rt.user_requested_disconnect = true;
                 rt.status.state = VpnState::Disconnected;
                 rt.status.pending_saml_url = None;
                 rt.status.message = "SAML / SSO login was cancelled.".to_string();
@@ -3794,6 +3798,9 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
         let trimmed = gateway_name.trim();
         if trimmed.is_empty() {
             return Err("Gateway name cannot be empty.".to_string());
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err("Gateway name contains invalid control characters.".to_string());
         }
 
         // Case 0: Native GlobalProtect manual gateway selection channel
@@ -4040,7 +4047,9 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
                         rt.status.connected_at_epoch_ms = None;
                         (Some(rt.status.clone()), nrpt, w)
                     } else {
-                        (None, false, rt.active_vpnc_wrapper_path.take())
+                        // A different generation is active (or handle_exit already cleaned up);
+                        // never delete a newly started session's vpnc-script wrapper.
+                        (None, false, None)
                     }
                 };
                 if let Some(wrapper_path) = fallback_wrapper {
@@ -4211,14 +4220,13 @@ fn pick_fastest_gateway(gateways: &[GatewayOption], skip_direct_probe: bool) -> 
     let mut best_rtt = Duration::from_secs(10);
 
     for gw in candidates {
-        if gw.host.is_empty() {
-            continue;
+        if let Some((host, port)) = crate::models::parse_host_port(&gw.host, 443)
+            && let Some(rtt) = probe_tcp_rtt(&host, port, Duration::from_millis(650))
+            && rtt < best_rtt
+        {
+            best_rtt = rtt;
+            best = gw;
         }
-        if let Some(rtt) = probe_tcp_rtt(&gw.host, 443, Duration::from_millis(650))
-            && rtt < best_rtt {
-                best_rtt = rtt;
-                best = gw;
-            }
     }
 
     best.clone()
@@ -4349,7 +4357,18 @@ fn resolve_verified_openconnect_path(configured_raw: &str) -> Result<String, Str
         let path_trusted = !crate::models::windows_is_elevated()
             || crate::models::windows_is_admin_protected_path(Path::new(configured));
         #[cfg(not(windows))]
-        let path_trusted = true;
+        let path_trusted = {
+            use std::os::unix::fs::MetadataExt;
+            let p = Path::new(configured);
+            p.is_absolute()
+                && std::fs::metadata(p)
+                    .map(|m| m.is_file() && (m.mode() & 0o002) == 0)
+                    .unwrap_or(false)
+                && p.parent()
+                    .and_then(|par| std::fs::metadata(par).ok())
+                    .map(|pm| (pm.mode() & 0o002) == 0)
+                    .unwrap_or(false)
+        };
         if path_trusted {
             return Ok(configured.to_string());
         }
@@ -4360,7 +4379,7 @@ fn resolve_verified_openconnect_path(configured_raw: &str) -> Result<String, Str
     if cfg!(windows) {
         Err(format!("openconnect.exe not found: {configured}"))
     } else {
-        Ok(configured.to_string())
+        Err(format!("Trusted openconnect binary not found: {configured}"))
     }
 }
 
@@ -4791,7 +4810,7 @@ fn query_dns_a_records_udp(
         let _ = socket.set_read_timeout(Some(deadline.saturating_duration_since(now)));
         match socket.recv_from(&mut buf) {
             Ok((len, src)) => {
-                if src.ip() != IpAddr::V4(dns_server) || len < 12 {
+                if src.ip() != IpAddr::V4(dns_server) || src.port() != 53 || len < 12 {
                     continue;
                 }
                 let resp_tx = u16::from_be_bytes([buf[0], buf[1]]);
@@ -4869,7 +4888,7 @@ fn escape_js_string(raw: &str) -> String {
         match ch {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
-            '\r' | '\n' => {}
+            '\r' | '\n' | '\0' => {}
             c => out.push(c),
         }
     }
@@ -6232,5 +6251,23 @@ mod tests {
             None,
         );
         assert!(unix_wrapper.is_none());
+
+        // submit_sms and select_gateway must reject embedded CR/LF stdin injection
+        let storage = Arc::new(StorageManager::new());
+        let backend = OpenConnectDesktopBackend::new(storage);
+        assert!(backend.submit_sms("123456\nyes").is_err());
+        assert!(backend.select_gateway("GW-A\r\nyes").is_err());
+
+        // cancel_saml must set user_requested_disconnect so fail_native_auth stays Disconnected
+        let (tx, _rx) = mpsc::channel();
+        {
+            let mut rt = backend.runtime.lock().unwrap();
+            rt.native_auth_active = true;
+            rt.native_saml_tx = Some(tx);
+            rt.status.state = VpnState::WaitingForSaml;
+        }
+        backend.cancel_saml();
+        backend.fail_native_auth("SAML sign-in cancelled.".to_string());
+        assert_eq!(backend.status().state, VpnState::Disconnected);
     }
 }

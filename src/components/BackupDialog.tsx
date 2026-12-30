@@ -99,6 +99,7 @@ export function BackupDialog({
         passwordsById,
         passphrase
       );
+      passwordsById = {};
       const blob = new Blob([encryptedJson], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const dateStamp = new Date().toISOString().slice(0, 10);
@@ -203,6 +204,7 @@ export function BackupDialog({
               className={`segmented-btn ${mode === "export" ? "active" : ""}`}
               onClick={() => {
                 setMode("export");
+                setPassphrase("");
                 setError(null);
                 setStatusMsg(null);
               }}
@@ -216,6 +218,7 @@ export function BackupDialog({
               className={`segmented-btn ${mode === "import" ? "active" : ""}`}
               onClick={() => {
                 setMode("import");
+                setPassphrase("");
                 setError(null);
                 setStatusMsg(null);
               }}

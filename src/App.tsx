@@ -464,7 +464,11 @@ export function App() {
   const handleRefreshSession = async () => {
     const targetId = status.activeProfileId ?? store?.activeProfileId ?? store?.profiles[0]?.id;
     if (!targetId) return;
-    await vpnApi.disconnectVpn();
+    try {
+      await vpnApi.disconnectVpn();
+    } catch {
+      return;
+    }
     const deadline = Date.now() + 6000;
     const waitDisconnect = async () => {
       while (Date.now() < deadline) {
@@ -532,7 +536,7 @@ export function App() {
     setEnvInfo(info);
     if (info.openconnectAvailable) {
       setSetupHint(null);
-      if (info.openconnectPath) {
+      if (info.openconnectPath && !info.lockedSettings?.includes("openconnectPath")) {
         setStore((prev) =>
           prev && prev.settings.openconnectPath !== info.openconnectPath
             ? { ...prev, settings: { ...prev.settings, openconnectPath: info.openconnectPath } }

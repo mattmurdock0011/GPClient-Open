@@ -427,7 +427,14 @@ pub fn respond_cert_approval(
     if accept && save_pin
         && let Some(pin_val) = pin
             .map(|s| s.trim().to_string())
-            .filter(|s| s.starts_with("pin-sha256:") && s.len() > 15)
+            .filter(|s| {
+                s.strip_prefix("pin-sha256:").is_some_and(|b64| {
+                    (43..=44).contains(&b64.len())
+                        && b64
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+                })
+            })
         {
             let target_id = state.backend.status().active_profile_id;
             let updated_store = {
@@ -1108,7 +1115,14 @@ pub async fn download_and_launch_update(
             }
             #[cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios"))))]
             {
-                let _ = Command::new("xdg-open").arg(&dest).spawn();
+                if safe_name.to_ascii_lowercase().ends_with(".appimage") {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o700));
+                }
+                Command::new("xdg-open")
+                    .arg(&dest)
+                    .spawn()
+                    .map_err(|e| format!("Failed to open update package via xdg-open: {e}"))?;
             }
 
             let _ = app.emit(
@@ -1242,7 +1256,18 @@ fn sync_and_build_env_info(
         .is_some();
 
     let configured = state.store.lock().unwrap().settings.openconnect_path.clone();
-    let discovered = crate::models::discover_and_probe_openconnect(Some(&configured));
+    let discovered = if locked_oc {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            crate::models::probe_openconnect_binary(&configured).map(|ver| (configured.clone(), ver))
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            crate::models::discover_and_probe_openconnect(Some(&configured))
+        }
+    } else {
+        crate::models::discover_and_probe_openconnect(Some(&configured))
+    };
 
     let (oc_path, available, version) = match discovered {
         Some((resolved_path, ver)) => {
@@ -1283,8 +1308,24 @@ fn sync_and_build_env_info(
 fn build_env_info(state: &State<'_, AppState>, settings: &AppSettings) -> EnvironmentInfo {
     let policy = crate::managed_policy::load_managed_policy(state.storage.config_dir());
     let locked_settings = crate::managed_policy::locked_setting_keys(policy.as_ref());
-    let (oc_path, available, version) =
-        match crate::models::discover_and_probe_openconnect(Some(&settings.openconnect_path)) {
+    let locked_oc = policy
+        .as_ref()
+        .and_then(|p| p.locked_settings.openconnect_path.as_ref())
+        .is_some();
+    let probed = if locked_oc {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            crate::models::probe_openconnect_binary(&settings.openconnect_path)
+                .map(|ver| (settings.openconnect_path.clone(), ver))
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            crate::models::discover_and_probe_openconnect(Some(&settings.openconnect_path))
+        }
+    } else {
+        crate::models::discover_and_probe_openconnect(Some(&settings.openconnect_path))
+    };
+    let (oc_path, available, version) = match probed {
             Some((resolved, ver)) => (resolved, true, ver),
             None => (
                 settings.openconnect_path.clone(),

@@ -169,33 +169,49 @@ export function SettingsView({
   };
 
   const handlePickCertificate = async () => {
-    const picked = await vpnApi.pickFile([
-      { name: "Client Certificate", extensions: ["p12", "pfx", "pem", "crt"] },
-    ]);
-    if (picked) {
-      patch({ clientCertPath: picked, clientCertEnabled: true });
+    try {
+      const picked = await vpnApi.pickFile([
+        { name: "Client Certificate", extensions: ["p12", "pfx", "pem", "crt"] },
+      ]);
+      if (picked) {
+        patch({ clientCertPath: picked, clientCertEnabled: true });
+      }
+    } catch {
+      // Ignore canceled/failed file picker
     }
   };
 
   const handlePickHipScript = async () => {
-    const picked = await vpnApi.pickFile([
-      { name: "HIP Script", extensions: ["sh", "bat", "cmd", "ps1", "exe"] },
-    ]);
-    if (picked) {
-      patch({ hipScriptPath: picked, hipGenerationMode: "custom_script" });
+    try {
+      const picked = await vpnApi.pickFile([
+        { name: "HIP Script", extensions: ["sh", "bat", "cmd", "ps1", "exe"] },
+      ]);
+      if (picked) {
+        patch({ hipScriptPath: picked, hipGenerationMode: "custom_script" });
+      }
+    } catch {
+      // Ignore canceled/failed file picker
     }
   };
 
   const handleReset = async () => {
     if (!window.confirm(dict.settings.diagnostics.resetConfirm)) return;
-    await onResetSettings();
-    setResetMessage(dict.settings.diagnostics.resetDone);
-    window.setTimeout(() => setResetMessage(null), 3000);
+    try {
+      await onResetSettings();
+      setResetMessage(dict.settings.diagnostics.resetDone);
+      window.setTimeout(() => setResetMessage(null), 3000);
+    } catch (err) {
+      setDiagError(String(err));
+    }
   };
 
   const handlePreviewHip = async () => {
-    const report = await vpnApi.previewHipReport();
-    setHipPreview(report);
+    try {
+      const report = await vpnApi.previewHipReport();
+      setHipPreview(report);
+    } catch {
+      // Ignore preview error
+    }
   };
 
   const handleRunDiagnostics = async () => {
@@ -242,6 +258,7 @@ export function SettingsView({
       void vpnApi
         .listInstalledApps()
         .then(setInstalledApps)
+        .catch(() => setInstalledApps([]))
         .finally(() => setAppsLoading(false));
     }
   }, [section, isAndroid, installedApps.length]);
@@ -1472,14 +1489,18 @@ export function SettingsView({
                         className="inline-link-btn"
                         disabled={lockedSet.has("openconnectPath")}
                         onClick={async () => {
-                          const filters =
-                            envInfo?.os === "windows"
-                              ? [{ name: "OpenConnect", extensions: ["exe"] }]
-                              : [{ name: "OpenConnect", extensions: ["*"] }];
-                          const picked = await vpnApi.pickFile(filters);
-                          if (picked) {
-                            await onUpdateSettings({ ...settings, openconnectPath: picked });
-                            await onRefreshEnv();
+                          try {
+                            const filters =
+                              envInfo?.os === "windows"
+                                ? [{ name: "OpenConnect", extensions: ["exe"] }]
+                                : [{ name: "OpenConnect", extensions: ["*"] }];
+                            const picked = await vpnApi.pickFile(filters);
+                            if (picked) {
+                              await onUpdateSettings({ ...settings, openconnectPath: picked });
+                              await onRefreshEnv();
+                            }
+                          } catch {
+                            // Ignore picker/update failure
                           }
                         }}
                       >

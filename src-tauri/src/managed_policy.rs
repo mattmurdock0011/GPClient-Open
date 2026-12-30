@@ -256,7 +256,9 @@ pub fn apply_managed_policy(store: &mut PersistedStore, policy: &ManagedPolicy) 
             && (!crate::models::windows_is_elevated()
                 || crate::models::windows_is_admin_protected_path(Path::new(p)));
         #[cfg(all(not(windows), not(any(target_os = "android", target_os = "ios"))))]
-        let valid = !p.is_empty() && crate::models::is_valid_openconnect_filename(p);
+        let valid = !p.is_empty()
+            && Path::new(p).is_absolute()
+            && crate::models::is_valid_openconnect_filename(p);
         #[cfg(any(target_os = "android", target_os = "ios"))]
         let valid = !p.is_empty();
         if valid {

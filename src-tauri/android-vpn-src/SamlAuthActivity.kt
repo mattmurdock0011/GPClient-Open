@@ -208,8 +208,20 @@ class SamlAuthActivity : Activity() {
 
     private fun normalizeHost(raw: String): String {
         return try {
-            val candidate = if (raw.contains("://")) raw else "https://$raw"
-            android.net.Uri.parse(candidate).host?.trim()?.lowercase().orEmpty()
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return ""
+            val candidate = when {
+                trimmed.contains("://") -> trimmed
+                trimmed.count { it == ':' } > 1 && !trimmed.startsWith("[") -> "https://[$trimmed]"
+                else -> "https://$trimmed"
+            }
+            android.net.Uri.parse(candidate)
+                .host
+                ?.trim()
+                ?.removePrefix("[")
+                ?.removeSuffix("]")
+                ?.lowercase()
+                .orEmpty()
         } catch (_: Throwable) {
             ""
         }

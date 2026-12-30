@@ -20,7 +20,7 @@ pub fn normalize_totp_secret(raw: &str) -> Result<String, String> {
     let mut extracted = if trimmed.to_ascii_lowercase().starts_with("otpauth://") {
         let query = trimmed
             .split_once('?')
-            .map(|(_, q)| q)
+            .map(|(_, q)| q.split('#').next().unwrap_or(""))
             .ok_or_else(|| "Invalid otpauth:// URI (missing query parameters).".to_string())?;
         query
             .split('&')
@@ -97,13 +97,14 @@ pub fn generate_totp_at(secret_raw: &str, unix_secs: u64) -> Result<String, Stri
     key.zeroize();
     let mut mac = mac_res.map_err(|_| "Failed to initialize HMAC-SHA1 for TOTP.".to_string())?;
     mac.update(&counter.to_be_bytes());
-    let digest = mac.finalize().into_bytes();
+    let mut digest = mac.finalize().into_bytes();
 
     let offset = (digest[19] & 0x0F) as usize;
     let binary = ((u32::from(digest[offset] & 0x7F)) << 24)
         | (u32::from(digest[offset + 1]) << 16)
         | (u32::from(digest[offset + 2]) << 8)
         | u32::from(digest[offset + 3]);
+    digest.zeroize();
 
     let otp = binary % 1_000_000;
     Ok(format!("{otp:06}"))
@@ -140,7 +141,7 @@ mod tests {
 
     #[test]
     fn parses_otpauth_uri_and_formatted_base32() {
-        let uri = "otpauth://totp/Corporate:alice@example.com?secret=gezd-gnbv-gy3t-qojq-gezd-gnbv-gy3t-qojq&issuer=Corp";
+        let uri = "otpauth://totp/Corporate:alice@example.com?secret=gezd-gnbv-gy3t-qojq-gezd-gnbv-gy3t-qojq&issuer=Corp#frag";
         assert_eq!(generate_totp_at(uri, 59).unwrap(), "287082");
         assert!(normalize_totp_secret("INVALID!189").is_err());
     }

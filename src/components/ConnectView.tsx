@@ -329,7 +329,11 @@ export function ConnectView({
   const handlePrimaryAction = async () => {
     setActionError(null);
     if (isBusyOrConnected) {
-      await onDisconnect();
+      try {
+        await onDisconnect();
+      } catch (err) {
+        setActionError(String(err));
+      }
       return;
     }
     if (!selectedProfile) {

@@ -392,7 +392,11 @@ fn extract_bundle_into_dir(dir: &Path, archive_bytes: &[u8], expected_sha256: &s
                 || entries.iter().any(|e| e.name.eq_ignore_ascii_case(&fname));
             if !is_expected {
                 let item_path = item.path();
-                if item.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                let is_reparse = crate::models::is_windows_reparse_point(&item_path);
+                if is_reparse {
+                    let _ = std::fs::remove_file(&item_path)
+                        .or_else(|_| std::fs::remove_dir(&item_path));
+                } else if item.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
                     let _ = std::fs::remove_dir_all(&item_path);
                 } else {
                     let _ = std::fs::remove_file(&item_path);
@@ -406,13 +410,14 @@ fn extract_bundle_into_dir(dir: &Path, archive_bytes: &[u8], expected_sha256: &s
     for entry in &entries {
         let dest = dir.join(entry.name);
         if let Ok(sm) = std::fs::symlink_metadata(&dest)
-            && sm.file_type().is_symlink()
+            && (sm.file_type().is_symlink() || crate::models::is_windows_reparse_point(&dest))
         {
-            let _ = std::fs::remove_file(&dest);
+            let _ = std::fs::remove_file(&dest).or_else(|_| std::fs::remove_dir(&dest));
         }
         let already_matches = match std::fs::symlink_metadata(&dest) {
             Ok(meta)
                 if !meta.file_type().is_symlink()
+                    && !crate::models::is_windows_reparse_point(&dest)
                     && meta.is_file()
                     && meta.len() == entry.data.len() as u64 =>
             {
@@ -422,6 +427,11 @@ fn extract_bundle_into_dir(dir: &Path, archive_bytes: &[u8], expected_sha256: &s
         };
         if !already_matches {
             let tmp = dir.join(format!("{}.tmp", entry.name));
+            if let Ok(sm) = std::fs::symlink_metadata(&tmp)
+                && (sm.file_type().is_symlink() || crate::models::is_windows_reparse_point(&tmp))
+            {
+                let _ = std::fs::remove_file(&tmp).or_else(|_| std::fs::remove_dir(&tmp));
+            }
             std::fs::write(&tmp, entry.data)
                 .map_err(|e| format!("Failed to write {}: {e}", tmp.display()))?;
             if let Err(rename_err) = std::fs::rename(&tmp, &dest) {

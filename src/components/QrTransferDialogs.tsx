@@ -421,6 +421,7 @@ export function QrImportDialog({
       img.onerror = () => setError(t.errInvalidQr);
       img.src = String(reader.result);
     };
+    reader.onerror = () => setError(t.errInvalidQr);
     reader.readAsDataURL(file);
   };
 

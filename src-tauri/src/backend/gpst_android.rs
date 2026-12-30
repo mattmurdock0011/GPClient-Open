@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 use chrono::{Local, Utc};
 use jni::objects::{JClass, JObject, JString, JValue};
 use jni::{JNIEnv, JavaVM};
-use regex::Regex;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 use tauri::{Emitter, Manager};
@@ -44,9 +43,6 @@ use crate::models::{
     VpnProtocol, VpnState, VpnStatusSnapshot,
 };
 use crate::storage::StorageManager;
-
-static SAFE_SERVER_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9.\-:/_]+$").unwrap());
 
 const GPST_MAGIC: [u8; 4] = [0x1a, 0x2b, 0x3c, 0x4d];
 const GPST_DPD_PKT: [u8; 16] = [
@@ -583,7 +579,7 @@ impl AndroidVpnBackend {
             let usable_cached: Vec<GatewayOption> = profile
                 .cached_gateways
                 .iter()
-                .filter(|g| !g.host.trim().is_empty() && SAFE_SERVER_REGEX.is_match(g.host.trim()))
+                .filter(|g| crate::models::is_safe_gateway_host(&g.host))
                 .cloned()
                 .collect();
 
@@ -1667,8 +1663,9 @@ impl AndroidVpnBackend {
                 return Ok(GpstExitReason::RoamReconnect);
             }
 
-            // 1) Drain outbound packets from Android TUN fd -> GPST TLS
-            loop {
+            // 1) Drain outbound packets from Android TUN fd -> GPST TLS (bounded burst prevents inbound starvation)
+            let mut burst = 0usize;
+            while burst < 48 && !stop_flag.load(Ordering::SeqCst) {
                 let n = unsafe {
                     libc::read(
                         tun_fd,
@@ -1677,6 +1674,7 @@ impl AndroidVpnBackend {
                     )
                 };
                 if n > 0 {
+                    burst += 1;
                     let pkt_len = n as usize;
                     if pkt_len >= 20 && (tun_buf[0] >> 4) == 4 && pkt_len <= u16::MAX as usize {
                         let mut frame = Vec::with_capacity(16 + pkt_len);
@@ -1886,7 +1884,7 @@ impl AndroidVpnBackend {
                         secret,
                         otp_opt.as_deref().map(|s| s.as_str()),
                     ));
-                    let next_body = match client
+                    let next_body = Zeroizing::new(match client
                         .post(&post_url)
                         .header("X-Transcend-Version", "1")
                         .header("X-Aggregate-Auth", "1")
@@ -1903,7 +1901,7 @@ impl AndroidVpnBackend {
                             ));
                             return;
                         }
-                    };
+                    });
                     step = cstp_proto::parse_cstp_auth_xml(&next_body);
                 }
             }
@@ -2061,11 +2059,13 @@ X-CSTP-Address-Type: IPv4\r\n\r\n",
         );
 
         while !stop_flag.load(Ordering::SeqCst) {
-            loop {
+            let mut burst = 0usize;
+            while burst < 48 && !stop_flag.load(Ordering::SeqCst) {
                 let n = unsafe {
                     libc::read(tun_fd, tun_buf.as_mut_ptr() as *mut libc::c_void, tun_buf.len())
                 };
                 if n > 0 {
+                    burst += 1;
                     let pkt_len = n as usize;
                     if pkt_len >= 20 && (tun_buf[0] >> 4) == 4 && pkt_len <= u16::MAX as usize {
                         let frame = cstp_proto::encode_cstp_frame(CSTP_PKT_DATA, &tun_buf[..pkt_len]);
@@ -2591,11 +2591,13 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
         );
 
         while !stop_flag.load(Ordering::SeqCst) {
-            loop {
+            let mut burst = 0usize;
+            while burst < 48 && !stop_flag.load(Ordering::SeqCst) {
                 let n = unsafe {
                     libc::read(tun_fd, tun_buf.as_mut_ptr() as *mut libc::c_void, tun_buf.len())
                 };
                 if n > 0 {
+                    burst += 1;
                     let pkt_len = n as usize;
                     if pkt_len >= 20 && (tun_buf[0] >> 4) == 4 && pkt_len <= 16384 {
                         let wire = fortinet_proto::encode_forti_ppp_frame(PPP_PROTO_IPV4, &tun_buf[..pkt_len]);
@@ -3132,11 +3134,13 @@ Cookie: {}\r\n\r\n",
         );
 
         while !stop_flag.load(Ordering::SeqCst) {
-            loop {
+            let mut burst = 0usize;
+            while burst < 48 && !stop_flag.load(Ordering::SeqCst) {
                 let n = unsafe {
                     libc::read(tun_fd, tun_buf.as_mut_ptr() as *mut libc::c_void, tun_buf.len())
                 };
                 if n > 0 {
+                    burst += 1;
                     let pkt_len = n as usize;
                     if pkt_len >= 20 && (tun_buf[0] >> 4) == 4 {
                         let frame = pulse_proto::encode_ift_frame(
@@ -3631,11 +3635,13 @@ Cookie: {}\r\n\r\n",
         );
 
         while !stop_flag.load(Ordering::SeqCst) {
-            loop {
+            let mut burst = 0usize;
+            while burst < 48 && !stop_flag.load(Ordering::SeqCst) {
                 let n = unsafe {
                     libc::read(tun_fd, tun_buf.as_mut_ptr() as *mut libc::c_void, tun_buf.len())
                 };
                 if n > 0 {
+                    burst += 1;
                     let pkt_len = n as usize;
                     if pkt_len >= 20 && (tun_buf[0] >> 4) == 4 && pkt_len <= 16384 {
                         let wire = nc_proto::encode_oncp_data_record(&tun_buf[..pkt_len]);
@@ -4217,11 +4223,13 @@ Cookie: {}\r\n\r\n",
         );
 
         while !stop_flag.load(Ordering::SeqCst) {
-            loop {
+            let mut burst = 0usize;
+            while burst < 48 && !stop_flag.load(Ordering::SeqCst) {
                 let n = unsafe {
                     libc::read(tun_fd, tun_buf.as_mut_ptr() as *mut libc::c_void, tun_buf.len())
                 };
                 if n > 0 {
+                    burst += 1;
                     let pkt_len = n as usize;
                     if pkt_len >= 20 && (tun_buf[0] >> 4) == 4 && pkt_len <= 16384 {
                         let wire = f5_proto::encode_f5_ppp_frame(PPP_PROTO_IPV4, &tun_buf[..pkt_len]);
@@ -4712,11 +4720,13 @@ Cookie: {}\r\n\r\n",
         );
 
         while !stop_flag.load(Ordering::SeqCst) {
-            loop {
+            let mut burst = 0usize;
+            while burst < 48 && !stop_flag.load(Ordering::SeqCst) {
                 let n = unsafe {
                     libc::read(tun_fd, tun_buf.as_mut_ptr() as *mut libc::c_void, tun_buf.len())
                 };
                 if n > 0 {
+                    burst += 1;
                     let pkt_len = n as usize;
                     if pkt_len >= 20 && (tun_buf[0] >> 4) == 4 && pkt_len <= 16384 {
                         let wire = array_proto::encode_array_frame(ARRAY_FLAG_DATA, &tun_buf[..pkt_len]);

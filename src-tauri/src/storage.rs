@@ -482,7 +482,9 @@ impl StorageManager {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn has_password(&self, profile_id: &str) -> bool {
-        self.get_password(profile_id).is_some()
+        self.get_password(profile_id)
+            .map(zeroize::Zeroizing::new)
+            .is_some()
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -534,7 +536,9 @@ impl StorageManager {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn has_totp_secret(&self, profile_id: &str) -> bool {
-        self.get_totp_secret(profile_id).is_some()
+        self.get_totp_secret(profile_id)
+            .map(zeroize::Zeroizing::new)
+            .is_some()
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -563,7 +567,9 @@ impl StorageManager {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn has_client_cert_password(&self, profile_id: &str) -> bool {
-        self.get_client_cert_password(profile_id).is_some()
+        self.get_client_cert_password(profile_id)
+            .map(zeroize::Zeroizing::new)
+            .is_some()
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -662,7 +668,9 @@ impl StorageManager {
 
     #[cfg(target_os = "android")]
     pub fn has_password(&self, profile_id: &str) -> bool {
-        self.get_password(profile_id).is_some()
+        self.get_password(profile_id)
+            .map(zeroize::Zeroizing::new)
+            .is_some()
     }
 
     #[cfg(target_os = "android")]
@@ -722,7 +730,9 @@ impl StorageManager {
 
     #[cfg(target_os = "android")]
     pub fn has_totp_secret(&self, profile_id: &str) -> bool {
-        self.get_totp_secret(profile_id).is_some()
+        self.get_totp_secret(profile_id)
+            .map(zeroize::Zeroizing::new)
+            .is_some()
     }
 
     #[cfg(target_os = "android")]
@@ -755,7 +765,9 @@ impl StorageManager {
 
     #[cfg(target_os = "android")]
     pub fn has_client_cert_password(&self, profile_id: &str) -> bool {
-        self.get_client_cert_password(profile_id).is_some()
+        self.get_client_cert_password(profile_id)
+            .map(zeroize::Zeroizing::new)
+            .is_some()
     }
 
     #[cfg(target_os = "android")]
@@ -779,7 +791,9 @@ impl StorageManager {
 
     #[cfg(target_os = "ios")]
     pub fn has_password(&self, profile_id: &str) -> bool {
-        self.get_password(profile_id).is_some()
+        self.get_password(profile_id)
+            .map(zeroize::Zeroizing::new)
+            .is_some()
     }
 
     #[cfg(target_os = "ios")]
@@ -816,7 +830,9 @@ impl StorageManager {
 
     #[cfg(target_os = "ios")]
     pub fn has_totp_secret(&self, profile_id: &str) -> bool {
-        self.get_totp_secret(profile_id).is_some()
+        self.get_totp_secret(profile_id)
+            .map(zeroize::Zeroizing::new)
+            .is_some()
     }
 
     #[cfg(target_os = "ios")]
@@ -837,7 +853,9 @@ impl StorageManager {
 
     #[cfg(target_os = "ios")]
     pub fn has_client_cert_password(&self, profile_id: &str) -> bool {
-        self.get_client_cert_password(profile_id).is_some()
+        self.get_client_cert_password(profile_id)
+            .map(zeroize::Zeroizing::new)
+            .is_some()
     }
 
     #[cfg(target_os = "ios")]
@@ -853,12 +871,20 @@ impl StorageManager {
             let _ = fs::create_dir_all(parent);
             harden_dir_permissions(parent);
         }
-        if let Ok(meta) = fs::metadata(&log_path)
-            && meta.len() >= MAX_LOG_BYTES {
+        if let Ok(sm) = fs::symlink_metadata(&log_path) {
+            if sm.file_type().is_symlink() {
+                return;
+            }
+            if sm.len() >= MAX_LOG_BYTES {
                 let rotated = log_path.with_extension("log.1");
-                let _ = fs::rename(&log_path, &rotated);
+                if fs::rename(&log_path, &rotated).is_err() {
+                    // On Windows, fs::rename fails if destination already exists.
+                    let _ = fs::remove_file(&rotated);
+                    let _ = fs::rename(&log_path, &rotated);
+                }
                 harden_file_permissions(&rotated);
             }
+        }
         let clean = crate::diagnostics::scrub_sensitive_line(message);
         let mut opts = fs::OpenOptions::new();
         opts.create(true).append(true);

@@ -22,13 +22,13 @@ static SCRUB_COOKIE_HEADER_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 });
 static SCRUB_SECRET_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)([\"']?(?:authcookie|portal-userauthcookie|portal-prelogonuserauthcookie|prelogin-cookie|persistent-cookie|userauthcookie|cookie|SVPNCOOKIE|DSID|MRHSession|AN_global_var_cookie|an_session|sess|webvpn|SAMLResponse|SAMLRequest|session-token|session_token|sessionToken|totp_secret|totpSecret|inputStr|passphrase|password|passwd|passcode|credential|secret|token|ekey|akey)[\"']?)(\s*[=:]\s*)([\"']?)([^\s&;\"'\r\n]+)"#,
+        r#"(?i)([\"']?(?:authcookie|portal-userauthcookie|portal-prelogonuserauthcookie|prelogin-cookie|persistent-cookie|userauthcookie|client-cookie|cookie|SVPNCOOKIE|DSID|MRHSession|AN_global_var_cookie|an_session|X-AN-Session|X-CSTP-Session|sess|webvpn|SAMLResponse|SAMLRequest|session-token|session_token|sessionToken|totp_secret|totpSecret|inputStr|passphrase|password|passwd|passcode|credential|secret|token|ekey|akey)[\"']?)(\s*[=:]\s*)([\"']?)([^\s&;\"'\r\n]+)"#,
     )
     .unwrap()
 });
 static SCRUB_XML_SECRET_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?is)<(portal-userauthcookie|portal-prelogonuserauthcookie|prelogin-cookie|persistent-cookie|authcookie|session-token|Session_ID|SAMLResponse|ekey|akey|passwd|password|inputStr)>([^<]+)</(portal-userauthcookie|portal-prelogonuserauthcookie|prelogin-cookie|persistent-cookie|authcookie|session-token|Session_ID|SAMLResponse|ekey|akey|passwd|password|inputStr)>",
+        r"(?is)<(portal-userauthcookie|portal-prelogonuserauthcookie|prelogin-cookie|persistent-cookie|authcookie|session-token|Session_ID|SAMLResponse|ekey|akey|passwd|password|inputStr)(?:\s[^>]*)?>([^<]+)</(portal-userauthcookie|portal-prelogonuserauthcookie|prelogin-cookie|persistent-cookie|authcookie|session-token|Session_ID|SAMLResponse|ekey|akey|passwd|password|inputStr)>",
     )
     .unwrap()
 });
@@ -324,13 +324,15 @@ mod tests {
         assert!(!scrubbed_cookie.contains("TopSecretCookie999"));
         assert_eq!(scrubbed_cookie, "Cookie: [REDACTED]");
 
-        let extra_raw = "sess=SESS_VAL_1&SAMLResponse=BASE64_SAML_ASSERTION <session-token>TOK_XML_2</session-token> <Session_ID>SID_XML_3</Session_ID>";
+        let extra_raw = "sess=SESS_VAL_1&SAMLResponse=BASE64_SAML_ASSERTION X-AN-Session: ARR_HDR_99 <session-token type=\"gp\">TOK_XML_2</session-token> <Session_ID>SID_XML_3</Session_ID>";
         let extra_scrubbed = scrub_sensitive_line(extra_raw);
         assert!(!extra_scrubbed.contains("SESS_VAL_1"));
         assert!(!extra_scrubbed.contains("BASE64_SAML_ASSERTION"));
+        assert!(!extra_scrubbed.contains("ARR_HDR_99"));
         assert!(!extra_scrubbed.contains("TOK_XML_2"));
         assert!(!extra_scrubbed.contains("SID_XML_3"));
         assert!(extra_scrubbed.contains("sess=[REDACTED]"));
+        assert!(extra_scrubbed.contains("X-AN-Session: [REDACTED]"));
         assert!(extra_scrubbed.contains("<session-token>[REDACTED]</session-token>"));
         assert!(extra_scrubbed.contains("<Session_ID>[REDACTED]</Session_ID>"));
     }

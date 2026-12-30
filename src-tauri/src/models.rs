@@ -1514,10 +1514,10 @@ pub fn probe_openconnect_binary(path: &str) -> Option<String> {
         return None;
     }
     #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
-    if has_sep {
+    {
         use std::os::unix::fs::MetadataExt;
         let p = std::path::Path::new(trimmed);
-        if !p.is_absolute() {
+        if !has_sep || !p.is_absolute() {
             return None;
         }
         let Ok(meta) = std::fs::metadata(p) else {
@@ -1652,10 +1652,13 @@ pub fn discover_and_probe_openconnect(configured: Option<&str>) -> Option<(Strin
                 return Some((cand, version));
             }
         }
-        // Final fallback: try bare executable name on process PATH
-        let bare = if cfg!(windows) { "openconnect.exe" } else { "openconnect" };
-        if let Some(version) = probe_openconnect_binary(bare) {
-            return Some((bare.to_string(), version));
+        // Final fallback on non-elevated Windows: try bare executable name on process PATH
+        // (Unix candidates already enumerate all absolute PATH directories securely).
+        #[cfg(windows)]
+        {
+            if let Some(version) = probe_openconnect_binary("openconnect.exe") {
+                return Some(("openconnect.exe".to_string(), version));
+            }
         }
         None
     }

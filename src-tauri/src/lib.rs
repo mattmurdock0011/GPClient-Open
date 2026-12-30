@@ -556,6 +556,7 @@ pub fn run() {
                 st.backend.status().state,
                 VpnState::Connected
                     | VpnState::Connecting
+                    | VpnState::Disconnecting
                     | VpnState::WaitingForSms
                     | VpnState::VerifyingSms
                     | VpnState::WaitingForGatewaySelection
@@ -1010,9 +1011,15 @@ fn open_desktop_saml_window(
     proxy_url: Option<String>,
 ) {
     let Ok(parsed_url) = tauri::Url::parse(&url_str) else {
+        if let Some(st) = app.try_state::<AppState>() {
+            st.backend.cancel_saml();
+        }
         return;
     };
     if parsed_url.scheme() != "https" {
+        if let Some(st) = app.try_state::<AppState>() {
+            st.backend.cancel_saml();
+        }
         return;
     }
     // Avoid closing and wiping an in-progress SAML login window if a duplicate state snapshot arrives.
@@ -1129,5 +1136,8 @@ fn open_desktop_saml_window(
             std::sync::atomic::Ordering::SeqCst,
         );
         *ACTIVE_SAML_URL.lock().unwrap() = None;
+        if let Some(st) = app.try_state::<AppState>() {
+            st.backend.cancel_saml();
+        }
     }
 }
