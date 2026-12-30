@@ -260,9 +260,9 @@ pub fn copy_to_desktop_clipboard(text: &str) -> Result<(), String> {
 }
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios"))))]
-pub(crate) fn resolve_trusted_linux_bin(name: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_trusted_linux_bin(name: &str) -> Option<std::path::PathBuf> {
     for dir in ["/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/local/bin"] {
-        let p = PathBuf::from(dir).join(name);
+        let p = std::path::PathBuf::from(dir).join(name);
         if crate::models::unix_is_trusted_exec_path(&p) {
             return Some(p);
         }

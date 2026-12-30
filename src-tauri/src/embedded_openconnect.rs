@@ -625,7 +625,24 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         );
-        let test_dir = std::env::temp_dir().join(unique);
+        let test_dir = if crate::models::windows_is_elevated() {
+            // Elevated sessions must reject extracting into user-writable %TEMP%.
+            let untrusted_tmp = std::env::temp_dir().join(&unique);
+            assert!(
+                extract_bundle_into_dir(
+                    &untrusted_tmp,
+                    EMBEDDED_OPENCONNECT_GPOC,
+                    EMBEDDED_ARCHIVE_SHA256,
+                )
+                .is_err(),
+                "elevated runtime extraction into user-writable %TEMP% must be rejected"
+            );
+            let _ = std::fs::remove_dir_all(&untrusted_tmp);
+            crate::models::windows_secure_admin_dir(&unique)
+                .expect("create admin-protected test dir")
+        } else {
+            std::env::temp_dir().join(&unique)
+        };
         let exe = extract_bundle_into_dir(
             &test_dir,
             EMBEDDED_OPENCONNECT_GPOC,
