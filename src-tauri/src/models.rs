@@ -507,6 +507,7 @@ pub struct InstalledAppInfo {
     pub label: String,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateProgressEvent {
