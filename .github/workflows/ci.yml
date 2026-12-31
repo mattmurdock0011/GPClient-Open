@@ -133,6 +133,7 @@ jobs:
           export CC_armv7_linux_androideabi="$BIN/armv7a-linux-androideabi26-clang"
           export AR_armv7_linux_androideabi="$BIN/llvm-ar"
           export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$BIN/armv7a-linux-androideabi26-clang"
+          export TAURI_ANDROID_PROJECT_PATH="$GITHUB_WORKSPACE/src-tauri/gen/android"
           touch build.rs
           cargo clippy --target aarch64-linux-android --lib -- -D warnings
           cargo clippy --target armv7-linux-androideabi --lib -- -D warnings
