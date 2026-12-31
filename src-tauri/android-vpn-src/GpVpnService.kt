@@ -165,14 +165,26 @@ class GpVpnService : VpnService() {
                     }
 
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        if (subtractIpv4Cidrs(effectiveIncludes, excludes).isEmpty()) {
+                            throw IllegalStateException(
+                                "Exclude routes cover all include routes; refusing to create a zero-route bypass TUN."
+                            )
+                        }
+                        var addedRoutes = 0
                         for (cidr in effectiveIncludes) {
                             parseCidr(cidr)?.let { (addr, prefix) ->
                                 try {
                                     builder.addRoute(addr, prefix)
+                                    addedRoutes++
                                 } catch (e: Exception) {
                                     Log.w(TAG, "Skipped include route $cidr: ${e.message}")
                                 }
                             }
+                        }
+                        if (addedRoutes == 0) {
+                            throw IllegalStateException(
+                                "No valid include routes configured; refusing to create a zero-route bypass TUN."
+                            )
                         }
                         for (cidr in excludes) {
                             parseCidr(cidr)?.let { (addr, prefix) ->

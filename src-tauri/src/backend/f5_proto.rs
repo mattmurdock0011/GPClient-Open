@@ -11,8 +11,6 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-static MRHSESSION_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)\bMRHSession=([^;\s]+)"#).unwrap());
 static FORM_ACTION_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?is)<form[^>]+action\s*=\s*["']([^"']+)["']"#).unwrap()
 });
@@ -57,17 +55,19 @@ impl Drop for F5TunnelProfile {
     }
 }
 
-/// Extracts `MRHSession=<token>` from HTTP `Set-Cookie` headers.
+/// Extracts `MRHSession=<token>` from HTTP `Set-Cookie` headers (exact cookie name match).
 pub fn extract_mrh_session(set_cookies: &[String]) -> Option<String> {
     for raw in set_cookies {
         let first_pair = raw.split(';').next().unwrap_or("");
-        if let Some(cap) = MRHSESSION_RE.captures(first_pair)
-            && let Some(val) = cap.get(1) {
-                let s = val.as_str().trim();
-                if !s.is_empty() && !s.eq_ignore_ascii_case("deleted") && s != "0" {
-                    return Some(s.to_string());
-                }
+        let Some((name, val)) = first_pair.split_once('=') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("MRHSession") {
+            let s = val.trim();
+            if !s.is_empty() && !s.eq_ignore_ascii_case("deleted") && s != "0" {
+                return Some(s.to_string());
             }
+        }
     }
     None
 }
@@ -98,6 +98,18 @@ pub fn parse_f5_login_response(
     body: &str,
     existing_session: Option<&str>,
 ) -> F5LoginOutcome {
+    if status >= 400 {
+        if let Some(cap) = ERR_RE.captures(body)
+            && let Some(msg) = cap.get(1)
+        {
+            let clean = msg.as_str().trim();
+            if !clean.is_empty() {
+                return F5LoginOutcome::Error(format!("F5 BIG-IP login failed: {clean}"));
+            }
+        }
+        return F5LoginOutcome::Error(format!("F5 BIG-IP authentication failed (HTTP {status})."));
+    }
+
     let session = extract_mrh_session(set_cookies)
         .or_else(|| existing_session.map(|s| s.to_string()).filter(|s| !s.is_empty()));
 
@@ -195,10 +207,6 @@ pub fn parse_f5_login_response(
                 return F5LoginOutcome::Error(format!("F5 BIG-IP login failed: {clean}"));
             }
         }
-
-    if status >= 400 {
-        return F5LoginOutcome::Error(format!("F5 BIG-IP authentication failed (HTTP {status})."));
-    }
 
     F5LoginOutcome::Error(
         "F5 BIG-IP login did not reach webtop (verify username, password, or APM policy)."
@@ -482,5 +490,15 @@ mod tests {
         let (proto2, body2) = decode_f5_ppp_body(&with_ac).unwrap();
         assert_eq!(proto2, PPP_PROTO_IPV4);
         assert_eq!(body2, &payload);
+
+        // HTTP >= 400 error bodies mentioning OTP must fail closed and cookie matching must be exact
+        assert!(matches!(
+            parse_f5_login_response(403, None, &[], "Access denied: mfa otp failed", None),
+            F5LoginOutcome::Error(_)
+        ));
+        assert_eq!(
+            extract_mrh_session(&["X_MRHSession=forged; Path=/".to_string()]),
+            None
+        );
     }
 }

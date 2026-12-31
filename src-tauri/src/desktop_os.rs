@@ -54,6 +54,9 @@ pub fn sync_autostart(at_login: &str) -> Result<(), String> {
 
     #[cfg(target_os = "macos")]
     {
+        if exe_str.chars().any(char::is_control) {
+            return Err("Refusing to register autostart for executable path with control characters.".to_string());
+        }
         let home = dirs::home_dir().ok_or_else(|| "Home directory not found.".to_string())?;
         let agents_dir = home.join("Library").join("LaunchAgents");
         let plist_path = agents_dir.join("org.gpclientopen.desktop.plist");
@@ -94,13 +97,7 @@ pub fn sync_autostart(at_login: &str) -> Result<(), String> {
         {
             return Err("Refusing to overwrite symlinked LaunchAgent plist.".to_string());
         }
-        std::fs::write(&plist_path, plist).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&plist_path, std::fs::Permissions::from_mode(0o600));
-        }
-        Ok(())
+        write_unix_private_atomic(&plist_path, plist.as_bytes())
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -135,13 +132,7 @@ X-GNOME-Autostart-enabled=true\n"
         {
             return Err("Refusing to overwrite symlinked XDG autostart desktop file.".to_string());
         }
-        std::fs::write(&desktop_file, entry).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&desktop_file, std::fs::Permissions::from_mode(0o600));
-        }
-        Ok(())
+        write_unix_private_atomic(&desktop_file, entry.as_bytes())
     }
 }
 
@@ -214,6 +205,8 @@ pub fn copy_to_desktop_clipboard(text: &str) -> Result<(), String> {
     {
         let mut child = Command::new("/usr/bin/pbcopy")
             .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("Failed to access macOS clipboard: {e}"))?;
         if let Some(mut stdin) = child.stdin.take() {
@@ -257,6 +250,42 @@ pub fn copy_to_desktop_clipboard(text: &str) -> Result<(), String> {
         }
         Err("No clipboard utility found (wl-copy, xclip, or xsel).".to_string())
     }
+}
+
+#[cfg(unix)]
+fn write_unix_private_atomic(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Target autostart path has no parent directory.".to_string())?;
+    let stem = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("autostart");
+    let tmp_path = parent.join(format!(".{stem}.tmp.{}", uuid::Uuid::new_v4()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.to_string());
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios"))))]

@@ -146,8 +146,14 @@ pub fn clear_profile_cert_password(
     state: State<'_, AppState>,
     profile_id: String,
 ) -> Result<PersistedStore, String> {
-    let mut store = state.store.lock().unwrap();
-    let _ = state.storage.delete_client_cert_password(&profile_id);
+    if !crate::storage::StorageManager::is_valid_profile_id(&profile_id) {
+        return Err("Invalid profile identifier.".to_string());
+    }
+    let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+    if !store.profiles.iter().any(|p| p.id == profile_id) {
+        return Err("Selected VPN profile was not found.".to_string());
+    }
+    state.storage.delete_client_cert_password(&profile_id)?;
     if let Some(p) = store.profiles.iter_mut().find(|p| p.id == profile_id) {
         p.has_client_cert_password = false;
     }
@@ -160,6 +166,15 @@ pub fn get_profile_totp_code(
     state: State<'_, AppState>,
     profile_id: String,
 ) -> Result<TotpCodeSnapshot, String> {
+    if !crate::storage::StorageManager::is_valid_profile_id(&profile_id) {
+        return Err("Invalid profile identifier.".to_string());
+    }
+    {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        if !store.profiles.iter().any(|p| p.id == profile_id) {
+            return Err("Selected VPN profile was not found.".to_string());
+        }
+    }
     let secret = zeroize::Zeroizing::new(
         state
             .storage
@@ -261,7 +276,13 @@ pub fn clear_profile_totp(state: State<'_, AppState>, profile_id: String) -> Res
 
 #[tauri::command]
 pub fn clear_profile_gateway_cache(state: State<'_, AppState>, profile_id: String) -> Result<PersistedStore, String> {
-    let mut store = state.store.lock().unwrap();
+    if !crate::storage::StorageManager::is_valid_profile_id(&profile_id) {
+        return Err("Invalid profile identifier.".to_string());
+    }
+    let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+    if !store.profiles.iter().any(|p| p.id == profile_id) {
+        return Err("Selected VPN profile was not found.".to_string());
+    }
     state
         .storage
         .update_profile_cached_gateways(&mut store, &profile_id, Vec::new(), None)?;
@@ -613,8 +634,12 @@ pub async fn get_profile_passwords_for_export(
             .collect();
         (store.settings.biometric_lock, exportable)
     };
+    let has_exportable = profile_ids
+        .iter()
+        .take(256)
+        .any(|id| exportable_ids.contains(id));
     #[cfg(target_os = "android")]
-    if require_biometric && !profile_ids.is_empty() {
+    if require_biometric && has_exportable {
         let ok = tauri::async_runtime::spawn_blocking(|| {
             crate::backend::gpst_android::jni_authenticate_biometric(
                 "GPClient Open",
@@ -628,7 +653,7 @@ pub async fn get_profile_passwords_for_export(
         }
     }
     #[cfg(target_os = "ios")]
-    if require_biometric && !profile_ids.is_empty() {
+    if require_biometric && has_exportable {
         let ok = tauri::async_runtime::spawn_blocking(|| {
             crate::backend::ios_ffi::ios_authenticate_biometric(
                 "Verify your identity to export saved credentials.",
@@ -641,7 +666,7 @@ pub async fn get_profile_passwords_for_export(
         }
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let _ = require_biometric;
+    let _ = (require_biometric, has_exportable);
 
     let mut out = std::collections::HashMap::with_capacity(profile_ids.len().min(256));
     for id in profile_ids.into_iter().take(256) {
@@ -1046,6 +1071,12 @@ pub async fn download_and_launch_update(
             let updates_root = if crate::models::windows_is_elevated() {
                 crate::models::windows_secure_admin_dir("updates")?
             } else {
+                if crate::models::has_reparse_point_in_existing_ancestors(&updates_base_dir) {
+                    return Err(
+                        "Refusing to stage update inside a symlink or junction directory."
+                            .to_string(),
+                    );
+                }
                 updates_base_dir.clone()
             };
             #[cfg(not(windows))]
@@ -1053,8 +1084,17 @@ pub async fn download_and_launch_update(
             // Prune stale prior UUID update directories to avoid leaving old installers on disk.
             if let Ok(entries) = std::fs::read_dir(&updates_root) {
                 for entry in entries.flatten() {
+                    let is_real_dir = entry
+                        .file_type()
+                        .map(|ft| ft.is_dir() && !ft.is_symlink())
+                        .unwrap_or(false);
                     let p = entry.path();
-                    if p.is_dir() {
+                    #[cfg(windows)]
+                    let safe_to_prune =
+                        is_real_dir && !crate::models::is_windows_reparse_point(&p);
+                    #[cfg(not(windows))]
+                    let safe_to_prune = is_real_dir;
+                    if safe_to_prune {
                         let _ = std::fs::remove_dir_all(&p);
                     }
                 }
@@ -1212,6 +1252,12 @@ pub fn launch_openconnect_setup(
 ) -> Result<String, String> {
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
+        let locked_oc = crate::managed_policy::load_managed_policy(state.storage.config_dir())
+            .and_then(|p| p.locked_settings.openconnect_path)
+            .is_some();
+        if locked_oc {
+            return Err("OpenConnect binary path is locked by enterprise policy.".to_string());
+        }
         // Extract and activate the self-contained embedded OpenConnect runtime completely offline
         // (no external download from infradead.org or Chocolatey required).
         let exe_path = crate::embedded_openconnect::ensure_embedded_openconnect()?;
@@ -1222,14 +1268,9 @@ pub fn launch_openconnect_setup(
             ));
         }
         let updated_store = {
-            let mut store = state.store.lock().unwrap();
-            let locked_oc = crate::managed_policy::load_managed_policy(state.storage.config_dir())
-                .and_then(|p| p.locked_settings.openconnect_path)
-                .is_some();
-            if !locked_oc {
-                store.settings.openconnect_path = exe_str;
-                let _ = state.storage.save_store(&store);
-            }
+            let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+            store.settings.openconnect_path = exe_str;
+            let _ = state.storage.save_store(&store);
             store.clone()
         };
         let _ = app.emit("vpn://store", updated_store);

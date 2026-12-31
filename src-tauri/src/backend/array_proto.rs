@@ -59,13 +59,18 @@ pub struct ArrayTunnelConfig {
 pub fn extract_array_session_cookie(set_cookies: &[String], body: &str) -> Option<String> {
     for raw in set_cookies {
         let first_pair = raw.split(';').next().unwrap_or("");
-        if let Some(cap) = ARRAY_COOKIE_RE.captures(first_pair)
-            && let Some(val) = cap.get(1) {
-                let s = val.as_str().trim();
-                if !s.is_empty() && !s.eq_ignore_ascii_case("deleted") && s != "0" {
-                    return Some(s.to_string());
-                }
+        let Some((name, val)) = first_pair.split_once('=') else {
+            continue;
+        };
+        let cname = name.trim();
+        if cname.eq_ignore_ascii_case("AN_global_var_cookie")
+            || cname.eq_ignore_ascii_case("an_session")
+        {
+            let s = val.trim();
+            if !s.is_empty() && !s.eq_ignore_ascii_case("deleted") && s != "0" {
+                return Some(s.to_string());
             }
+        }
     }
     if let Some(cap) = ARRAY_COOKIE_RE.captures(body)
         && let Some(val) = cap.get(1)
@@ -197,10 +202,6 @@ pub fn parse_array_login_response(
             }
         }
 
-    if status >= 400 {
-        return ArrayLoginOutcome::Error(format!("Array VPN authentication failed (HTTP {status})."));
-    }
-
     ArrayLoginOutcome::Error(
         "Array VPN login did not return a session cookie (verify username, password, or method)."
             .to_string(),
@@ -241,8 +242,11 @@ pub fn parse_array_addrcfg(body: &str) -> Result<ArrayTunnelConfig, String> {
                 }
             }
             "netmask" | "mask" | "x-an-netmask" => {
-                if val.parse::<Ipv4Addr>().is_ok() {
-                    cfg.netmask = val.to_string();
+                if let Ok(mask) = val.parse::<Ipv4Addr>() {
+                    let m = u32::from(mask);
+                    if m == 0 || m.leading_ones() + m.trailing_zeros() == 32 {
+                        cfg.netmask = mask.to_string();
+                    }
                 }
             }
             "mtu" | "x-an-mtu" => {
@@ -445,6 +449,14 @@ tunnel_path=/vpntunnel\n";
         assert_eq!(cfg.include_routes, vec!["10.88.0.0/16", "172.22.0.0/16"]);
         assert_eq!(cfg.exclude_routes, vec!["192.168.0.0/24"]);
         assert_eq!(cfg.tunnel_path, "/vpntunnel");
+
+        // Non-contiguous netmask must be ignored and spoofed cookie header names rejected
+        let bad_mask_cfg = parse_array_addrcfg("assign_ip=10.88.14.22\nnetmask=255.0.255.0\n").unwrap();
+        assert!(bad_mask_cfg.netmask.is_empty());
+        assert_eq!(
+            extract_array_session_cookie(&["X_an_session=forged123456; Path=/".to_string()], ""),
+            None
+        );
     }
 
     #[test]

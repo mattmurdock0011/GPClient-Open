@@ -103,21 +103,23 @@ export async function createEncryptedBackupFile(
 
   const payload: DecryptedBackupPayload = {
     exportedAt: new Date().toISOString(),
-    profiles: profiles.map((p) => ({
-      name: p.name,
-      server: p.server,
-      protocol: p.protocol,
-      useDirectGateway: p.useDirectGateway,
-      authGroup: p.authGroup,
-      username: p.username,
-      password: passwordsById[p.id] ?? undefined,
-      environment: p.environment ?? "",
-      serverCertPin: p.serverCertPin,
-      notes: p.notes,
-      customIncludeRoutes: p.customIncludeRoutes ?? [],
-      customExcludeRoutes: p.customExcludeRoutes ?? [],
-      customDns: p.customDns ?? [],
-    })),
+    profiles: profiles
+      .filter((p) => !p.managed)
+      .map((p) => ({
+        name: p.name,
+        server: p.server,
+        protocol: p.protocol,
+        useDirectGateway: p.useDirectGateway,
+        authGroup: p.authGroup,
+        username: p.username,
+        password: passwordsById[p.id] ?? undefined,
+        environment: p.environment ?? "",
+        serverCertPin: p.serverCertPin,
+        notes: p.notes,
+        customIncludeRoutes: p.customIncludeRoutes ?? [],
+        customExcludeRoutes: p.customExcludeRoutes ?? [],
+        customDns: p.customDns ?? [],
+      })),
   };
 
   const key = await deriveVaultKey(passphrase, salt, iter);

@@ -926,14 +926,24 @@ fn handle_tray_profile_click(app: &tauri::AppHandle, profile_id: String) {
         (profile.protocol == models::VpnProtocol::Gp).then(String::new)
     });
     if let Some(pw) = saved_pw {
+        let pw = zeroize::Zeroizing::new(pw);
         let backend = Arc::clone(&st.backend);
         let need_disconnect = !matches!(cur.state, VpnState::Disconnected | VpnState::Error);
         std::thread::spawn(move || {
             if need_disconnect {
                 let _ = backend.disconnect();
-                std::thread::sleep(std::time::Duration::from_millis(450));
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while std::time::Instant::now() < deadline {
+                    if matches!(
+                        backend.status().state,
+                        VpnState::Disconnected | VpnState::Error
+                    ) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
             }
-            let _ = backend.connect(&profile, pw, &settings);
+            let _ = backend.connect(&profile, (*pw).clone(), &settings);
         });
     } else if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
@@ -957,7 +967,7 @@ pub fn toggle_active_vpn_from_shortcut(app: &tauri::AppHandle) {
     }
 
     let (profile_opt, settings) = {
-        let store = st.store.lock().unwrap();
+        let store = st.store.lock().unwrap_or_else(|e| e.into_inner());
         let prof = store
             .active_profile_id
             .as_deref()
@@ -998,7 +1008,7 @@ static ACTIVE_SAML_URL: std::sync::LazyLock<Mutex<Option<String>>> =
 #[cfg(desktop)]
 fn close_all_desktop_saml_windows(app: &tauri::AppHandle) {
     let active_gen = ACTIVE_SAML_WIN_GEN.swap(0, std::sync::atomic::Ordering::SeqCst);
-    *ACTIVE_SAML_URL.lock().unwrap() = None;
+    *ACTIVE_SAML_URL.lock().unwrap_or_else(|e| e.into_inner()) = None;
     for (label, win) in app.webview_windows() {
         if label.starts_with("gp-saml-login") {
             let _ = win.close();
@@ -1026,12 +1036,39 @@ fn open_desktop_saml_window(
         }
         return;
     }
+    // Validate corporate proxy configuration upfront (fail closed — never silently bypass proxy).
+    let validated_proxy_url: Option<tauri::Url> = if let Some(raw_proxy) = proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match backend::gp_auth::validate_proxy_url(raw_proxy)
+            .ok()
+            .flatten()
+            .and_then(|valid| tauri::Url::parse(&valid).ok())
+        {
+            Some(parsed) => Some(parsed),
+            None => {
+                if let Some(st) = app.try_state::<AppState>() {
+                    st.storage.append_log_line(
+                        "ERROR",
+                        "[GPClient Open] Invalid corporate proxy URL; refusing to open direct SAML WebView.",
+                    );
+                    st.backend.cancel_saml();
+                }
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
     // Avoid closing and wiping an in-progress SAML login window if a duplicate state snapshot arrives.
     let existing_gen = ACTIVE_SAML_WIN_GEN.load(std::sync::atomic::Ordering::SeqCst);
     if existing_gen != 0 {
         let same_url = ACTIVE_SAML_URL
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .as_deref()
             == Some(url_str.as_str());
         let existing_label = format!("gp-saml-login-{existing_gen}");
@@ -1048,7 +1085,7 @@ fn open_desktop_saml_window(
     // asynchronously never cancels a subsequent Gateway SSO window.
     let saml_gen = SAML_WIN_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let prev_gen = ACTIVE_SAML_WIN_GEN.swap(saml_gen, std::sync::atomic::Ordering::SeqCst);
-    *ACTIVE_SAML_URL.lock().unwrap() = Some(url_str);
+    *ACTIVE_SAML_URL.lock().unwrap_or_else(|e| e.into_inner()) = Some(url_str);
     if prev_gen != 0 {
         let prev_label = format!("gp-saml-login-{prev_gen}");
         if let Some(prev_win) = app.get_webview_window(&prev_label) {
@@ -1072,10 +1109,7 @@ fn open_desktop_saml_window(
     .incognito(true)
     .content_protected(true);
 
-    if let Some(raw_proxy) = proxy_url.as_deref()
-        && let Ok(Some(valid_proxy)) = backend::gp_auth::validate_proxy_url(raw_proxy)
-        && let Ok(proxy_parsed) = tauri::Url::parse(&valid_proxy)
-    {
+    if let Some(proxy_parsed) = validated_proxy_url {
         builder = builder.proxy_url(proxy_parsed);
     }
 

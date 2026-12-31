@@ -70,7 +70,9 @@ impl StorageManager {
         #[cfg(windows)]
         let config_safe = !crate::models::has_reparse_point_in_existing_ancestors(&path);
         #[cfg(not(windows))]
-        let config_safe = true;
+        let config_safe = !fs::symlink_metadata(&path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
         if config_safe
             && let Ok(raw) = fs::read_to_string(&path)
             && let Ok(mut parsed) = serde_json::from_str::<PersistedStore>(&raw) {
@@ -153,7 +155,11 @@ impl StorageManager {
         if let Some(policy) = crate::managed_policy::load_managed_policy(&self.config_dir) {
             crate::managed_policy::apply_managed_policy(&mut store, &policy);
         }
-        let _ = self.save_store(&store);
+        // Only initialize config.json on genuine first run; never overwrite an existing
+        // unreadable or transiently corrupted config.json with an empty profile list.
+        if !path.exists() {
+            let _ = self.save_store(&store);
+        }
         store
     }
 
@@ -380,6 +386,9 @@ impl StorageManager {
     }
 
     pub fn toggle_profile_pin(&self, store: &mut PersistedStore, profile_id: &str) -> Result<(), String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return Err("Invalid profile identifier.".to_string());
+        }
         if let Some(p) = store.profiles.iter_mut().find(|p| p.id == profile_id) {
             p.pinned = !p.pinned;
             self.save_store(store)?;
@@ -393,6 +402,9 @@ impl StorageManager {
         profile_id: &str,
         suffix: &str,
     ) -> Result<VpnProfile, String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return Err("Invalid profile identifier.".to_string());
+        }
         let src = store
             .profiles
             .iter()
@@ -474,6 +486,9 @@ impl StorageManager {
         gateways: Vec<GatewayOption>,
         preferred_gateway: Option<String>,
     ) -> Result<bool, String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return Err("Invalid profile identifier.".to_string());
+        }
         if gateways.is_empty() {
             let _ = self.delete_portal_cookie(profile_id);
         }
@@ -546,6 +561,9 @@ impl StorageManager {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn set_portal_cookie(&self, profile_id: &str, cookie: &str) -> Result<(), String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return Err("Invalid profile identifier.".to_string());
+        }
         let key = format!("{profile_id}:gp_portal_cookie");
         let entry = Entry::new(KEYRING_SERVICE, &key).map_err(|e| e.to_string())?;
         entry.set_password(cookie).map_err(|e| e.to_string())
@@ -553,6 +571,9 @@ impl StorageManager {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn get_portal_cookie(&self, profile_id: &str) -> Option<String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return None;
+        }
         let key = format!("{profile_id}:gp_portal_cookie");
         let entry = Entry::new(KEYRING_SERVICE, &key).ok()?;
         entry.get_password().ok().filter(|s| !s.is_empty())
@@ -560,6 +581,9 @@ impl StorageManager {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn delete_portal_cookie(&self, profile_id: &str) -> Result<(), String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return Err("Invalid profile identifier.".to_string());
+        }
         let key = format!("{profile_id}:gp_portal_cookie");
         let entry = Entry::new(KEYRING_SERVICE, &key).map_err(|e| e.to_string())?;
         match entry.delete_credential() {
@@ -570,6 +594,9 @@ impl StorageManager {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn set_totp_secret(&self, profile_id: &str, secret: &str) -> Result<(), String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return Err("Invalid profile identifier.".to_string());
+        }
         let key = format!("{profile_id}:totp_secret");
         let entry = Entry::new(KEYRING_SERVICE, &key).map_err(|e| e.to_string())?;
         entry.set_password(secret).map_err(|e| e.to_string())
@@ -577,6 +604,9 @@ impl StorageManager {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn get_totp_secret(&self, profile_id: &str) -> Option<String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return None;
+        }
         let key = format!("{profile_id}:totp_secret");
         let entry = Entry::new(KEYRING_SERVICE, &key).ok()?;
         entry.get_password().ok().filter(|s| !s.is_empty())
@@ -591,6 +621,9 @@ impl StorageManager {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn delete_totp_secret(&self, profile_id: &str) -> Result<(), String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return Err("Invalid profile identifier.".to_string());
+        }
         let key = format!("{profile_id}:totp_secret");
         let entry = Entry::new(KEYRING_SERVICE, &key).map_err(|e| e.to_string())?;
         match entry.delete_credential() {
@@ -601,6 +634,9 @@ impl StorageManager {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn set_client_cert_password(&self, profile_id: &str, password: &str) -> Result<(), String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return Err("Invalid profile identifier.".to_string());
+        }
         let key = format!("{profile_id}:cert_pass");
         let entry = Entry::new(KEYRING_SERVICE, &key).map_err(|e| e.to_string())?;
         entry.set_password(password).map_err(|e| e.to_string())
@@ -608,6 +644,9 @@ impl StorageManager {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn get_client_cert_password(&self, profile_id: &str) -> Option<String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return None;
+        }
         let key = format!("{profile_id}:cert_pass");
         let entry = Entry::new(KEYRING_SERVICE, &key).ok()?;
         entry.get_password().ok().filter(|s| !s.is_empty())
@@ -622,6 +661,9 @@ impl StorageManager {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn delete_client_cert_password(&self, profile_id: &str) -> Result<(), String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return Err("Invalid profile identifier.".to_string());
+        }
         let key = format!("{profile_id}:cert_pass");
         let entry = Entry::new(KEYRING_SERVICE, &key).map_err(|e| e.to_string())?;
         match entry.delete_credential() {
@@ -667,7 +709,7 @@ impl StorageManager {
 
     #[cfg(target_os = "android")]
     fn load_mobile_vault_readonly(&self) -> HashMap<String, String> {
-        let _guard = self.io_lock.lock().unwrap();
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.load_mobile_vault_strict().unwrap_or_default()
     }
 
@@ -676,7 +718,7 @@ impl StorageManager {
     where
         F: FnOnce(&mut HashMap<String, String>),
     {
-        let _guard = self.io_lock.lock().unwrap();
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut map = self.load_mobile_vault_strict()?;
         mutate(&mut map);
         fs::create_dir_all(&self.config_dir).map_err(|e| e.to_string())?;
@@ -739,6 +781,9 @@ impl StorageManager {
 
     #[cfg(target_os = "android")]
     pub fn set_portal_cookie(&self, profile_id: &str, cookie: &str) -> Result<(), String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return Err("Invalid profile identifier.".to_string());
+        }
         let key = format!("{profile_id}:gp_portal_cookie");
         self.mutate_mobile_vault(|map| {
             map.insert(key, cookie.to_string());
@@ -747,6 +792,9 @@ impl StorageManager {
 
     #[cfg(target_os = "android")]
     pub fn get_portal_cookie(&self, profile_id: &str) -> Option<String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return None;
+        }
         let mut map = self.load_mobile_vault_readonly();
         let val = map
             .remove(&format!("{profile_id}:gp_portal_cookie"))
@@ -759,6 +807,9 @@ impl StorageManager {
 
     #[cfg(target_os = "android")]
     pub fn delete_portal_cookie(&self, profile_id: &str) -> Result<(), String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return Err("Invalid profile identifier.".to_string());
+        }
         let key = format!("{profile_id}:gp_portal_cookie");
         self.mutate_mobile_vault(|map| {
             map.remove(&key);
@@ -767,6 +818,9 @@ impl StorageManager {
 
     #[cfg(target_os = "android")]
     pub fn set_totp_secret(&self, profile_id: &str, secret: &str) -> Result<(), String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return Err("Invalid profile identifier.".to_string());
+        }
         let key = format!("{profile_id}:totp_secret");
         self.mutate_mobile_vault(|map| {
             map.insert(key, secret.to_string());
@@ -775,6 +829,9 @@ impl StorageManager {
 
     #[cfg(target_os = "android")]
     pub fn get_totp_secret(&self, profile_id: &str) -> Option<String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return None;
+        }
         let mut map = self.load_mobile_vault_readonly();
         let val = map
             .remove(&format!("{profile_id}:totp_secret"))
@@ -794,6 +851,9 @@ impl StorageManager {
 
     #[cfg(target_os = "android")]
     pub fn delete_totp_secret(&self, profile_id: &str) -> Result<(), String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return Err("Invalid profile identifier.".to_string());
+        }
         let key = format!("{profile_id}:totp_secret");
         self.mutate_mobile_vault(|map| {
             map.remove(&key);
@@ -802,6 +862,9 @@ impl StorageManager {
 
     #[cfg(target_os = "android")]
     pub fn set_client_cert_password(&self, profile_id: &str, password: &str) -> Result<(), String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return Err("Invalid profile identifier.".to_string());
+        }
         let key = format!("{profile_id}:cert_pass");
         self.mutate_mobile_vault(|map| {
             map.insert(key, password.to_string());
@@ -810,6 +873,9 @@ impl StorageManager {
 
     #[cfg(target_os = "android")]
     pub fn get_client_cert_password(&self, profile_id: &str) -> Option<String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return None;
+        }
         let mut map = self.load_mobile_vault_readonly();
         let val = map
             .remove(&format!("{profile_id}:cert_pass"))
@@ -829,6 +895,9 @@ impl StorageManager {
 
     #[cfg(target_os = "android")]
     pub fn delete_client_cert_password(&self, profile_id: &str) -> Result<(), String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return Err("Invalid profile identifier.".to_string());
+        }
         let key = format!("{profile_id}:cert_pass");
         self.mutate_mobile_vault(|map| {
             map.remove(&key);
@@ -869,27 +938,42 @@ impl StorageManager {
 
     #[cfg(target_os = "ios")]
     pub fn set_portal_cookie(&self, profile_id: &str, cookie: &str) -> Result<(), String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return Err("Invalid profile identifier.".to_string());
+        }
         crate::backend::ios_ffi::ios_keychain_set(&format!("{profile_id}:gp_portal_cookie"), cookie)
     }
 
     #[cfg(target_os = "ios")]
     pub fn get_portal_cookie(&self, profile_id: &str) -> Option<String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return None;
+        }
         crate::backend::ios_ffi::ios_keychain_get(&format!("{profile_id}:gp_portal_cookie"))
             .filter(|s| !s.is_empty())
     }
 
     #[cfg(target_os = "ios")]
     pub fn delete_portal_cookie(&self, profile_id: &str) -> Result<(), String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return Err("Invalid profile identifier.".to_string());
+        }
         crate::backend::ios_ffi::ios_keychain_delete(&format!("{profile_id}:gp_portal_cookie"))
     }
 
     #[cfg(target_os = "ios")]
     pub fn set_totp_secret(&self, profile_id: &str, secret: &str) -> Result<(), String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return Err("Invalid profile identifier.".to_string());
+        }
         crate::backend::ios_ffi::ios_keychain_set(&format!("{profile_id}:totp_secret"), secret)
     }
 
     #[cfg(target_os = "ios")]
     pub fn get_totp_secret(&self, profile_id: &str) -> Option<String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return None;
+        }
         crate::backend::ios_ffi::ios_keychain_get(&format!("{profile_id}:totp_secret"))
             .filter(|s| !s.is_empty())
     }
@@ -903,16 +987,25 @@ impl StorageManager {
 
     #[cfg(target_os = "ios")]
     pub fn delete_totp_secret(&self, profile_id: &str) -> Result<(), String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return Err("Invalid profile identifier.".to_string());
+        }
         crate::backend::ios_ffi::ios_keychain_delete(&format!("{profile_id}:totp_secret"))
     }
 
     #[cfg(target_os = "ios")]
     pub fn set_client_cert_password(&self, profile_id: &str, password: &str) -> Result<(), String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return Err("Invalid profile identifier.".to_string());
+        }
         crate::backend::ios_ffi::ios_keychain_set(&format!("{profile_id}:cert_pass"), password)
     }
 
     #[cfg(target_os = "ios")]
     pub fn get_client_cert_password(&self, profile_id: &str) -> Option<String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return None;
+        }
         crate::backend::ios_ffi::ios_keychain_get(&format!("{profile_id}:cert_pass"))
             .filter(|s| !s.is_empty())
     }
@@ -926,6 +1019,9 @@ impl StorageManager {
 
     #[cfg(target_os = "ios")]
     pub fn delete_client_cert_password(&self, profile_id: &str) -> Result<(), String> {
+        if !Self::is_valid_profile_id(profile_id) {
+            return Err("Invalid profile identifier.".to_string());
+        }
         crate::backend::ios_ffi::ios_keychain_delete(&format!("{profile_id}:cert_pass"))
     }
 

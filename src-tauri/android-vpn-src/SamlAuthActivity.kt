@@ -275,12 +275,9 @@ class SamlAuthActivity : Activity() {
         ) {
             try {
                 val uri = android.net.Uri.parse(url)
-                val cookie = uri.getQueryParameter("prelogin-cookie")?.trim().orEmpty()
-                    .ifEmpty { uri.getQueryParameter("portal-userauthcookie")?.trim().orEmpty() }
+                val cookie = findQueryParamIgnoreCase(uri, "prelogin-cookie", "portal-userauthcookie")
                 if (cookie.isNotEmpty()) {
-                    val user = uri.getQueryParameter("saml-username")?.trim().orEmpty()
-                        .ifEmpty { uri.getQueryParameter("username")?.trim().orEmpty() }
-                        .ifEmpty { uri.getQueryParameter("user")?.trim().orEmpty() }
+                    val user = findQueryParamIgnoreCase(uri, "saml-username", "username", "user")
                     if (!completed) {
                         completed = true
                         VpnBridge.deliverSamlCallback(cookie, user)
@@ -292,6 +289,25 @@ class SamlAuthActivity : Activity() {
             }
         }
         return false
+    }
+
+    private fun findQueryParamIgnoreCase(uri: android.net.Uri, vararg targetNames: String): String {
+        val names = try {
+            uri.queryParameterNames
+        } catch (_: Throwable) {
+            return ""
+        }
+        for (target in targetNames) {
+            for (actual in names) {
+                if (actual.equals(target, ignoreCase = true)) {
+                    val value = uri.getQueryParameter(actual)?.trim().orEmpty()
+                    if (value.isNotEmpty()) {
+                        return value
+                    }
+                }
+            }
+        }
+        return ""
     }
 
     override fun onDestroy() {

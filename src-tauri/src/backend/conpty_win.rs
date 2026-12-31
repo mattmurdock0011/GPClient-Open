@@ -167,6 +167,9 @@ impl ConPtyProcess {
         FOut: Fn(String) + Send + 'static,
         FExit: Fn(i32) + Send + 'static,
     {
+        if exe_path.contains('\0') || args.contains('\0') {
+            return Err("Refusing to launch process with interior NUL byte.".to_string());
+        }
         if !Path::new(exe_path).exists() {
             return Err(format!("OpenConnect executable not found: {exe_path}"));
         }
@@ -246,9 +249,6 @@ impl ConPtyProcess {
             };
             si_ex.lpAttributeList = attr_list;
 
-            if exe_path.contains('\0') || args.contains('\0') {
-                return Err("Refusing to launch process with interior NUL byte.".to_string());
-            }
             let exe_wide: Vec<u16> = OsStr::new(exe_path)
                 .encode_wide()
                 .chain(std::iter::once(0))

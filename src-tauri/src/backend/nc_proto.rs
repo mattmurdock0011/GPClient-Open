@@ -175,7 +175,11 @@ pub fn parse_oncp_kmp_config(payload: &[u8]) -> NcTunnelConfig {
                     }
                 }
                 (ONCP_KMP_GROUP_IPV4, ONCP_ATTR_NETMASK) if len == 4 => {
-                    candidate.netmask = Ipv4Addr::new(val[0], val[1], val[2], val[3]).to_string();
+                    let mask = Ipv4Addr::new(val[0], val[1], val[2], val[3]);
+                    let m = u32::from(mask);
+                    if m == 0 || m.leading_ones() + m.trailing_zeros() == 32 {
+                        candidate.netmask = mask.to_string();
+                    }
                 }
                 (ONCP_KMP_GROUP_IPV4, ONCP_ATTR_DNS) if len == 4 => {
                     let ip = Ipv4Addr::new(val[0], val[1], val[2], val[3]);
@@ -245,8 +249,11 @@ pub fn parse_oncp_kmp_config(payload: &[u8]) -> NcTunnelConfig {
                     }
                 }
                 "netmask" => {
-                    if val.parse::<Ipv4Addr>().is_ok() {
-                        cfg.netmask = val.to_string();
+                    if let Ok(mask) = val.parse::<Ipv4Addr>() {
+                        let m = u32::from(mask);
+                        if m == 0 || m.leading_ones() + m.trailing_zeros() == 32 {
+                            cfg.netmask = mask.to_string();
+                        }
                     }
                 }
                 "mtu" => {
@@ -284,6 +291,9 @@ pub fn parse_oncp_kmp_config(payload: &[u8]) -> NcTunnelConfig {
                 }
                 "exclude" | "split_exclude" => {
                     for tok in val.split([',', ' ', ';']) {
+                        if cfg.exclude_routes.len() >= 512 {
+                            break;
+                        }
                         if let Some(cidr) = normalize_cidr(tok)
                             && !cfg.exclude_routes.contains(&cidr) {
                                 cfg.exclude_routes.push(cidr);
@@ -421,5 +431,17 @@ mod tests {
         assert_eq!(cfg.dns_servers, vec!["10.60.0.53"]);
         assert_eq!(cfg.include_routes, vec!["10.60.0.0/16"]);
         assert_eq!(cfg.exclude_routes, vec!["192.168.10.0/24"]);
+
+        // Text fallback rejects non-contiguous netmask and caps exclude routes at 512
+        let mut many_exc = String::from("ip=10.60.5.12\nnetmask=255.0.255.0\nexclude=");
+        for i in 0..600u32 {
+            if i > 0 {
+                many_exc.push(',');
+            }
+            many_exc.push_str(&format!("10.{}.{}.0/24", (i / 256) + 1, i % 256));
+        }
+        let cfg2 = parse_oncp_kmp_config(many_exc.as_bytes());
+        assert!(cfg2.netmask.is_empty());
+        assert_eq!(cfg2.exclude_routes.len(), 512);
     }
 }

@@ -35,7 +35,7 @@ static SCRUB_XML_SECRET_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 static SCRUB_URL_CREDS_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)((?:https?|socks[45]h?)://)([^/\s@]+)@").unwrap()
+    Regex::new(r"(?i)((?:https?|socks[45]h?)://)([^/\s]+)@").unwrap()
 });
 
 pub fn run_network_diagnostics(
@@ -294,7 +294,14 @@ pub fn build_sanitized_diagnostics_report(
     for s in store.session_history.iter().take(15) {
         out.push_str(&format!(
             "{} -> {} | proto={} | dur={}s | rx={}B | tx={}B | rtt={:?}ms | outcome={}\n",
-            s.started_at, s.ended_at, s.protocol, s.duration_secs, s.rx_bytes, s.tx_bytes, s.latency_ms, s.outcome
+            s.started_at,
+            s.ended_at,
+            s.protocol,
+            s.duration_secs,
+            s.rx_bytes,
+            s.tx_bytes,
+            s.latency_ms,
+            scrub_sensitive_line(&s.outcome)
         ));
     }
     out.push('\n');
@@ -367,5 +374,14 @@ mod tests {
         assert!(extra_scrubbed.contains("<session-token>[REDACTED]</session-token>"));
         assert!(extra_scrubbed.contains("<Session_ID>[REDACTED]</Session_ID>"));
         assert!(extra_scrubbed.contains("<argument>[REDACTED]</argument>"));
+
+        let at_pw = "Using proxy socks5h://alice:p@ss@word@proxy.corp:1080 for tunnel";
+        let scrubbed_at = scrub_sensitive_line(at_pw);
+        assert!(!scrubbed_at.contains("p@ss"));
+        assert!(!scrubbed_at.contains("word"));
+        assert_eq!(
+            scrubbed_at,
+            "Using proxy socks5h://[REDACTED]@proxy.corp:1080 for tunnel"
+        );
     }
 }

@@ -18,18 +18,28 @@ pub fn normalize_totp_secret(raw: &str) -> Result<String, String> {
     }
 
     let mut extracted = if trimmed.to_ascii_lowercase().starts_with("otpauth://") {
+        let lower_prefix = trimmed
+            .chars()
+            .take(15)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if !lower_prefix.starts_with("otpauth://totp/") {
+            return Err("Unsupported otpauth:// URI type (only otpauth://totp/ is supported).".to_string());
+        }
         let query = trimmed
             .split_once('?')
             .map(|(_, q)| q.split('#').next().unwrap_or(""))
             .ok_or_else(|| "Invalid otpauth:// URI (missing query parameters).".to_string())?;
-        let mut secret_val: Option<String> = None;
+        let mut secret_val: Option<zeroize::Zeroizing<String>> = None;
         for pair in query.split('&') {
             let Some((k, v)) = pair.split_once('=') else {
                 continue;
             };
-            let decoded = urlencoding::decode(v)
-                .map(|c| c.into_owned())
-                .unwrap_or_else(|_| v.to_string());
+            let decoded = zeroize::Zeroizing::new(
+                urlencoding::decode(v)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|_| v.to_string()),
+            );
             if k.eq_ignore_ascii_case("secret") {
                 secret_val = Some(decoded);
             } else if k.eq_ignore_ascii_case("algorithm")
@@ -58,16 +68,20 @@ pub fn normalize_totp_secret(raw: &str) -> Result<String, String> {
                 ));
             }
         }
-        secret_val.ok_or_else(|| "Missing `secret` parameter in otpauth:// URI.".to_string())?
+        secret_val
+            .map(|z| (*z).clone())
+            .ok_or_else(|| "Missing `secret` parameter in otpauth:// URI.".to_string())?
     } else {
         trimmed.to_string()
     };
 
-    let cleaned: String = extracted
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '=')
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
+    let cleaned = zeroize::Zeroizing::new(
+        extracted
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '-' && *c != '=')
+            .map(|c| c.to_ascii_uppercase())
+            .collect::<String>(),
+    );
     extracted.zeroize();
 
     if cleaned.len() < 8 {
@@ -80,7 +94,7 @@ pub fn normalize_totp_secret(raw: &str) -> Result<String, String> {
     if is_empty {
         return Err("Invalid Base32 TOTP secret.".to_string());
     }
-    Ok(cleaned)
+    Ok((*cleaned).clone())
 }
 
 /// Decodes an RFC 4648 Base32 string (A-Z, 2-7, padding optional).
@@ -184,6 +198,10 @@ mod tests {
         .is_err());
         assert!(normalize_totp_secret(
             "otpauth://totp/Corp:user?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&period=60"
+        )
+        .is_err());
+        assert!(normalize_totp_secret(
+            "otpauth://hotp/Corp:user?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&counter=0"
         )
         .is_err());
     }

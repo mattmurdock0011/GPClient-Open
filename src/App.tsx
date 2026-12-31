@@ -428,13 +428,19 @@ export function App() {
     if (!base) return;
     const merged: AppSettings = { ...base, ...partial };
     latestSettingsRef.current = merged;
-    const saved = await vpnApi.updateSettings(merged);
-    latestSettingsRef.current = saved;
-    setStore((prev) => (prev ? { ...prev, settings: saved } : prev));
+    try {
+      const saved = await vpnApi.updateSettings(merged);
+      latestSettingsRef.current = saved;
+      setStore((prev) => (prev ? { ...prev, settings: saved } : prev));
+    } catch (err) {
+      latestSettingsRef.current = base;
+      throw err;
+    }
   };
 
   const handleResetSettings = async () => {
     const saved = await vpnApi.resetSettings();
+    latestSettingsRef.current = saved;
     setStore((prev) => (prev ? { ...prev, settings: saved } : prev));
   };
 

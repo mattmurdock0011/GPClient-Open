@@ -1458,7 +1458,7 @@ pub fn prelogin(
     let status = resp.status();
     let body = read_response_text_limited(resp, 2 * 1024 * 1024);
     if !status.is_success() {
-        return Err(format!("Prelogin HTTP error ({}): {}", status.as_u16(), body.trim()));
+        return Err(format_prelogin_http_error(status.as_u16(), &body));
     }
 
     let doc = Document::parse(&body).map_err(|e| format!("Failed to parse prelogin XML: {e}"))?;
@@ -1535,8 +1535,8 @@ pub fn portal_getconfig_with_prelogin_cookie(
     if !status.is_success() {
         return Err(format!("Portal SAML error (HTTP {}).", status.as_u16()));
     }
-    if let Some((input_str, message)) = parse_mfa_challenge(&body) {
-        return Ok(GpHttpOutcome::MfaChallenge { input_str, message });
+    if let Some((message, input_str)) = parse_mfa_challenge(&body) {
+        return Ok(GpHttpOutcome::MfaChallenge { message, input_str });
     }
     if let Some(err_msg) = parse_gp_error(&body) {
         return Err(err_msg);
@@ -2360,18 +2360,48 @@ fn parse_cookie_from_query(query: &str) -> Option<(Option<String>, String)> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             let key = k.trim().to_ascii_lowercase();
-            let val = decode(v).map(|c| c.into_owned()).unwrap_or_else(|_| v.to_string());
+            let val = zeroize::Zeroizing::new(
+                decode(v).map(|c| c.into_owned()).unwrap_or_else(|_| v.to_string()),
+            );
             if key == "prelogin-cookie" || key == "portal-userauthcookie" {
                 if !val.trim().is_empty() {
                     cookie = Some(val.trim().to_string());
                 }
             } else if (key == "saml-username" || key == "username" || key == "user")
-                && !val.trim().is_empty() {
-                    user = Some(val.trim().to_string());
-                }
+                && !val.trim().is_empty()
+            {
+                user = Some(val.trim().to_string());
+            }
         }
     }
     cookie.map(|c| (user, c))
+}
+
+fn format_prelogin_http_error(status_code: u16, body: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return format!("Prelogin HTTP error ({status_code}).");
+    }
+    let lower_prefix: String = trimmed
+        .chars()
+        .take(32)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if lower_prefix.starts_with("<!doctype") || lower_prefix.starts_with("<html") {
+        return format!("Prelogin HTTP error ({status_code}).");
+    }
+    let single_line: String = trimmed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(240)
+        .collect();
+    if single_line.is_empty() {
+        format!("Prelogin HTTP error ({status_code}).")
+    } else {
+        format!("Prelogin HTTP error ({status_code}): {single_line}")
+    }
 }
 
 /// Extracts `user` and `authcookie` query parameters from a JNLP cookie string
@@ -2897,7 +2927,9 @@ pub fn check_github_latest_release(
                 .get("digest")
                 .and_then(|v| v.as_str())
                 .and_then(|d| d.strip_prefix("sha256:"))
-                .map(|s| s.to_string());
+                .map(str::trim)
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(|s| s.to_ascii_lowercase());
         }
 
         // Fall back to official SHA256SUMS.txt manifest published alongside release assets
@@ -3012,6 +3044,21 @@ mod tests {
         assert!(xml.contains("<hip-report name=\"hip-report\">"));
         assert!(xml.contains("<ip-address>10.44.25.210</ip-address>"));
         assert!(xml.contains(&format!("<md5-sum>{md5}</md5-sum>")));
+    }
+
+    #[test]
+    fn parses_mfa_challenge_tuple_order_and_truncates_prelogin_errors() {
+        let body = "var respStatus = \"Challenge\";\nvar respMsg = \"Enter the OTP Token\";\nvar inputStr = \"deadbeef0123\";";
+        let (msg, input_str) = parse_mfa_challenge(body).expect("MFA challenge expected");
+        assert_eq!(msg, "Enter the OTP Token");
+        assert_eq!(input_str, "deadbeef0123");
+
+        let html_err = format_prelogin_http_error(502, "<!DOCTYPE html><html><body>Bad Gateway</body></html>");
+        assert_eq!(html_err, "Prelogin HTTP error (502).");
+
+        let huge_err = format_prelogin_http_error(403, &"X".repeat(1000));
+        assert!(huge_err.len() < 300);
+        assert!(huge_err.starts_with("Prelogin HTTP error (403): "));
     }
 
     #[test]

@@ -291,8 +291,13 @@ pub fn is_embedded_openconnect_path(path: &str) -> bool {
         if trimmed.is_empty() {
             return false;
         }
+        let candidate_path = Path::new(trimmed);
+        // Reject UNC/SMB/device-namespace paths BEFORE calling canonicalize() to prevent SMB auth leaks.
+        if !crate::models::is_windows_local_fixed_path(candidate_path) {
+            return false;
+        }
         let candidate_raw = trimmed.replace('/', "\\").to_ascii_lowercase();
-        let candidate_canon = normalize_win_path(Path::new(trimmed));
+        let candidate_canon = normalize_win_path(candidate_path);
         candidate_runtime_dirs().into_iter().any(|dir| {
             let expected = dir.join("openconnect.exe");
             let exp_raw = expected

@@ -32,8 +32,6 @@ static INPUT_TAG_RE: LazyLock<Regex> =
 static ATTR_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)([a-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).unwrap()
 });
-static DSID_COOKIE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)\bDSID=([^;\s]+)"#).unwrap());
 static ERR_MSG_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?is)(?:class\s*=\s*["'][^"']*(?:err|alert)[^"']*["'][^>]*>|id\s*=\s*["']errorMsg["'][^>]*>)\s*([^<]{4,180})"#).unwrap()
 });
@@ -61,17 +59,19 @@ pub struct PulseTunnelConfig {
     pub exclude_routes: Vec<String>,
 }
 
-/// Extracts `DSID=<token>` from HTTP `Set-Cookie` headers.
+/// Extracts `DSID=<token>` from HTTP `Set-Cookie` headers (exact cookie name match).
 pub fn extract_dsid_from_cookies(set_cookies: &[String]) -> Option<String> {
     for raw in set_cookies {
         let first_pair = raw.split(';').next().unwrap_or("");
-        if let Some(cap) = DSID_COOKIE_RE.captures(first_pair)
-            && let Some(val) = cap.get(1) {
-                let s = val.as_str().trim();
-                if !s.is_empty() && !s.eq_ignore_ascii_case("deleted") {
-                    return Some(s.to_string());
-                }
+        let Some((name, val)) = first_pair.split_once('=') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("DSID") {
+            let s = val.trim();
+            if !s.is_empty() && !s.eq_ignore_ascii_case("deleted") {
+                return Some(s.to_string());
             }
+        }
     }
     None
 }
@@ -101,6 +101,18 @@ pub fn parse_pulse_login_response(
     set_cookies: &[String],
     body: &str,
 ) -> PulseLoginOutcome {
+    if status >= 400 {
+        if let Some(cap) = ERR_MSG_RE.captures(body)
+            && let Some(msg) = cap.get(1)
+        {
+            let clean = msg.as_str().trim();
+            if !clean.is_empty() {
+                return PulseLoginOutcome::Error(format!("Pulse login failed: {clean}"));
+            }
+        }
+        return PulseLoginOutcome::Error(format!("Pulse authentication failed (HTTP {status})."));
+    }
+
     if let Some(dsid) = extract_dsid_from_cookies(set_cookies) {
         return PulseLoginOutcome::Authenticated { dsid };
     }
@@ -176,10 +188,6 @@ pub fn parse_pulse_login_response(
                 return PulseLoginOutcome::Error(format!("Pulse login failed: {clean}"));
             }
         }
-
-    if status >= 400 {
-        return PulseLoginOutcome::Error(format!("Pulse authentication failed (HTTP {status})."));
-    }
 
     PulseLoginOutcome::Error("Pulse login did not return a DSID session cookie (check credentials or realm).".to_string())
 }
@@ -317,13 +325,15 @@ pub fn parse_pulse_config_payload(payload: &[u8]) -> PulseTunnelConfig {
             match attr_type {
                 0x0001 | 0x4001 if raw_len == 4 => {
                     let ip = Ipv4Addr::new(val[0], val[1], val[2], val[3]);
-                    if ip != Ipv4Addr::UNSPECIFIED {
+                    if crate::backend::gp_auth::is_usable_tunnel_ipv4(ip) {
                         cfg.ip_address = ip.to_string();
                     }
                 }
                 0x0002 | 0x4002 if raw_len == 4 => {
                     let ip = Ipv4Addr::new(val[0], val[1], val[2], val[3]);
-                    if ip != Ipv4Addr::UNSPECIFIED {
+                    if crate::backend::gp_auth::is_usable_tunnel_ipv4(ip)
+                        && cfg.dns_servers.len() < 8
+                    {
                         let s = ip.to_string();
                         if !cfg.dns_servers.contains(&s) {
                             cfg.dns_servers.push(s);
@@ -437,5 +447,16 @@ mod tests {
 
         // Oversized IF-T/TLS payload must return empty instead of emitting unparseable frame
         assert!(encode_ift_frame(IFT_VENDOR_JUNIPER, IFT_TYPE_IP_PACKET, 1, &vec![0u8; 65521]).is_empty());
+
+        // HTTP >= 400 error bodies mentioning OTP must fail closed (not prompt for 2FA), and
+        // non-DSID cookies containing DSID= as a substring must not be accepted.
+        assert!(matches!(
+            parse_pulse_login_response(401, &[], "Unauthorized: invalid otp or passcode"),
+            PulseLoginOutcome::Error(_)
+        ));
+        assert_eq!(
+            extract_dsid_from_cookies(&["NotDSID=spoofed; Path=/".to_string()]),
+            None
+        );
     }
 }

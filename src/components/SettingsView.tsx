@@ -754,7 +754,9 @@ export function SettingsView({
                     <button
                       type="button"
                       className="btn"
-                      onClick={() => void vpnApi.openSystemVpnSettings()}
+                      onClick={() =>
+                        void vpnApi.openSystemVpnSettings().catch((err) => setSettingsError(String(err)))
+                      }
                     >
                       {dict.settings.connection.openAndroidVpnSettingsBtn}
                     </button>
@@ -1288,7 +1290,13 @@ export function SettingsView({
                         {p.managed ? (
                           <span className="tag env-client">{dict.connect.managedBadge}</span>
                         ) : (
-                          <button type="button" className="btn" onClick={() => onRevokePin(p)}>
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() =>
+                              void onRevokePin(p).catch((err) => setSettingsError(String(err)))
+                            }
+                          >
                             {dict.settings.tls.revokePin}
                           </button>
                         )}
@@ -1359,7 +1367,9 @@ export function SettingsView({
                     <button
                       type="button"
                       className="btn"
-                      onClick={() => void vpnApi.revealLogFile()}
+                      onClick={() =>
+                        void vpnApi.revealLogFile().catch((err) => setDiagError(String(err)))
+                      }
                     >
                       {dict.common.reveal}
                     </button>
@@ -1448,7 +1458,9 @@ export function SettingsView({
                 <button
                   type="button"
                   className="btn"
-                  onClick={() => void onClearSessionHistory()}
+                  onClick={() =>
+                    void onClearSessionHistory().catch((err) => setDiagError(String(err)))
+                  }
                 >
                   {dict.settings.diagnostics.clearHistoryBtn}
                 </button>
@@ -1596,12 +1608,24 @@ export function SettingsView({
                     {setupHint && <span className="field-help">{setupHint}</span>}
                     <div className="banner-actions" style={{ marginTop: 6 }}>
                       {!envInfo?.openconnectAvailable && !lockedSet.has("openconnectPath") && (
-                        <button type="button" className="btn btn-primary" onClick={() => void onLaunchSetup()}>
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          onClick={() =>
+                            void onLaunchSetup().catch((err) => setSettingsError(String(err)))
+                          }
+                        >
                           <IconDownload size={14} />
                           <span>{dict.connect.setupOpenConnectBtn}</span>
                         </button>
                       )}
-                      <button type="button" className="btn" onClick={() => void onRefreshEnv()}>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() =>
+                          void onRefreshEnv().catch((err) => setSettingsError(String(err)))
+                        }
+                      >
                         <IconRefresh size={14} />
                         <span>{dict.connect.rescanEngineBtn}</span>
                       </button>

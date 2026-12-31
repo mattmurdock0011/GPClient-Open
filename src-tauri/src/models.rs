@@ -1418,10 +1418,16 @@ pub fn collect_openconnect_candidates(configured: Option<&str>) -> Vec<String> {
         let has_sep = clean.contains('\\') || clean.contains('/') || clean.contains(':');
         if !clean.is_empty() && has_sep {
             let p = std::path::Path::new(clean);
-            if p.is_dir() {
-                push_unique_candidate(&mut candidates, p.join(bin_name).to_string_lossy().to_string());
-            } else {
-                push_unique_candidate(&mut candidates, clean.to_string());
+            #[cfg(windows)]
+            let allow_probe = is_windows_local_fixed_path(p);
+            #[cfg(not(windows))]
+            let allow_probe = true;
+            if allow_probe {
+                if p.is_dir() {
+                    push_unique_candidate(&mut candidates, p.join(bin_name).to_string_lossy().to_string());
+                } else {
+                    push_unique_candidate(&mut candidates, clean.to_string());
+                }
             }
         }
     }
@@ -1617,6 +1623,26 @@ pub(crate) fn unix_is_trusted_exec_path(path: &std::path::Path) -> bool {
     if !path.is_absolute() {
         return false;
     }
+    let is_root = unsafe { libc::geteuid() } == 0;
+    let forbidden_bits = if is_root { 0o022 } else { 0o002 };
+
+    // Verify every ancestor of the original (pre-canonicalization) path as well so a symlink
+    // placed inside a world/group-writable directory (e.g. /tmp/link -> /usr/bin/openconnect)
+    // cannot be swapped between validation and execve().
+    let mut orig_cur = path.parent();
+    while let Some(dir) = orig_cur {
+        let Ok(dm) = std::fs::symlink_metadata(dir) else {
+            return false;
+        };
+        if !dm.is_dir() || (dm.mode() & forbidden_bits) != 0 {
+            return false;
+        }
+        if is_root && dm.uid() != 0 {
+            return false;
+        }
+        orig_cur = dir.parent();
+    }
+
     let Ok(canonical) = std::fs::canonicalize(path) else {
         return false;
     };
@@ -1626,8 +1652,6 @@ pub(crate) fn unix_is_trusted_exec_path(path: &std::path::Path) -> bool {
     if !meta.is_file() {
         return false;
     }
-    let is_root = unsafe { libc::geteuid() } == 0;
-    let forbidden_bits = if is_root { 0o022 } else { 0o002 };
     if (meta.mode() & forbidden_bits) != 0 {
         return false;
     }
@@ -1782,16 +1806,22 @@ pub fn discover_and_probe_openconnect(configured: Option<&str>) -> Option<(Strin
                 let has_sep = clean.contains('\\') || clean.contains('/') || clean.contains(':');
                 if !clean.is_empty() && has_sep {
                     let p = std::path::Path::new(clean);
-                    let candidate = if p.is_dir() {
-                        p.join("openconnect.exe").to_string_lossy().to_string()
-                    } else {
-                        clean.to_string()
-                    };
-                    if !crate::embedded_openconnect::is_embedded_openconnect_path(&candidate)
-                        && std::path::Path::new(&candidate).is_file()
-                        && let Some(version) = probe_openconnect_binary(&candidate) {
+                    // Block UNC/SMB/network paths BEFORE any filesystem probe (prevents Net-NTLMv2 leaks).
+                    if is_windows_local_fixed_path(p) {
+                        let candidate = if p.is_dir() {
+                            p.join("openconnect.exe").to_string_lossy().to_string()
+                        } else {
+                            clean.to_string()
+                        };
+                        let cand_path = std::path::Path::new(&candidate);
+                        if is_windows_local_fixed_path(cand_path)
+                            && !crate::embedded_openconnect::is_embedded_openconnect_path(&candidate)
+                            && cand_path.is_file()
+                            && let Some(version) = probe_openconnect_binary(&candidate)
+                        {
                             return Some((candidate, version));
                         }
+                    }
                 }
             }
 
@@ -1811,7 +1841,12 @@ pub fn discover_and_probe_openconnect(configured: Option<&str>) -> Option<(Strin
         }
 
         for cand in collect_openconnect_candidates(configured) {
-            if !std::path::Path::new(&cand).is_file() {
+            let cand_path = std::path::Path::new(&cand);
+            #[cfg(windows)]
+            if !is_windows_local_fixed_path(cand_path) {
+                continue;
+            }
+            if !cand_path.is_file() {
                 continue;
             }
             if let Some(version) = probe_openconnect_binary(&cand) {
@@ -1887,6 +1922,14 @@ mod tests {
                 assert!(bare_cands
                     .iter()
                     .any(|c| c.to_ascii_lowercase().contains("openconnect-gui")));
+
+                // UNC / SMB / network share paths must be rejected before any filesystem probe
+                assert!(!is_valid_openconnect_filename(r"\\attacker.example\share\openconnect.exe"));
+                assert!(!is_valid_openconnect_filename("//attacker.example/share/openconnect.exe"));
+                assert!(!is_windows_local_fixed_path(std::path::Path::new(
+                    r"\\attacker.example\share\openconnect.exe"
+                )));
+                assert!(!collect_openconnect_candidates(Some(r"\\attacker.example\share")).iter().any(|c| c.contains("attacker.example")));
 
                 // Verify %VAR% expansion helper
                 let expanded = expand_windows_env_vars("%SystemDrive%\\OpenConnect");

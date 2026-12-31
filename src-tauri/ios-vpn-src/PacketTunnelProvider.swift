@@ -223,10 +223,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private static func resolveNumericAddress(_ server: String) -> String? {
-        let bare = server
-            .replacingOccurrences(of: "https://", with: "", options: .caseInsensitive)
-            .replacingOccurrences(of: "http://", with: "", options: .caseInsensitive)
-            .split(separator: "/").first.map(String.init) ?? server
+        let trimmed = server.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        // Strip any URL scheme (https://, http://, socks5://, socks5h://, etc.), path/query,
+        // and optional userinfo (`user:pass@`) before extracting the host or IP literal.
+        var withoutScheme = trimmed
+        if let schemeRange = withoutScheme.range(of: "://") {
+            withoutScheme = String(withoutScheme[schemeRange.upperBound...])
+        }
+        let authority = withoutScheme.split(whereSeparator: { $0 == "/" || $0 == "?" || $0 == "#" }).first.map(String.init) ?? withoutScheme
+        let bare: String
+        if let atIdx = authority.lastIndex(of: "@") {
+            bare = String(authority[authority.index(after: atIdx)...])
+        } else {
+            bare = authority
+        }
         let host: String
         if bare.hasPrefix("["), let closeIdx = bare.firstIndex(of: "]") {
             host = String(bare[bare.index(after: bare.startIndex)..<closeIdx])
@@ -235,6 +246,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         } else {
             host = bare.split(separator: ":").first.map(String.init) ?? bare
         }
+        guard !host.isEmpty else { return nil }
         if isValidIpv4(host) || isValidIpv6(host) { return host }
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC

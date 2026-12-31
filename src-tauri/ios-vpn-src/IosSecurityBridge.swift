@@ -53,9 +53,16 @@ public enum IosSecurityBridge {
     @discardableResult
     public static func saveSecret(account: String, secret: String) -> Bool {
         guard let match = baseQuery(account: account) else { return false }
-        let utf8 = Array(secret.utf8)
+        var utf8 = Array(secret.utf8)
         let mutableBuf = NSMutableData(bytes: utf8, length: utf8.count)
-        defer { wipeMutableData(mutableBuf) }
+        defer {
+            utf8.withUnsafeMutableBytes { raw in
+                if let base = raw.baseAddress, raw.count > 0 {
+                    _ = memset_s(base, raw.count, 0, raw.count)
+                }
+            }
+            wipeMutableData(mutableBuf)
+        }
 
         let updateAttrs: [String: Any] = [
             kSecValueData as String: mutableBuf,

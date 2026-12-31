@@ -396,6 +396,28 @@ impl AndroidVpnBackend {
         self.emit_state(snap);
     }
 
+    /// Atomically clears `rt.tun_fd = -1` under `self.runtime` lock before closing the TUN fd so
+    /// an unwind between `libc::close()` and `finish_android_tunnel()` can never double-close it.
+    fn take_and_close_tun_fd(&self, fallback_fd: i32) {
+        let fd_to_close = {
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if rt.tun_fd >= 0 {
+                let fd = rt.tun_fd;
+                rt.tun_fd = -1;
+                fd
+            } else if fallback_fd >= 0 {
+                fallback_fd
+            } else {
+                -1
+            }
+        };
+        if fd_to_close >= 0 {
+            unsafe {
+                libc::close(fd_to_close);
+            }
+        }
+    }
+
     /// Atomically snapshots session history, clears `rt.active` + `tun_fd`, and emits final state
     /// under a single mutex acquisition gated by `CURRENT_ANDROID_GEN` (prevents teardown split-lock races).
     fn finish_android_tunnel(
@@ -1300,19 +1322,44 @@ impl AndroidVpnBackend {
         ) {
             Ok(fd) if fd >= 0 => fd,
             Ok(_) => {
-                gp_auth::gateway_logout(&final_client, &gateway.host, &jnlp_cookie);
+                let gw_host = gateway.host.clone();
+                let jnlp_clone = Zeroizing::new(jnlp_cookie.to_string());
+                let logout_client = final_client.clone();
+                std::thread::spawn(move || {
+                    gp_auth::gateway_logout(&logout_client, &gw_host, &jnlp_clone);
+                });
                 self.fail_with("Android VPN permission denied or TUN interface failed.".to_string());
                 return;
             }
             Err(e) => {
-                gp_auth::gateway_logout(&final_client, &gateway.host, &jnlp_cookie);
+                let gw_host = gateway.host.clone();
+                let jnlp_clone = Zeroizing::new(jnlp_cookie.to_string());
+                let logout_client = final_client.clone();
+                std::thread::spawn(move || {
+                    gp_auth::gateway_logout(&logout_client, &gw_host, &jnlp_clone);
+                });
                 self.fail_with(e);
                 return;
             }
         };
 
+        if stop_flag.load(Ordering::SeqCst) {
+            unsafe {
+                libc::close(tun_fd);
+            }
+            let _ = jni_stop_vpn_service();
+            let gw_host = gateway.host.clone();
+            let jnlp_clone = Zeroizing::new(jnlp_cookie.to_string());
+            let logout_client = final_client.clone();
+            std::thread::spawn(move || {
+                gp_auth::gateway_logout(&logout_client, &gw_host, &jnlp_clone);
+            });
+            self.fail_with("Connection cancelled.".to_string());
+            return;
+        }
+
         {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.tun_fd = tun_fd;
             rt.active_gateway_host = gateway.host.clone();
             rt.active_jnlp_cookie = (*jnlp_cookie).clone();
@@ -1360,10 +1407,8 @@ impl AndroidVpnBackend {
             stop_flag.clone(),
         );
 
-        // 5. Clean teardown: close TUN fd, stop Android VpnService, and dispatch best-effort logout
-        unsafe {
-            libc::close(tun_fd);
-        }
+        // 5. Clean teardown: atomically take & close TUN fd, stop Android VpnService, and dispatch best-effort logout
+        self.take_and_close_tun_fd(tun_fd);
         let _ = jni_stop_vpn_service();
         {
             let gw_host = gateway.host.clone();
@@ -1976,7 +2021,7 @@ impl AndroidVpnBackend {
         let origin = format!("https://{host_port}");
         self.emit_log("INFO", format!("[GPClient Open] Connecting to Cisco AnyConnect: {host_port}"));
 
-        let init_resp = match client
+        let init_resp = Zeroizing::new(match client
             .post(&origin)
             .header("X-Transcend-Version", "1")
             .header("X-Aggregate-Auth", "1")
@@ -1984,7 +2029,7 @@ impl AndroidVpnBackend {
             .body(cstp_proto::build_init_xml(&profile.auth_group))
             .send()
         {
-            Ok(r) => r.text().unwrap_or_default(),
+            Ok(r) => gp_auth::read_response_text_limited(r, 2 * 1024 * 1024),
             Err(e) => {
                 self.fail_with(gp_auth::format_reqwest_error(
                     "Could not reach AnyConnect server",
@@ -1993,7 +2038,7 @@ impl AndroidVpnBackend {
                 ));
                 return;
             }
-        };
+        });
 
         let mut step = cstp_proto::parse_cstp_auth_xml(&init_resp);
         let mut session_token = None;
@@ -2056,7 +2101,7 @@ impl AndroidVpnBackend {
                         .body((*reply_xml).clone())
                         .send()
                     {
-                        Ok(r) => r.text().unwrap_or_default(),
+                        Ok(r) => gp_auth::read_response_text_limited(r, 2 * 1024 * 1024),
                         Err(e) => {
                             self.fail_with(gp_auth::format_reqwest_error(
                                 "AnyConnect authentication request failed",
@@ -2332,9 +2377,7 @@ X-CSTP-Address-Type: IPv4\r\n\r\n",
         }
 
         let _ = tls.write_all(&cstp_proto::encode_cstp_frame(CSTP_PKT_DISCONNECT, &[]));
-        unsafe {
-            libc::close(tun_fd);
-        }
+        self.take_and_close_tun_fd(tun_fd);
         let _ = jni_stop_vpn_service();
         self.finish_android_tunnel(&profile.name, err_msg, "");
     }
@@ -2428,7 +2471,7 @@ X-CSTP-Address-Type: IPv4\r\n\r\n",
             .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
             .collect();
         let svpn_hdr = fortinet_proto::extract_svpn_cookie(cookie_vals.iter().map(|s| s.as_str()));
-        let login_body = resp.text().unwrap_or_default();
+        let login_body = Zeroizing::new(gp_auth::read_response_text_limited(resp, 2 * 1024 * 1024));
 
         let svpn_cookie = match fortinet_proto::parse_logincheck_response(&login_body, svpn_hdr.as_deref()) {
             FortiAuthStep::Authenticated { svpn_cookie } => svpn_cookie,
@@ -2478,7 +2521,7 @@ X-CSTP-Address-Type: IPv4\r\n\r\n",
                     .collect();
                 let otp_hdr =
                     fortinet_proto::extract_svpn_cookie(otp_cookies.iter().map(|s| s.as_str()));
-                let otp_body = otp_resp.text().unwrap_or_default();
+                let otp_body = Zeroizing::new(gp_auth::read_response_text_limited(otp_resp, 2 * 1024 * 1024));
                 match fortinet_proto::parse_logincheck_response(&otp_body, otp_hdr.as_deref()) {
                     FortiAuthStep::Authenticated { svpn_cookie } => svpn_cookie,
                     FortiAuthStep::Failed(msg) => {
@@ -2499,12 +2542,12 @@ X-CSTP-Address-Type: IPv4\r\n\r\n",
 
         let svpn_cookie = Zeroizing::new(svpn_cookie);
         let cookie_header = Zeroizing::new(format!("SVPNCOOKIE={}", svpn_cookie.as_str()));
-        let xml_body = match client
+        let xml_body = Zeroizing::new(match client
             .get(format!("{origin}/remote/fortisslvpn_xml"))
             .header(reqwest::header::COOKIE, cookie_header.as_str())
             .send()
         {
-            Ok(r) => r.text().unwrap_or_default(),
+            Ok(r) => gp_auth::read_response_text_limited(r, 2 * 1024 * 1024),
             Err(e) => {
                 self.fail_with(gp_auth::format_reqwest_error(
                     "FortiGate XML config fetch failed",
@@ -2513,7 +2556,7 @@ X-CSTP-Address-Type: IPv4\r\n\r\n",
                 ));
                 return;
             }
-        };
+        });
 
         let mut forti_cfg = match fortinet_proto::parse_fortisslvpn_xml(&xml_body) {
             Ok(c) => c,
@@ -2869,9 +2912,7 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
             }
         }
 
-        unsafe {
-            libc::close(tun_fd);
-        }
+        self.take_and_close_tun_fd(tun_fd);
         let _ = jni_stop_vpn_service();
         spawn_best_effort_logout_get(client, format!("{origin}/remote/logout"), cookie_header);
         self.finish_android_tunnel(&profile.name, err_msg, "Disconnected.");
@@ -2889,7 +2930,17 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
         settings: AppSettings,
     ) {
         let password = Zeroizing::new(password);
-        let stop_flag = self.runtime.lock().unwrap().stop_flag.clone();
+        let stop_flag = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stop_flag
+            .clone();
+
+        if profile.username.trim().is_empty() {
+            self.fail_with("Username is required for Ivanti / Pulse SSL VPN.".to_string());
+            return;
+        }
 
         let Some((host_only_str, port)) = crate::models::parse_host_port(&profile.server, 443) else {
             self.fail_with("Invalid Ivanti / Pulse server address.".to_string());
@@ -2974,7 +3025,7 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
             .iter()
             .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
             .collect();
-        let body = resp.text().unwrap_or_default();
+        let body = Zeroizing::new(gp_auth::read_response_text_limited(resp, 2 * 1024 * 1024));
 
         let dsid = match pulse_proto::parse_pulse_login_response(status_code, &cookies, &body) {
             PulseLoginOutcome::Authenticated { dsid } => dsid,
@@ -3031,7 +3082,7 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
                     .iter()
                     .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
                     .collect();
-                let b2 = resp2.text().unwrap_or_default();
+                let b2 = Zeroizing::new(gp_auth::read_response_text_limited(resp2, 2 * 1024 * 1024));
                 match pulse_proto::parse_pulse_login_response(s2, &c2, &b2) {
                     PulseLoginOutcome::Authenticated { dsid } => dsid,
                     PulseLoginOutcome::Error(e) => {
@@ -3338,13 +3389,9 @@ Cookie: {}\r\n\r\n",
                         }
                         if vendor_id == IFT_VENDOR_JUNIPER
                             && msg_type == IFT_TYPE_IP_PACKET
-                            && plen >= 20
-                            && (ift_buf[0] >> 4) == 4
+                            && let Some(written) = write_ipv4_to_tun(tun_fd, &ift_buf[..plen])
                         {
-                            total_rx = total_rx.saturating_add(plen as u64);
-                            unsafe {
-                                libc::write(tun_fd, ift_buf.as_ptr() as *const libc::c_void, plen);
-                            }
+                            total_rx = total_rx.saturating_add(written as u64);
                         }
                     }
                 }
@@ -3372,9 +3419,7 @@ Cookie: {}\r\n\r\n",
             }
         }
 
-        unsafe {
-            libc::close(tun_fd);
-        }
+        self.take_and_close_tun_fd(tun_fd);
         let _ = jni_stop_vpn_service();
         spawn_best_effort_logout_get(
             client,
@@ -3483,7 +3528,7 @@ Cookie: {}\r\n\r\n",
             .iter()
             .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
             .collect();
-        let body = resp.text().unwrap_or_default();
+        let body = Zeroizing::new(gp_auth::read_response_text_limited(resp, 2 * 1024 * 1024));
 
         let dsid = match pulse_proto::parse_pulse_login_response(status_code, &cookies, &body) {
             PulseLoginOutcome::Authenticated { dsid } => dsid,
@@ -3537,7 +3582,7 @@ Cookie: {}\r\n\r\n",
                     .iter()
                     .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
                     .collect();
-                let b2 = resp2.text().unwrap_or_default();
+                let b2 = Zeroizing::new(gp_auth::read_response_text_limited(resp2, 2 * 1024 * 1024));
                 match pulse_proto::parse_pulse_login_response(s2, &c2, &b2) {
                     PulseLoginOutcome::Authenticated { dsid } => dsid,
                     PulseLoginOutcome::Error(e) => {
@@ -3809,9 +3854,8 @@ Cookie: {}\r\n\r\n",
                         break;
                     }
                     for pkt in nc_proto::decode_oncp_record(&rec_buf[..rec_len]) {
-                        total_rx = total_rx.saturating_add(pkt.len() as u64);
-                        unsafe {
-                            libc::write(tun_fd, pkt.as_ptr() as *const libc::c_void, pkt.len());
+                        if let Some(written) = write_ipv4_to_tun(tun_fd, pkt) {
+                            total_rx = total_rx.saturating_add(written as u64);
                         }
                     }
                 }
@@ -3839,9 +3883,7 @@ Cookie: {}\r\n\r\n",
             }
         }
 
-        unsafe {
-            libc::close(tun_fd);
-        }
+        self.take_and_close_tun_fd(tun_fd);
         let _ = jni_stop_vpn_service();
         spawn_best_effort_logout_get(
             client,
@@ -3966,7 +4008,7 @@ Cookie: {}\r\n\r\n",
             .iter()
             .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
             .collect();
-        let body = resp.text().unwrap_or_default();
+        let body = Zeroizing::new(gp_auth::read_response_text_limited(resp, 2 * 1024 * 1024));
 
         let mrh_session = match f5_proto::parse_f5_login_response(
             status_code,
@@ -4027,7 +4069,7 @@ Cookie: {}\r\n\r\n",
                     .iter()
                     .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
                     .collect();
-                let b2 = resp2.text().unwrap_or_default();
+                let b2 = Zeroizing::new(gp_auth::read_response_text_limited(resp2, 2 * 1024 * 1024));
                 match f5_proto::parse_f5_login_response(
                     s2,
                     loc2.as_deref(),
@@ -4054,12 +4096,12 @@ Cookie: {}\r\n\r\n",
 
         let mrh_session = Zeroizing::new(mrh_session);
         let cookie_header = Zeroizing::new(format!("MRHSession={}", mrh_session.as_str()));
-        let profile_xml = match client
+        let profile_xml = Zeroizing::new(match client
             .get(format!("{origin}/vdesk/vpn/index.php3?outform=xml&client_version=2.0"))
             .header(reqwest::header::COOKIE, cookie_header.as_str())
             .send()
         {
-            Ok(r) => r.text().unwrap_or_default(),
+            Ok(r) => gp_auth::read_response_text_limited(r, 2 * 1024 * 1024),
             Err(e) => {
                 self.fail_with(gp_auth::format_reqwest_error(
                     "F5 VPN profile XML fetch failed",
@@ -4068,7 +4110,7 @@ Cookie: {}\r\n\r\n",
                 ));
                 return;
             }
-        };
+        });
 
         let mut f5_prof = match f5_proto::parse_f5_vpn_profile_xml(&profile_xml, &mrh_session) {
             Ok(p) => p,
@@ -4434,9 +4476,7 @@ Cookie: {}\r\n\r\n",
             }
         }
 
-        unsafe {
-            libc::close(tun_fd);
-        }
+        self.take_and_close_tun_fd(tun_fd);
         let _ = jni_stop_vpn_service();
         spawn_best_effort_logout_get(client, format!("{origin}/vdesk/hangup.php3"), cookie_header);
         self.finish_android_tunnel(&profile.name, err_msg, "Disconnected.");
@@ -4540,7 +4580,7 @@ Cookie: {}\r\n\r\n",
             .iter()
             .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
             .collect();
-        let body = resp.text().unwrap_or_default();
+        let body = Zeroizing::new(gp_auth::read_response_text_limited(resp, 2 * 1024 * 1024));
 
         let session_cookie = match array_proto::parse_array_login_response(status_code, &cookies, &body) {
             ArrayLoginOutcome::Authenticated { session_cookie } => session_cookie,
@@ -4594,7 +4634,7 @@ Cookie: {}\r\n\r\n",
                     .iter()
                     .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
                     .collect();
-                let b2 = resp2.text().unwrap_or_default();
+                let b2 = Zeroizing::new(gp_auth::read_response_text_limited(resp2, 2 * 1024 * 1024));
                 match array_proto::parse_array_login_response(s2, &c2, &b2) {
                     ArrayLoginOutcome::Authenticated { session_cookie } => session_cookie,
                     ArrayLoginOutcome::Error(e) => {
@@ -4615,12 +4655,12 @@ Cookie: {}\r\n\r\n",
 
         let session_cookie = Zeroizing::new(session_cookie);
         let cookie_header = Zeroizing::new(format!("AN_global_var_cookie={}", session_cookie.as_str()));
-        let cfg_body = match client
+        let cfg_body = Zeroizing::new(match client
             .get(format!("{origin}/prx/000/http/localhost/addrcfg"))
             .header(reqwest::header::COOKIE, cookie_header.as_str())
             .send()
         {
-            Ok(r) => r.text().unwrap_or_default(),
+            Ok(r) => gp_auth::read_response_text_limited(r, 2 * 1024 * 1024),
             Err(e) => {
                 self.fail_with(gp_auth::format_reqwest_error(
                     "Array VPN addrcfg request failed",
@@ -4629,7 +4669,7 @@ Cookie: {}\r\n\r\n",
                 ));
                 return;
             }
-        };
+        });
 
         let mut arr_cfg = match array_proto::parse_array_addrcfg(&cfg_body) {
             Ok(c) => c,
@@ -4844,12 +4884,9 @@ Cookie: {}\r\n\r\n",
                             break;
                         }
                     match flags {
-                        ARRAY_FLAG_DATA | ARRAY_FLAG_DATA_ALT
-                            if plen >= 20 && (pkt_buf[0] >> 4) == 4 =>
-                        {
-                            total_rx = total_rx.saturating_add(plen as u64);
-                            unsafe {
-                                libc::write(tun_fd, pkt_buf.as_ptr() as *const libc::c_void, plen);
+                        ARRAY_FLAG_DATA | ARRAY_FLAG_DATA_ALT if plen > 0 => {
+                            if let Some(written) = write_ipv4_to_tun(tun_fd, &pkt_buf[..plen]) {
+                                total_rx = total_rx.saturating_add(written as u64);
                             }
                         }
                         ARRAY_FLAG_KEEPALIVE => {}
@@ -4882,9 +4919,7 @@ Cookie: {}\r\n\r\n",
         }
 
         let _ = tls.write_all(&array_proto::encode_array_frame(ARRAY_FLAG_DISCONNECT, &[]));
-        unsafe {
-            libc::close(tun_fd);
-        }
+        self.take_and_close_tun_fd(tun_fd);
         let _ = jni_stop_vpn_service();
         spawn_best_effort_logout_get(
             client,
@@ -4958,8 +4993,11 @@ impl VpnBackend for Arc<AndroidVpnBackend> {
         if trimmed.is_empty() {
             return Err("SMS / OTP code cannot be empty.".to_string());
         }
+        if trimmed.chars().any(char::is_control) {
+            return Err("SMS / OTP code contains invalid control characters.".to_string());
+        }
         let (tx_opt, snap) = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if rt.status.state != VpnState::WaitingForSms {
                 return Err("No pending SMS / OTP challenge.".to_string());
             }
@@ -4981,10 +5019,15 @@ impl VpnBackend for Arc<AndroidVpnBackend> {
         if trimmed.is_empty() {
             return Err("SAML session cookie cannot be empty.".to_string());
         }
+        if trimmed.chars().any(char::is_control)
+            || username.is_some_and(|u| u.chars().any(char::is_control))
+        {
+            return Err("SAML session payload contains invalid control characters.".to_string());
+        }
         let (tx_opt, snap) = {
             let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if rt.status.state != VpnState::WaitingForSaml {
-                return Ok(());
+                return Err("No pending SAML / SSO login challenge.".to_string());
             }
             rt.status.state = VpnState::Connecting;
             rt.status.message = "Verifying SAML session...".to_string();
@@ -5027,6 +5070,9 @@ impl VpnBackend for Arc<AndroidVpnBackend> {
         if trimmed.is_empty() {
             return Err("Gateway name cannot be empty.".to_string());
         }
+        if trimmed.chars().any(char::is_control) {
+            return Err("Gateway name contains invalid control characters.".to_string());
+        }
         let (tx_opt, snap) = {
             let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if rt.status.state != VpnState::WaitingForGatewaySelection {
@@ -5051,7 +5097,7 @@ impl VpnBackend for Arc<AndroidVpnBackend> {
 
     fn disconnect(&self) -> Result<(), String> {
         let (sms_tx, gw_tx, saml_tx, snap) = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.stop_flag.store(true, Ordering::SeqCst);
             let sms_tx = rt.sms_tx.take();
             let gw_tx = rt.gw_tx.take();
@@ -5381,65 +5427,56 @@ fn jni_establish_vpn_tunnel(
         .map_err(|e| format!("Failed to attach JNI thread: {e}"))?;
 
     let context_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
-    let res = (|| -> Result<i32, String> {
-        let class_loader = env
-            .call_method(&context_obj, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
-            .map_err(|e| format!("Failed to acquire ClassLoader: {e}"))?
-            .l()
-            .map_err(|e| format!("Failed to resolve ClassLoader object: {e}"))?;
+    let res = env
+        .with_local_frame(24, |env| -> jni::errors::Result<Result<i32, String>> {
+            let inner = (|| -> Result<i32, String> {
+                let bridge_class = jni_load_bridge_class(
+                    env,
+                    &context_obj,
+                    "org.gpclientopen.desktop.VpnBridge",
+                )
+                .ok_or_else(|| "Failed to load VpnBridge class.".to_string())?;
 
-        let class_name = env
-            .new_string("org.gpclientopen.desktop.VpnBridge")
-            .map_err(|e| e.to_string())?;
-        let bridge_class_obj = env
-            .call_method(
-                class_loader,
-                "loadClass",
-                "(Ljava/lang/String;)Ljava/lang/Class;",
-                &[JValue::Object(&class_name)],
-            )
-            .map_err(|e| format!("Failed to load VpnBridge class: {e}"))?
-            .l()
-            .map_err(|e| e.to_string())?;
-        let bridge_class: jni::objects::JClass<'_> = bridge_class_obj.into();
+                let j_ip = env.new_string(ip_address).map_err(|e| e.to_string())?;
+                let j_dns = env
+                    .new_string(dns_servers.join(","))
+                    .map_err(|e| e.to_string())?;
+                let j_inc = env
+                    .new_string(include_routes.join(","))
+                    .map_err(|e| e.to_string())?;
+                let j_exc = env
+                    .new_string(exclude_routes.join(","))
+                    .map_err(|e| e.to_string())?;
+                let j_srv = env.new_string(server_name).map_err(|e| e.to_string())?;
+                let j_split_mode = env.new_string(split_mode).map_err(|e| e.to_string())?;
+                let j_split_apps = env
+                    .new_string(split_apps.join(","))
+                    .map_err(|e| e.to_string())?;
 
-        let j_ip = env.new_string(ip_address).map_err(|e| e.to_string())?;
-        let j_dns = env
-            .new_string(dns_servers.join(","))
-            .map_err(|e| e.to_string())?;
-        let j_inc = env
-            .new_string(include_routes.join(","))
-            .map_err(|e| e.to_string())?;
-        let j_exc = env
-            .new_string(exclude_routes.join(","))
-            .map_err(|e| e.to_string())?;
-        let j_srv = env.new_string(server_name).map_err(|e| e.to_string())?;
-        let j_split_mode = env.new_string(split_mode).map_err(|e| e.to_string())?;
-        let j_split_apps = env
-            .new_string(split_apps.join(","))
-            .map_err(|e| e.to_string())?;
-
-        env.call_static_method(
-            bridge_class,
-            "establishTunnel",
-            "(Landroid/content/Context;Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)I",
-            &[
-                JValue::Object(&context_obj),
-                JValue::Object(&j_ip),
-                JValue::Int(mtu as i32),
-                JValue::Object(&j_dns),
-                JValue::Object(&j_inc),
-                JValue::Object(&j_exc),
-                JValue::Object(&j_srv),
-                JValue::Object(&j_split_mode),
-                JValue::Object(&j_split_apps),
-                JValue::Bool(if kill_switch { 1 } else { 0 }),
-            ],
-        )
-        .map_err(|e| format!("VpnBridge.establishTunnel call failed: {e}"))?
-        .i()
-        .map_err(|e| e.to_string())
-    })();
+                env.call_static_method(
+                    bridge_class,
+                    "establishTunnel",
+                    "(Landroid/content/Context;Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)I",
+                    &[
+                        JValue::Object(&context_obj),
+                        JValue::Object(&j_ip),
+                        JValue::Int(mtu as i32),
+                        JValue::Object(&j_dns),
+                        JValue::Object(&j_inc),
+                        JValue::Object(&j_exc),
+                        JValue::Object(&j_srv),
+                        JValue::Object(&j_split_mode),
+                        JValue::Object(&j_split_apps),
+                        JValue::Bool(if kill_switch { 1 } else { 0 }),
+                    ],
+                )
+                .map_err(|e| format!("VpnBridge.establishTunnel call failed: {e}"))?
+                .i()
+                .map_err(|e| e.to_string())
+            })();
+            Ok(inner)
+        })
+        .unwrap_or_else(|e| Err(format!("JNI local frame failed: {e}")));
     if res.is_err() {
         clear_jni_exception(&mut env);
     }
@@ -5456,17 +5493,22 @@ pub fn jni_get_system_language() -> String {
         return "en".to_string();
     };
     let context_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
-    let lang = (|| -> Option<String> {
-        let cls = jni_load_bridge_class(&mut env, &context_obj, "org.gpclientopen.desktop.VpnBridge")?;
-        let out_obj = env
-            .call_static_method(cls, "getSystemLanguage", "()Ljava/lang/String;", &[])
-            .ok()?
-            .l()
-            .ok()?;
-        let j_str = JString::from(out_obj);
-        env.get_string(&j_str).ok().map(|s| s.to_string_lossy().into_owned())
-    })()
-    .unwrap_or_else(|| "en".to_string());
+    let lang = env
+        .with_local_frame(16, |env| -> jni::errors::Result<Option<String>> {
+            Ok((|| -> Option<String> {
+                let cls = jni_load_bridge_class(env, &context_obj, "org.gpclientopen.desktop.VpnBridge")?;
+                let out_obj = env
+                    .call_static_method(cls, "getSystemLanguage", "()Ljava/lang/String;", &[])
+                    .ok()?
+                    .l()
+                    .ok()?;
+                let j_str = JString::from(out_obj);
+                env.get_string(&j_str).ok().map(|s| s.to_string_lossy().into_owned())
+            })())
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "en".to_string());
     clear_jni_exception(&mut env);
     let _ = &context_obj;
     lang
@@ -5481,22 +5523,27 @@ pub fn jni_get_active_dns_servers() -> Vec<String> {
         return Vec::new();
     };
     let context_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
-    let csv = (|| -> Option<String> {
-        let cls = jni_load_bridge_class(&mut env, &context_obj, "org.gpclientopen.desktop.VpnBridge")?;
-        let out_obj = env
-            .call_static_method(
-                cls,
-                "getActiveDnsServers",
-                "(Landroid/content/Context;)Ljava/lang/String;",
-                &[JValue::Object(&context_obj)],
-            )
-            .ok()?
-            .l()
-            .ok()?;
-        let j_str = JString::from(out_obj);
-        env.get_string(&j_str).ok().map(|s| s.to_string_lossy().into_owned())
-    })()
-    .unwrap_or_default();
+    let csv = env
+        .with_local_frame(16, |env| -> jni::errors::Result<Option<String>> {
+            Ok((|| -> Option<String> {
+                let cls = jni_load_bridge_class(env, &context_obj, "org.gpclientopen.desktop.VpnBridge")?;
+                let out_obj = env
+                    .call_static_method(
+                        cls,
+                        "getActiveDnsServers",
+                        "(Landroid/content/Context;)Ljava/lang/String;",
+                        &[JValue::Object(&context_obj)],
+                    )
+                    .ok()?
+                    .l()
+                    .ok()?;
+                let j_str = JString::from(out_obj);
+                env.get_string(&j_str).ok().map(|s| s.to_string_lossy().into_owned())
+            })())
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     clear_jni_exception(&mut env);
     let _ = &context_obj;
     csv.split(',')
@@ -5513,14 +5560,19 @@ pub fn jni_open_system_vpn_settings() -> Result<(), String> {
         .attach_current_thread()
         .map_err(|e| format!("Failed to attach JNI thread: {e}"))?;
     let context_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
-    if let Some(cls) = jni_load_bridge_class(&mut env, &context_obj, "org.gpclientopen.desktop.VpnBridge") {
-        let _ = env.call_static_method(
-            cls,
-            "openSystemVpnSettings",
-            "(Landroid/content/Context;)V",
-            &[JValue::Object(&context_obj)],
-        );
-    }
+    let _ = env.with_local_frame(16, |env| -> jni::errors::Result<()> {
+        if let Some(cls) =
+            jni_load_bridge_class(env, &context_obj, "org.gpclientopen.desktop.VpnBridge")
+        {
+            let _ = env.call_static_method(
+                cls,
+                "openSystemVpnSettings",
+                "(Landroid/content/Context;)V",
+                &[JValue::Object(&context_obj)],
+            );
+        }
+        Ok(())
+    });
     clear_jni_exception(&mut env);
     let _ = &context_obj;
     Ok(())
@@ -5535,36 +5587,26 @@ fn jni_stop_vpn_service() -> Result<(), String> {
         .map_err(|e| format!("Failed to attach JNI thread: {e}"))?;
 
     let context_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
-    let res = (|| -> Result<(), String> {
-        let class_loader = env
-            .call_method(&context_obj, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
-            .map_err(|e| e.to_string())?
-            .l()
-            .map_err(|e| e.to_string())?;
-
-        let class_name = env
-            .new_string("org.gpclientopen.desktop.VpnBridge")
-            .map_err(|e| e.to_string())?;
-        let bridge_class_obj = env
-            .call_method(
-                class_loader,
-                "loadClass",
-                "(Ljava/lang/String;)Ljava/lang/Class;",
-                &[JValue::Object(&class_name)],
-            )
-            .map_err(|e| e.to_string())?
-            .l()
-            .map_err(|e| e.to_string())?;
-        let bridge_class: jni::objects::JClass<'_> = bridge_class_obj.into();
-
-        let _ = env.call_static_method(
-            bridge_class,
-            "stopTunnel",
-            "(Landroid/content/Context;)V",
-            &[JValue::Object(&context_obj)],
-        );
-        Ok(())
-    })();
+    let res = env
+        .with_local_frame(16, |env| -> jni::errors::Result<Result<(), String>> {
+            let inner = (|| -> Result<(), String> {
+                let bridge_class = jni_load_bridge_class(
+                    env,
+                    &context_obj,
+                    "org.gpclientopen.desktop.VpnBridge",
+                )
+                .ok_or_else(|| "Failed to load VpnBridge class.".to_string())?;
+                let _ = env.call_static_method(
+                    bridge_class,
+                    "stopTunnel",
+                    "(Landroid/content/Context;)V",
+                    &[JValue::Object(&context_obj)],
+                );
+                Ok(())
+            })();
+            Ok(inner)
+        })
+        .unwrap_or_else(|e| Err(format!("JNI local frame failed: {e}")));
     clear_jni_exception(&mut env);
     let _ = &context_obj;
     res
@@ -5677,19 +5719,24 @@ pub fn jni_is_biometric_available() -> bool {
         return false;
     };
     let context_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
-    let res = (|| -> Option<bool> {
-        let cls = jni_load_bridge_class(&mut env, &context_obj, "org.gpclientopen.desktop.SecurityBridge")?;
-        env.call_static_method(
-            cls,
-            "isBiometricAvailable",
-            "(Landroid/content/Context;)Z",
-            &[JValue::Object(&context_obj)],
-        )
-        .ok()?
-        .z()
+    let res = env
+        .with_local_frame(16, |env| -> jni::errors::Result<Option<bool>> {
+            Ok((|| -> Option<bool> {
+                let cls = jni_load_bridge_class(env, &context_obj, "org.gpclientopen.desktop.SecurityBridge")?;
+                env.call_static_method(
+                    cls,
+                    "isBiometricAvailable",
+                    "(Landroid/content/Context;)Z",
+                    &[JValue::Object(&context_obj)],
+                )
+                .ok()?
+                .z()
+                .ok()
+            })())
+        })
         .ok()
-    })()
-    .unwrap_or(false);
+        .flatten()
+        .unwrap_or(false);
     clear_jni_exception(&mut env);
     let _ = &context_obj;
     res
@@ -5704,21 +5751,26 @@ pub fn jni_authenticate_biometric(title: &str, subtitle: &str) -> bool {
         return false;
     };
     let context_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
-    let res = (|| -> Option<bool> {
-        let cls = jni_load_bridge_class(&mut env, &context_obj, "org.gpclientopen.desktop.SecurityBridge")?;
-        let j_title = env.new_string(title).ok()?;
-        let j_sub = env.new_string(subtitle).ok()?;
-        env.call_static_method(
-            cls,
-            "authenticateBiometric",
-            "(Ljava/lang/String;Ljava/lang/String;)Z",
-            &[JValue::Object(&j_title), JValue::Object(&j_sub)],
-        )
-        .ok()?
-        .z()
+    let res = env
+        .with_local_frame(16, |env| -> jni::errors::Result<Option<bool>> {
+            Ok((|| -> Option<bool> {
+                let cls = jni_load_bridge_class(env, &context_obj, "org.gpclientopen.desktop.SecurityBridge")?;
+                let j_title = env.new_string(title).ok()?;
+                let j_sub = env.new_string(subtitle).ok()?;
+                env.call_static_method(
+                    cls,
+                    "authenticateBiometric",
+                    "(Ljava/lang/String;Ljava/lang/String;)Z",
+                    &[JValue::Object(&j_title), JValue::Object(&j_sub)],
+                )
+                .ok()?
+                .z()
+                .ok()
+            })())
+        })
         .ok()
-    })()
-    .unwrap_or(false);
+        .flatten()
+        .unwrap_or(false);
     clear_jni_exception(&mut env);
     let _ = &context_obj;
     res
@@ -5733,22 +5785,27 @@ pub fn jni_list_installed_apps() -> Vec<InstalledAppInfo> {
         return Vec::new();
     };
     let context_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
-    let raw = (|| -> Option<String> {
-        let cls = jni_load_bridge_class(&mut env, &context_obj, "org.gpclientopen.desktop.VpnBridge")?;
-        let out_obj = env
-            .call_static_method(
-                cls,
-                "listInstalledApps",
-                "(Landroid/content/Context;)Ljava/lang/String;",
-                &[JValue::Object(&context_obj)],
-            )
-            .ok()?
-            .l()
-            .ok()?;
-        let j_str = JString::from(out_obj);
-        env.get_string(&j_str).ok().map(|s| s.to_string_lossy().into_owned())
-    })()
-    .unwrap_or_default();
+    let raw = env
+        .with_local_frame(16, |env| -> jni::errors::Result<Option<String>> {
+            Ok((|| -> Option<String> {
+                let cls = jni_load_bridge_class(env, &context_obj, "org.gpclientopen.desktop.VpnBridge")?;
+                let out_obj = env
+                    .call_static_method(
+                        cls,
+                        "listInstalledApps",
+                        "(Landroid/content/Context;)Ljava/lang/String;",
+                        &[JValue::Object(&context_obj)],
+                    )
+                    .ok()?
+                    .l()
+                    .ok()?;
+                let j_str = JString::from(out_obj);
+                env.get_string(&j_str).ok().map(|s| s.to_string_lossy().into_owned())
+            })())
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     clear_jni_exception(&mut env);
     let _ = &context_obj;
     serde_json::from_str(&raw).unwrap_or_default()
@@ -5759,24 +5816,29 @@ pub fn jni_get_current_wifi_ssid() -> Option<String> {
     let vm = unsafe { JavaVM::from_raw(ctx.vm().cast()) }.ok()?;
     let mut env = vm.attach_current_thread().ok()?;
     let context_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
-    let res = (|| -> Option<String> {
-        let cls = jni_load_bridge_class(&mut env, &context_obj, "org.gpclientopen.desktop.VpnBridge")?;
-        let out_obj = env
-            .call_static_method(
-                cls,
-                "getCurrentWifiSsid",
-                "(Landroid/content/Context;)Ljava/lang/String;",
-                &[JValue::Object(&context_obj)],
-            )
-            .ok()?
-            .l()
-            .ok()?;
-        let j_str = JString::from(out_obj);
-        env.get_string(&j_str)
-            .ok()
-            .map(|s| s.to_string_lossy().into_owned())
-            .filter(|s| !s.trim().is_empty())
-    })();
+    let res = env
+        .with_local_frame(16, |env| -> jni::errors::Result<Option<String>> {
+            Ok((|| -> Option<String> {
+                let cls = jni_load_bridge_class(env, &context_obj, "org.gpclientopen.desktop.VpnBridge")?;
+                let out_obj = env
+                    .call_static_method(
+                        cls,
+                        "getCurrentWifiSsid",
+                        "(Landroid/content/Context;)Ljava/lang/String;",
+                        &[JValue::Object(&context_obj)],
+                    )
+                    .ok()?
+                    .l()
+                    .ok()?;
+                let j_str = JString::from(out_obj);
+                env.get_string(&j_str)
+                    .ok()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .filter(|s| !s.trim().is_empty())
+            })())
+        })
+        .ok()
+        .flatten();
     clear_jni_exception(&mut env);
     let _ = &context_obj;
     res
@@ -5845,28 +5907,31 @@ pub fn jni_launch_saml_auth(login_url: &str, expected_host: &str) -> bool {
         return false;
     };
     let context_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
-    let launched = (|| -> Option<bool> {
-        let cls = jni_load_bridge_class(&mut env, &context_obj, "org.gpclientopen.desktop.VpnBridge")?;
-        let j_url = env.new_string(login_url.trim()).ok()?;
-        let j_host = env.new_string(expected_host.trim()).ok()?;
-        env.call_static_method(
-            cls,
-            "launchSamlAuth",
-            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Z",
-            &[
-                JValue::Object(&context_obj),
-                JValue::Object(&j_url),
-                JValue::Object(&j_host),
-            ],
-        )
-        .ok()?
-        .z()
+    let launched = env
+        .with_local_frame(16, |env| -> jni::errors::Result<Option<bool>> {
+            Ok((|| -> Option<bool> {
+                let cls = jni_load_bridge_class(env, &context_obj, "org.gpclientopen.desktop.VpnBridge")?;
+                let j_url = env.new_string(login_url.trim()).ok()?;
+                let j_host = env.new_string(expected_host.trim()).ok()?;
+                env.call_static_method(
+                    cls,
+                    "launchSamlAuth",
+                    "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Z",
+                    &[
+                        JValue::Object(&context_obj),
+                        JValue::Object(&j_url),
+                        JValue::Object(&j_host),
+                    ],
+                )
+                .ok()?
+                .z()
+                .ok()
+            })())
+        })
         .ok()
-    })()
-    .unwrap_or_else(|| {
-        let _ = env.exception_clear();
-        false
-    });
+        .flatten()
+        .unwrap_or(false);
+    clear_jni_exception(&mut env);
     let _ = &context_obj;
     launched
 }
@@ -6053,39 +6118,28 @@ pub fn jni_start_sms_consent() {
         return;
     };
     let context_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
-    let started = (|| -> Result<bool, String> {
-        let class_loader = env
-            .call_method(&context_obj, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
-            .map_err(|e| e.to_string())?
-            .l()
-            .map_err(|e| e.to_string())?;
-        let class_name = env
-            .new_string("org.gpclientopen.desktop.SmsConsentBridge")
-            .map_err(|e| e.to_string())?;
-        let bridge_obj = env
-            .call_method(
-                class_loader,
-                "loadClass",
-                "(Ljava/lang/String;)Ljava/lang/Class;",
-                &[JValue::Object(&class_name)],
-            )
-            .map_err(|e| e.to_string())?
-            .l()
-            .map_err(|e| e.to_string())?;
-        let bridge_class: JClass<'_> = bridge_obj.into();
-        let ok = env
-            .call_static_method(
-                bridge_class,
-                "startListening",
-                "(Landroid/content/Context;)Z",
-                &[JValue::Object(&context_obj)],
-            )
-            .map_err(|e| e.to_string())?
-            .z()
-            .map_err(|e| e.to_string())?;
-        Ok(ok)
-    })()
-    .unwrap_or(false);
+    let started = env
+        .with_local_frame(16, |env| -> jni::errors::Result<Option<bool>> {
+            Ok((|| -> Option<bool> {
+                let bridge_class = jni_load_bridge_class(
+                    env,
+                    &context_obj,
+                    "org.gpclientopen.desktop.SmsConsentBridge",
+                )?;
+                env.call_static_method(
+                    bridge_class,
+                    "startListening",
+                    "(Landroid/content/Context;)Z",
+                    &[JValue::Object(&context_obj)],
+                )
+                .ok()?
+                .z()
+                .ok()
+            })())
+        })
+        .ok()
+        .flatten()
+        .unwrap_or(false);
 
     clear_jni_exception(&mut env);
     let _ = &context_obj;
@@ -6105,25 +6159,21 @@ pub fn jni_stop_sms_consent() {
         return;
     };
     let context_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
-    if let Ok(class_loader_val) =
-        env.call_method(&context_obj, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
-        && let Ok(class_loader) = class_loader_val.l()
-            && let Ok(class_name) = env.new_string("org.gpclientopen.desktop.SmsConsentBridge")
-                && let Ok(bridge_val) = env.call_method(
-                    class_loader,
-                    "loadClass",
-                    "(Ljava/lang/String;)Ljava/lang/Class;",
-                    &[JValue::Object(&class_name)],
-                )
-                    && let Ok(bridge_obj) = bridge_val.l() {
-                        let bridge_class: JClass<'_> = bridge_obj.into();
-                        let _ = env.call_static_method(
-                            bridge_class,
-                            "stopListening",
-                            "(Landroid/content/Context;)V",
-                            &[JValue::Object(&context_obj)],
-                        );
-                    }
+    let _ = env.with_local_frame(16, |env| -> jni::errors::Result<()> {
+        if let Some(bridge_class) = jni_load_bridge_class(
+            env,
+            &context_obj,
+            "org.gpclientopen.desktop.SmsConsentBridge",
+        ) {
+            let _ = env.call_static_method(
+                bridge_class,
+                "stopListening",
+                "(Landroid/content/Context;)V",
+                &[JValue::Object(&context_obj)],
+            );
+        }
+        Ok(())
+    });
     clear_jni_exception(&mut env);
     let _ = &context_obj;
 }

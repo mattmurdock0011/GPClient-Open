@@ -308,7 +308,12 @@ pub fn apply_managed_policy(store: &mut PersistedStore, policy: &ManagedPolicy) 
         let id = spec.id.trim();
         let name = spec.name.trim();
         let server = spec.server.trim();
-        if id.is_empty() || name.is_empty() || server.is_empty() {
+        if id.is_empty()
+            || name.is_empty()
+            || server.is_empty()
+            || !crate::storage::StorageManager::is_valid_profile_id(id)
+            || !crate::models::is_safe_server_endpoint(server)
+        {
             continue;
         }
 

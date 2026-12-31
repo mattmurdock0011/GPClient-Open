@@ -493,7 +493,14 @@ impl OpenConnectDesktopBackend {
                 format!("Failed to prepare admin-protected scripts directory for custom VPN rules: {e}")
             })?
         } else {
-            self.storage.config_dir().join("scripts")
+            let dir = self.storage.config_dir().join("scripts");
+            if crate::models::has_reparse_point_in_existing_ancestors(&dir) {
+                return Err(
+                    "Refusing to write custom vpnc-script inside a reparse-point directory."
+                        .to_string(),
+                );
+            }
+            dir
         };
         #[cfg(not(windows))]
         let scripts_dir = self.storage.config_dir().join("scripts");
@@ -2357,11 +2364,25 @@ impl OpenConnectDesktopBackend {
             };
             #[cfg(not(windows))]
             let mut cmd = {
+                use std::os::unix::process::CommandExt;
                 let mut c = Command::new("/bin/sh");
                 c.args(["-c", &command]);
+                // Place hook in its own process group so a 30s timeout kills grandchildren too.
+                unsafe {
+                    c.pre_exec(|| {
+                        let _ = libc::setpgid(0, 0);
+                        Ok(())
+                    });
+                }
                 c
             };
-            cmd.env("GPCLIENT_VPN_EVENT", event)
+            cmd.env_remove("https_proxy")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .env("GPCLIENT_VPN_EVENT", event)
                 .env("GPCLIENT_VPN_PROFILE", &profile.name)
                 .env("GPCLIENT_VPN_SERVER", &profile.server)
                 .env("GPCLIENT_VPN_IP", &assigned_ip)
@@ -2414,6 +2435,15 @@ impl OpenConnectDesktopBackend {
                     }
                     Ok(None) => {
                         if Instant::now() >= deadline {
+                            #[cfg(unix)]
+                            {
+                                let pid = child.id() as libc::pid_t;
+                                if pid > 0 {
+                                    unsafe {
+                                        libc::kill(-pid, libc::SIGKILL);
+                                    }
+                                }
+                            }
                             let _ = child.kill();
                             let _ = child.wait();
                             timed_out = true;
@@ -2476,6 +2506,7 @@ impl OpenConnectDesktopBackend {
             rt.native_saml_tx = None;
             rt.sms_prompt_active = false;
             rt.gateway_prompt_active = false;
+            rt.cert_prompt_active = false;
             rt.pending_password.zeroize();
             rt.session_password.zeroize();
             rt.pending_cert_password.zeroize();
@@ -2488,6 +2519,8 @@ impl OpenConnectDesktopBackend {
             }
             rt.split_dns_nonce = None;
             rt.status.pending_saml_url = None;
+            rt.status.pending_cert_server = None;
+            rt.status.pending_cert_pin = None;
             let cancelled = rt.user_requested_disconnect;
             if cancelled {
                 rt.status.state = VpnState::Disconnected;
@@ -2759,14 +2792,31 @@ impl OpenConnectDesktopBackend {
                                 }
                             };
                             if let Some((prof, pw, sets)) = rec_opt {
+                                let pw = zeroize::Zeroizing::new(pw);
                                 backend.emit_log(
                                     "INFO",
                                     "[GPClient Open] Automatically reconnecting VPN session after sleep..."
                                         .to_string(),
                                 );
                                 let _ = backend.disconnect();
-                                std::thread::sleep(Duration::from_millis(700));
-                                let _ = backend.connect(&prof, pw, &sets);
+                                let deadline = Instant::now() + Duration::from_secs(3);
+                                while Instant::now() < deadline {
+                                    if matches!(
+                                        backend.status().state,
+                                        VpnState::Disconnected | VpnState::Error
+                                    ) {
+                                        break;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(50));
+                                }
+                                if let Err(err) = backend.connect(&prof, (*pw).clone(), &sets) {
+                                    backend.emit_log(
+                                        "WARN",
+                                        format!(
+                                            "[GPClient Open] Wake auto-reconnect failed: {err}"
+                                        ),
+                                    );
+                                }
                                 break;
                             }
                         }
@@ -4661,7 +4711,8 @@ fn resolve_default_vpnc_script(openconnect_path: &str) -> Option<String> {
         let elevated = crate::models::windows_is_elevated();
         if let Some(parent) = Path::new(openconnect_path).parent() {
             let sibling = parent.join("vpnc-script-win.js");
-            if sibling.is_file()
+            if crate::models::is_windows_local_fixed_path(&sibling)
+                && sibling.is_file()
                 && (!elevated || crate::models::windows_is_admin_protected_path(&sibling))
             {
                 return Some(sibling.to_string_lossy().to_string());
@@ -4691,7 +4742,10 @@ fn resolve_default_vpnc_script(openconnect_path: &str) -> Option<String> {
         }
         for c in candidates {
             let p = Path::new(&c);
-            if p.is_file() && (!elevated || crate::models::windows_is_admin_protected_path(p)) {
+            if crate::models::is_windows_local_fixed_path(p)
+                && p.is_file()
+                && (!elevated || crate::models::windows_is_admin_protected_path(p))
+            {
                 return Some(c);
             }
         }
@@ -4781,6 +4835,11 @@ fn run_windows_deelevated_hook(command: &str, extra_env: &[(&str, &str)]) -> Res
         TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
         TOKEN_ELEVATION, TOKEN_QUERY,
     };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
     use windows_sys::Win32::System::Threading::{
         CreateProcessWithTokenW, GetExitCodeProcess, OpenProcess, OpenProcessToken,
         TerminateProcess, WaitForSingleObject, PROCESS_INFORMATION,
@@ -4863,9 +4922,20 @@ fn run_windows_deelevated_hook(command: &str, extra_env: &[(&str, &str)]) -> Res
 
         // Build clean Unicode env block with hook metadata (excluding any proxy secrets).
         let mut env_entries: Vec<(String, String)> = std::env::vars()
-            .filter(|(k, _)| !k.eq_ignore_ascii_case("https_proxy") && !k.eq_ignore_ascii_case("http_proxy"))
+            .filter(|(k, v)| {
+                !k.eq_ignore_ascii_case("https_proxy")
+                    && !k.eq_ignore_ascii_case("http_proxy")
+                    && !k.eq_ignore_ascii_case("all_proxy")
+                    && !k.is_empty()
+                    && !k.contains('\0')
+                    && !k.contains('=')
+                    && !v.contains('\0')
+            })
             .collect();
         for &(k, v) in extra_env {
+            if k.is_empty() || k.contains('\0') || k.contains('=') || v.contains('\0') {
+                continue;
+            }
             env_entries.retain(|(ek, _)| !ek.eq_ignore_ascii_case(k));
             env_entries.push((k.to_string(), v.to_string()));
         }
@@ -4899,15 +4969,48 @@ fn run_windows_deelevated_hook(command: &str, extra_env: &[(&str, &str)]) -> Res
             return Err("CreateProcessWithTokenW failed while starting de-elevated hook.".to_string());
         }
         CloseHandle(pi.hThread);
+
+        // Attach the hook (and any grandchildren it spawns) to a KILL_ON_JOB_CLOSE Job Object
+        // so a 30s timeout terminates the entire process tree instead of only cmd.exe.
+        let mut job_handle: HANDLE = CreateJobObjectW(null(), null());
+        if !job_handle.is_null() && job_handle != INVALID_HANDLE_VALUE {
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok_limit = SetInformationJobObject(
+                job_handle,
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            let ok_assign = if ok_limit != 0 {
+                AssignProcessToJobObject(job_handle, pi.hProcess)
+            } else {
+                0
+            };
+            if ok_limit == 0 || ok_assign == 0 {
+                CloseHandle(job_handle);
+                job_handle = null_mut();
+            }
+        } else {
+            job_handle = null_mut();
+        }
+
         let wait_rc = WaitForSingleObject(pi.hProcess, 30_000);
         let res = if wait_rc == WAIT_OBJECT_0 {
             let mut code: u32 = 0;
             GetExitCodeProcess(pi.hProcess, &mut code);
             Ok(code as i32)
         } else {
-            TerminateProcess(pi.hProcess, 1);
+            if !job_handle.is_null() {
+                TerminateJobObject(job_handle, 1);
+            } else {
+                TerminateProcess(pi.hProcess, 1);
+            }
             Err("Automation hook timed out after 30s and was terminated.".to_string())
         };
+        if !job_handle.is_null() {
+            CloseHandle(job_handle);
+        }
         CloseHandle(pi.hProcess);
         res
     }
