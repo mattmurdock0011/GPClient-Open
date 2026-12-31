@@ -14,6 +14,7 @@ import { IconCamera, IconClose, IconLock } from "./Icons";
 interface QrShareDialogProps {
   profile: VpnProfile | null;
   biometricRequired?: boolean;
+  withBiometricGuard?: <T>(fn: () => Promise<T>) => Promise<T>;
   dict: Dictionary;
   onClose: () => void;
 }
@@ -21,6 +22,7 @@ interface QrShareDialogProps {
 export function QrShareDialog({
   profile,
   biometricRequired = false,
+  withBiometricGuard,
   dict,
   onClose,
 }: QrShareDialogProps) {
@@ -69,7 +71,11 @@ export function QrShareDialog({
         if (includePassword && profile.hasSavedPassword && !profile.managed) {
           try {
             // Rust enforces Android BiometricPrompt once when biometricLock is enabled.
-            const pw = await vpnApi.getProfilePasswordForExport(profile.id);
+            const fetchPw = () => vpnApi.getProfilePasswordForExport(profile.id);
+            const pw =
+              biometricRequired && withBiometricGuard
+                ? await withBiometricGuard(fetchPw)
+                : await fetchPw();
             if (pw) {
               pwOpt = { password: pw, pin: transferPin };
             } else {
@@ -127,20 +133,9 @@ export function QrShareDialog({
     if (!uriText) return;
     const copiedVal = uriText;
     try {
-      await navigator.clipboard.writeText(copiedVal);
+      await vpnApi.copySecretToClipboard(copiedVal, 45);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1600);
-      // Auto-clear transferred profile URI from clipboard after 45s if unchanged
-      window.setTimeout(() => {
-        void navigator.clipboard
-          ?.readText?.()
-          .then((cur) => {
-            if (cur === copiedVal) {
-              return navigator.clipboard.writeText("");
-            }
-          })
-          .catch(() => {});
-      }, 45_000);
     } catch {
       // Clipboard may be restricted
     }
@@ -150,13 +145,14 @@ export function QrShareDialog({
     <dialog
       ref={dialogRef}
       className="app-dialog"
+      aria-labelledby="qr-share-dialog-title"
       onCancel={(e) => {
         e.preventDefault();
         onClose();
       }}
     >
       <div className="dialog-header">
-        <h2 className="dialog-title">{t.shareTitle}</h2>
+        <h2 id="qr-share-dialog-title" className="dialog-title">{t.shareTitle}</h2>
         <button
           type="button"
           className="btn btn-ghost btn-icon"
@@ -260,6 +256,8 @@ export function QrImportDialog({
   const rafRef = useRef<number | null>(null);
   const cameraSessionRef = useRef<number>(0);
   const imageSessionRef = useRef<number>(0);
+  const opGenRef = useRef<number>(0);
+  const lastInvalidQrAtRef = useRef<number>(0);
   const lastAppliedInitialUriRef = useRef<string | null>(null);
 
   const [scanning, setScanning] = useState(false);
@@ -324,6 +322,7 @@ export function QrImportDialog({
       }
     }
     if (!open && dlg.open) {
+      opGenRef.current += 1;
       imageSessionRef.current += 1;
       lastAppliedInitialUriRef.current = null;
       stopCamera();
@@ -331,21 +330,24 @@ export function QrImportDialog({
       setParsed(null);
       setPin("");
       setError(null);
+      setSaving(false);
       dlg.close();
     }
   }, [open, initialUri, dict.qrTransfer.errInvalidQr]);
 
   const t = dict.qrTransfer;
 
-  const tryDecodeRaw = (raw: string) => {
+  const tryDecodeRaw = (raw: string): boolean => {
     try {
       const res = parseProfileFromQrUri(raw);
       setParsed(res);
       setError(null);
       stopCamera();
+      return true;
     } catch {
       setParsed(null);
       setError(t.errInvalidQr);
+      return false;
     }
   };
 
@@ -374,9 +376,15 @@ export function QrImportDialog({
               const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
               const hit = jsQR(imgData.data, imgData.width, imgData.height);
               if (hit?.data) {
-                setPasteValue(hit.data);
-                tryDecodeRaw(hit.data);
-                return;
+                if (tryDecodeRaw(hit.data)) {
+                  setPasteValue(hit.data);
+                  return;
+                }
+                const now = Date.now();
+                if (now - lastInvalidQrAtRef.current > 1500) {
+                  lastInvalidQrAtRef.current = now;
+                  setError(t.errInvalidQr);
+                }
               }
             }
           }
@@ -484,6 +492,7 @@ export function QrImportDialog({
   const handleConfirmImport = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!parsed) return;
+    const opGen = ++opGenRef.current;
     setError(null);
     setSaving(true);
     try {
@@ -491,7 +500,6 @@ export function QrImportDialog({
       if (parsed.encryptedPassword) {
         if (pin.trim().length < 4) {
           setError(t.errWrongPin);
-          setSaving(false);
           return;
         }
         try {
@@ -501,23 +509,25 @@ export function QrImportDialog({
             parsed.aadContext
           );
         } catch (decErr) {
+          if (opGenRef.current !== opGen) return;
           const code = decErr instanceof Error ? decErr.message : String(decErr);
           setError(code === "INVALID_QR" ? t.errInvalidQr : t.errWrongPin);
-          setSaving(false);
           return;
         }
       }
+      if (opGenRef.current !== opGen) return;
       await onImport({
         id: null,
         ...parsed.profile,
         password,
       });
+      if (opGenRef.current !== opGen) return;
       stopCamera();
       onClose();
     } catch (err) {
-      setError(String(err));
+      if (opGenRef.current === opGen) setError(String(err));
     } finally {
-      setSaving(false);
+      if (opGenRef.current === opGen) setSaving(false);
     }
   };
 
@@ -528,6 +538,7 @@ export function QrImportDialog({
     <dialog
       ref={dialogRef}
       className="app-dialog"
+      aria-labelledby="qr-import-dialog-title"
       onCancel={(e) => {
         e.preventDefault();
         stopCamera();
@@ -536,7 +547,7 @@ export function QrImportDialog({
     >
       <form onSubmit={handleConfirmImport} noValidate>
         <div className="dialog-header">
-          <h2 className="dialog-title">{t.importTitle}</h2>
+          <h2 id="qr-import-dialog-title" className="dialog-title">{t.importTitle}</h2>
           <button
             type="button"
             className="btn btn-ghost btn-icon"

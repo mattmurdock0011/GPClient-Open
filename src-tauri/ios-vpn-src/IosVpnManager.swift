@@ -166,7 +166,14 @@ public final class IosVpnManager {
                 return
             }
             do {
-                try session.sendProviderMessage(data) { _ in
+                try session.sendProviderMessage(data) { response in
+                    guard let response,
+                          let obj = try? JSONSerialization.jsonObject(with: response) as? [String: Any],
+                          (obj["ok"] as? Bool) == true
+                    else {
+                        completion(false)
+                        return
+                    }
                     completion(true)
                 }
             } catch {

@@ -47,12 +47,15 @@ object SecurityBridge {
         activityRef = WeakReference(activity)
     }
 
-    fun onActivityDestroyed() {
-        try {
-            activePromptRef.getAndSet(null)?.cancelAuthentication()
-        } catch (_: Throwable) {
+    fun onActivityDestroyed(activity: Activity) {
+        if (activityRef?.get() === activity) {
+            activityRef = null
+            try {
+                activePromptRef.getAndSet(null)?.cancelAuthentication()
+            } catch (_: Throwable) {
+            }
+            activeLatchRef.getAndSet(null)?.countDown()
         }
-        activeLatchRef.getAndSet(null)?.countDown()
     }
 
     @Synchronized

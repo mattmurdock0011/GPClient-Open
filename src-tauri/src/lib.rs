@@ -103,7 +103,7 @@ pub fn run() {
                     #[cfg(desktop)]
                     {
                         let prev = {
-                            let mut guard = prev_vpn_state.lock().unwrap();
+                            let mut guard = prev_vpn_state.lock().unwrap_or_else(|e| e.into_inner());
                             let old = guard.clone();
                             *guard = snapshot.state.clone();
                             old
@@ -112,7 +112,7 @@ pub fn run() {
                         if prev != snapshot.state
                             && let Some(st) = handle_state.try_state::<AppState>() {
                                 let (notify_enabled, is_tr) = {
-                                    let store = st.store.lock().unwrap();
+                                    let store = st.store.lock().unwrap_or_else(|e| e.into_inner());
                                     (
                                         store.settings.desktop_notifications,
                                         store.settings.language.eq_ignore_ascii_case("tr"),
@@ -177,7 +177,7 @@ pub fn run() {
                             let expected_host = snapshot.active_server.clone();
                             let proxy_url = handle_state
                                 .try_state::<AppState>()
-                                .map(|st| st.store.lock().unwrap().settings.proxy_url.trim().to_string())
+                                .map(|st| st.store.lock().unwrap_or_else(|e| e.into_inner()).settings.proxy_url.trim().to_string())
                                 .filter(|s| !s.is_empty());
                             open_desktop_saml_window(
                                 handle_state.clone(),
@@ -195,7 +195,7 @@ pub fn run() {
                         if snapshot.state == VpnState::WaitingForSms {
                             let auto_read = handle_state
                                 .try_state::<AppState>()
-                                .map(|st| st.store.lock().unwrap().settings.auto_read_sms_otp)
+                                .map(|st| st.store.lock().unwrap_or_else(|e| e.into_inner()).settings.auto_read_sms_otp)
                                 .unwrap_or(true);
                             if auto_read {
                                 backend::gpst_android::jni_start_sms_consent();
@@ -208,9 +208,22 @@ pub fn run() {
                             if !saml_activity_launched.swap(true, std::sync::atomic::Ordering::SeqCst)
                                 && let Some(url_str) = snapshot.pending_saml_url.as_deref()
                             {
+                                let proxy_url = handle_state
+                                    .try_state::<AppState>()
+                                    .map(|st| {
+                                        st.store
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .settings
+                                            .proxy_url
+                                            .trim()
+                                            .to_string()
+                                    })
+                                    .unwrap_or_default();
                                 let launched = backend::gpst_android::jni_launch_saml_auth(
                                     url_str,
                                     &snapshot.active_server,
+                                    &proxy_url,
                                 );
                                 if !launched {
                                     saml_activity_launched.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -255,7 +268,7 @@ pub fn run() {
             backend.set_gateway_cache_callback(Arc::new(move |profile_id, gateways, preferred| {
                 let st = handle_cache.state::<AppState>();
                 let updated = {
-                    let mut store = st.store.lock().unwrap();
+                    let mut store = st.store.lock().unwrap_or_else(|e| e.into_inner());
                     if st
                         .storage
                         .update_profile_cached_gateways(&mut store, &profile_id, gateways, preferred)
@@ -274,7 +287,7 @@ pub fn run() {
             backend.set_hip_callback(Arc::new(move |timestamp| {
                 let st = handle_hip.state::<AppState>();
                 let next_store = {
-                    let mut store = st.store.lock().unwrap();
+                    let mut store = st.store.lock().unwrap_or_else(|e| e.into_inner());
                     store.settings.last_hip_report_at = Some(timestamp);
                     let _ = st.storage.save_store(&store);
                     store.clone()
@@ -285,7 +298,7 @@ pub fn run() {
             backend.set_session_callback(Arc::new(move |entry| {
                 let st = handle_session.state::<AppState>();
                 let next_store = {
-                    let mut store = st.store.lock().unwrap();
+                    let mut store = st.store.lock().unwrap_or_else(|e| e.into_inner());
                     store.session_history.insert(0, entry);
                     store.session_history.truncate(30);
                     let _ = st.storage.save_store(&store);
@@ -310,7 +323,7 @@ pub fn run() {
                     {
                         let status = st.backend.status();
                         let (warn_mins, notify_enabled, lang) = {
-                            let store = st.store.lock().unwrap();
+                            let store = st.store.lock().unwrap_or_else(|e| e.into_inner());
                             (
                                 store.settings.session_expiry_warn_minutes,
                                 store.settings.desktop_notifications,
@@ -353,7 +366,7 @@ pub fn run() {
                     }
 
                     let (action, trusted_ssids) = {
-                        let store = st.store.lock().unwrap();
+                        let store = st.store.lock().unwrap_or_else(|e| e.into_inner());
                         (
                             store.settings.trusted_wifi_action.clone(),
                             store.settings.trusted_wifi_ssids.clone(),
@@ -418,7 +431,7 @@ pub fn run() {
                                 let ip = st.backend.status().assigned_ip;
                                 if !ip.is_empty() && desktop_os::copy_to_desktop_clipboard(&ip).is_ok() {
                                     let (notif_enabled, lang) = {
-                                        let store = st.store.lock().unwrap();
+                                        let store = st.store.lock().unwrap_or_else(|e| e.into_inner());
                                         (store.settings.desktop_notifications, store.settings.language.clone())
                                     };
                                     if notif_enabled {
@@ -440,8 +453,12 @@ pub fn run() {
                             }
                             "quit" => {
                                 let st = app_handle.state::<AppState>();
-                                let _ = st.backend.disconnect();
-                                app_handle.exit(0);
+                                let b = Arc::clone(&st.backend);
+                                let app_exit = app_handle.clone();
+                                std::thread::spawn(move || {
+                                    let _ = b.disconnect();
+                                    app_exit.exit(0);
+                                });
                             }
                             _ => {}
                         }
@@ -477,7 +494,7 @@ pub fn run() {
                             managed_policy::CliLaunchAction::ConnectByQuery(query) => {
                                 let q_low = query.trim().to_ascii_lowercase();
                                 let (prof_opt, sets, store_snap) = {
-                                    let mut store = st.store.lock().unwrap();
+                                    let mut store = st.store.lock().unwrap_or_else(|e| e.into_inner());
                                     let found = store
                                         .profiles
                                         .iter()
@@ -501,7 +518,8 @@ pub fn run() {
                                             .then(String::new)
                                     });
                                     if let Some(pw) = pw_opt {
-                                        let _ = st.backend.connect(&profile, pw, &sets);
+                                        let pw = zeroize::Zeroizing::new(pw);
+                                        let _ = st.backend.connect(&profile, (*pw).clone(), &sets);
                                     }
                                 }
                             }
@@ -524,7 +542,7 @@ pub fn run() {
                             return;
                         }
                         let (prof_opt, sets) = {
-                            let store = st.store.lock().unwrap();
+                            let store = st.store.lock().unwrap_or_else(|e| e.into_inner());
                             let chosen = store
                                 .active_profile_id
                                 .as_deref()
@@ -539,7 +557,8 @@ pub fn run() {
                                 (profile.protocol == models::VpnProtocol::Gp).then(String::new)
                             });
                             if let Some(pw) = pw_opt {
-                                let _ = st.backend.connect(&profile, pw, &sets);
+                                let pw = zeroize::Zeroizing::new(pw);
+                                let _ = st.backend.connect(&profile, (*pw).clone(), &sets);
                             }
                         }
                     });
@@ -567,12 +586,15 @@ pub fn run() {
                     | VpnState::WaitingForSaml
                     | VpnState::WaitingForCertApproval
             );
-            let flyout = st.store.lock().unwrap().settings.system_tray_flyout;
+            let flyout = st.store.lock().unwrap_or_else(|e| e.into_inner()).settings.system_tray_flyout;
             if is_connected || flyout {
                 api.prevent_close();
                 let _ = window.hide();
             } else {
-                let _ = st.backend.disconnect();
+                let b = Arc::clone(&st.backend);
+                std::thread::spawn(move || {
+                    let _ = b.disconnect();
+                });
             }
         }
     });
@@ -606,6 +628,9 @@ pub fn run() {
             commands::refresh_environment,
             commands::check_for_updates,
             commands::download_and_launch_update,
+            commands::save_exported_file,
+            commands::copy_secret_to_clipboard,
+            commands::clear_secret_clipboard,
             commands::get_profile_password_for_export,
             commands::get_profile_passwords_for_export,
             commands::list_installed_apps,
@@ -709,7 +734,7 @@ pub fn refresh_desktop_tray(app: &tauri::AppHandle) {
 
     let status = st.backend.status();
     let (mut profiles, active_id, is_tr) = {
-        let store = st.store.lock().unwrap();
+        let store = st.store.lock().unwrap_or_else(|e| e.into_inner());
         (
             store.profiles.clone(),
             store.active_profile_id.clone(),
@@ -885,7 +910,7 @@ fn handle_tray_profile_click(app: &tauri::AppHandle, profile_id: String) {
     };
 
     let (profile_opt, settings, store_snapshot) = {
-        let mut store = st.store.lock().unwrap();
+        let mut store = st.store.lock().unwrap_or_else(|e| e.into_inner());
         let prof = store.profiles.iter().find(|p| p.id == profile_id).cloned();
         if prof.is_some() {
             store.active_profile_id = Some(profile_id.clone());
@@ -982,9 +1007,10 @@ pub fn toggle_active_vpn_from_shortcut(app: &tauri::AppHandle) {
             (profile.protocol == models::VpnProtocol::Gp).then(String::new)
         });
         if let Some(pw) = pw_opt {
+            let pw = zeroize::Zeroizing::new(pw);
             let b = Arc::clone(&st.backend);
             std::thread::spawn(move || {
-                let _ = b.connect(&profile, pw, &settings);
+                let _ = b.connect(&profile, (*pw).clone(), &settings);
             });
             return;
         }
@@ -1008,13 +1034,62 @@ static ACTIVE_SAML_URL: std::sync::LazyLock<Mutex<Option<String>>> =
 #[cfg(desktop)]
 fn close_all_desktop_saml_windows(app: &tauri::AppHandle) {
     let active_gen = ACTIVE_SAML_WIN_GEN.swap(0, std::sync::atomic::Ordering::SeqCst);
-    *ACTIVE_SAML_URL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let had_url = ACTIVE_SAML_URL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .is_some();
+    if active_gen == 0 && !had_url {
+        return;
+    }
     for (label, win) in app.webview_windows() {
         if label.starts_with("gp-saml-login") {
             let _ = win.close();
         }
     }
-    let _ = active_gen;
+}
+
+#[cfg(desktop)]
+fn normalize_webview_proxy_url(raw_proxy: &str) -> Result<tauri::Url, String> {
+    let valid = backend::gp_auth::validate_proxy_url(raw_proxy)?
+        .ok_or_else(|| "Empty proxy URL.".to_string())?;
+    let mut parsed = tauri::Url::parse(&valid)
+        .map_err(|_| "Invalid corporate proxy URL.".to_string())?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(
+            "Embedded SAML WebView does not support authenticated proxies (username/password); refusing to bypass corporate proxy."
+                .to_string(),
+        );
+    }
+    let normalized_scheme = match parsed.scheme() {
+        "http" => "http",
+        "socks5" | "socks5h" => "socks5",
+        "https" => {
+            return Err(
+                "Embedded SAML WebView does not support HTTPS proxy scheme; configure an HTTP or SOCKS5 proxy."
+                    .to_string(),
+            );
+        }
+        other => {
+            return Err(format!("Unsupported proxy scheme '{other}' for SAML WebView."));
+        }
+    };
+    let port = parsed.port_or_known_default().unwrap_or(match normalized_scheme {
+        "socks5" => 1080,
+        _ => 8080,
+    });
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "Corporate proxy URL is missing a host.".to_string())?
+        .to_string();
+    let host_formatted = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    parsed = tauri::Url::parse(&format!("{normalized_scheme}://{host_formatted}:{port}"))
+        .map_err(|_| "Failed to normalize proxy URL for SAML WebView.".to_string())?;
+    Ok(parsed)
 }
 
 #[cfg(desktop)]
@@ -1036,23 +1111,19 @@ fn open_desktop_saml_window(
         }
         return;
     }
-    // Validate corporate proxy configuration upfront (fail closed — never silently bypass proxy).
+    // Validate & normalize corporate proxy configuration upfront (fail closed — never silently bypass proxy).
     let validated_proxy_url: Option<tauri::Url> = if let Some(raw_proxy) = proxy_url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        match backend::gp_auth::validate_proxy_url(raw_proxy)
-            .ok()
-            .flatten()
-            .and_then(|valid| tauri::Url::parse(&valid).ok())
-        {
-            Some(parsed) => Some(parsed),
-            None => {
+        match normalize_webview_proxy_url(raw_proxy) {
+            Ok(parsed) => Some(parsed),
+            Err(reason) => {
                 if let Some(st) = app.try_state::<AppState>() {
                     st.storage.append_log_line(
                         "ERROR",
-                        "[GPClient Open] Invalid corporate proxy URL; refusing to open direct SAML WebView.",
+                        &format!("[GPClient Open] {reason}"),
                     );
                     st.backend.cancel_saml();
                 }
@@ -1142,11 +1213,15 @@ fn open_desktop_saml_window(
                     u.zeroize();
                 }
                 // `submit_saml` transitions state and triggers `close_all_desktop_saml_windows`;
-                // only close directly if state was unavailable to avoid double-closing the WebView.
-                if !submitted
-                    && let Some(w) = app_for_nav.get_webview_window(&label_for_nav)
-                {
-                    let _ = w.close();
+                // defer direct close outside the synchronous `on_navigation` callback if state was unavailable.
+                if !submitted {
+                    let app_close = app_for_nav.clone();
+                    let label_close = label_for_nav.clone();
+                    let _ = app_for_nav.run_on_main_thread(move || {
+                        if let Some(w) = app_close.get_webview_window(&label_close) {
+                            let _ = w.close();
+                        }
+                    });
                 }
                 return false;
             }
@@ -1166,7 +1241,7 @@ fn open_desktop_saml_window(
                     )
                     .is_ok()
             {
-                *ACTIVE_SAML_URL.lock().unwrap() = None;
+                *ACTIVE_SAML_URL.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 if let Some(st) = app_for_close.try_state::<AppState>() {
                     st.backend.cancel_saml();
                 }
@@ -1179,7 +1254,7 @@ fn open_desktop_saml_window(
             std::sync::atomic::Ordering::SeqCst,
             std::sync::atomic::Ordering::SeqCst,
         );
-        *ACTIVE_SAML_URL.lock().unwrap() = None;
+        *ACTIVE_SAML_URL.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(st) = app.try_state::<AppState>() {
             st.backend.cancel_saml();
         }

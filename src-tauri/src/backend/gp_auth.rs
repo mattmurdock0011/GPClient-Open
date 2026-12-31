@@ -75,7 +75,11 @@ impl GpClientIdentity {
     }
 
     pub fn with_version(&self, version: &str) -> Self {
-        let cleaned: String = version.chars().filter(|c| !c.is_control()).collect();
+        let cleaned: String = version
+            .chars()
+            .filter(|c| c.is_ascii_graphic() || *c == ' ')
+            .take(64)
+            .collect();
         let trimmed = cleaned.trim();
         if trimmed.is_empty() {
             return self.clone();
@@ -438,7 +442,7 @@ impl rustls::client::danger::ServerCertVerifier for CaptureLeafCertVerifier {
         _ocsp_response: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        *self.captured.lock().unwrap() = Some(end_entity.as_ref().to_vec());
+        *self.captured.lock().unwrap_or_else(|e| e.into_inner()) = Some(end_entity.as_ref().to_vec());
         Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
 
@@ -531,7 +535,7 @@ pub fn inspect_server_certificate(
 
     let cert_der = captured
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .clone()
         .ok_or_else(|| "Server did not present a TLS certificate.".to_string())?;
 
@@ -1150,9 +1154,9 @@ pub fn sanitize_http_header_token(raw: &str) -> String {
 }
 
 pub(crate) fn read_response_text_limited(resp: reqwest::blocking::Response, max_bytes: usize) -> String {
-    let mut out = String::new();
-    let _ = resp.take(max_bytes as u64).read_to_string(&mut out);
-    out
+    let mut buf = zeroize::Zeroizing::new(Vec::new());
+    let _ = resp.take(max_bytes as u64).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 pub(crate) fn is_usable_tunnel_ipv4(ip: std::net::Ipv4Addr) -> bool {
@@ -1535,11 +1539,11 @@ pub fn portal_getconfig_with_prelogin_cookie(
     if !status.is_success() {
         return Err(format!("Portal SAML error (HTTP {}).", status.as_u16()));
     }
-    if let Some((message, input_str)) = parse_mfa_challenge(&body) {
-        return Ok(GpHttpOutcome::MfaChallenge { message, input_str });
-    }
     if let Some(err_msg) = parse_gp_error(&body) {
         return Err(err_msg);
+    }
+    if let Some((message, input_str)) = parse_mfa_challenge(&body) {
+        return Ok(GpHttpOutcome::MfaChallenge { message, input_str });
     }
     let policy = parse_portal_policy_xml(&body, region)?;
     Ok(GpHttpOutcome::Ready(policy))
@@ -1607,14 +1611,14 @@ pub fn portal_getconfig(
         return Err(format!("Failed to fetch portal configuration (HTTP {}).", status.as_u16()));
     }
 
+    if let Some(err_msg) = parse_gp_error(&body) {
+        return Err(err_msg);
+    }
     if let Some((message, next_input_str)) = parse_mfa_challenge(&body) {
         return Ok(GpHttpOutcome::MfaChallenge {
             message,
             input_str: next_input_str,
         });
-    }
-    if let Some(err_msg) = parse_gp_error(&body) {
-        return Err(err_msg);
     }
 
     let policy = parse_portal_policy_xml(&body, region)?;
@@ -1757,14 +1761,14 @@ pub fn gateway_login(
         return Err(format!("Gateway authentication failed (HTTP {}).", status.as_u16()));
     }
 
+    if let Some(err_msg) = parse_gp_error(&body) {
+        return Err(err_msg);
+    }
     if let Some((message, next_input_str)) = parse_mfa_challenge(&body) {
         return Ok(GpHttpOutcome::MfaChallenge {
             message,
             input_str: next_input_str,
         });
-    }
-    if let Some(err_msg) = parse_gp_error(&body) {
-        return Err(err_msg);
     }
 
     let cookie = parse_jnlp_gateway_cookie(&body, &identity.computer)?;
@@ -1790,8 +1794,9 @@ pub fn parse_mfa_challenge(body: &str) -> Option<(String, String)> {
         }
     }
 
-    // 2 & 3. Raw JS or HTML-wrapped JS challenge
-    if !body.contains("Challenge") {
+    // 2 & 3. Raw JS or HTML-wrapped JS challenge — require explicit `respStatus = "Challenge"`.
+    let resp_status = extract_js_var(body, "respStatus")?;
+    if !resp_status.eq_ignore_ascii_case("Challenge") {
         return None;
     }
 
@@ -1823,36 +1828,57 @@ pub fn parse_gp_error(body: &str) -> Option<String> {
             }
     }
 
-    if body.contains("respStatus") && body.contains("\"Error\"")
-        && let Some(msg) = extract_js_var(body, "respMsg").filter(|s| !s.is_empty()) {
-            return Some(msg);
-        }
+    if extract_js_var(body, "respStatus")
+        .is_some_and(|st| st.eq_ignore_ascii_case("Error"))
+        && let Some(msg) = extract_js_var(body, "respMsg").filter(|s| !s.is_empty())
+    {
+        return Some(msg);
+    }
 
     None
 }
 
 fn extract_js_var(body: &str, key: &str) -> Option<String> {
-    let idx = body.find(key)?;
-    let tail = &body[idx + key.len()..];
-    let eq_idx = tail.find('=')?;
-    let after_eq = tail[eq_idx + 1..].trim_start();
-    let quote = after_eq.chars().next()?;
-    if quote != '"' && quote != '\'' {
-        return None;
-    }
-    let rest = &after_eq[quote.len_utf8()..];
-    let mut out = String::new();
-    let mut escaped = false;
-    for ch in rest.chars() {
-        if escaped {
-            out.push(ch);
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == quote {
-            return Some(out);
-        } else {
-            out.push(ch);
+    let mut search_from = 0usize;
+    while let Some(rel) = body[search_from..].find(key) {
+        let start = search_from + rel;
+        search_from = start + key.len();
+        // Ensure identifier boundary before `key` (allow start of string, whitespace, `.`, `;`, etc., not alnum/_)
+        if start > 0 {
+            let prev = body[..start].chars().next_back().unwrap_or(' ');
+            if prev.is_ascii_alphanumeric() || prev == '_' {
+                continue;
+            }
+        }
+        let mut tail = &body[start + key.len()..];
+        if let Some(after_val) = tail.strip_prefix(".value") {
+            tail = after_val;
+        }
+        let after_ws = tail.trim_start();
+        let Some(after_eq) = after_ws.strip_prefix('=') else {
+            continue;
+        };
+        let after_eq = after_eq.trim_start();
+        let Some(quote) = after_eq.chars().next() else {
+            continue;
+        };
+        if quote != '"' && quote != '\'' {
+            continue;
+        }
+        let rest = &after_eq[quote.len_utf8()..];
+        let mut out = String::new();
+        let mut escaped = false;
+        for ch in rest.chars() {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == quote {
+                return Some(out);
+            } else {
+                out.push(ch);
+            }
         }
     }
     None
@@ -1869,7 +1895,9 @@ pub fn parse_portal_policy_xml(xml: &str, region: &str) -> Result<PortalPolicyRe
     let prelogon_user_auth_cookie = find_descendant_text(&doc, "portal-prelogonuserauthcookie")
         .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("empty"));
 
+    const MAX_GATEWAYS: usize = 64;
     let mut gateways = Vec::new();
+    let mut seen_hosts = std::collections::HashSet::<String>::new();
     if let Some(gw_node) = doc.descendants().find(|n| n.has_tag_name("gateways")) {
         let external_list = gw_node
             .descendants()
@@ -1878,15 +1906,25 @@ pub fn parse_portal_policy_xml(xml: &str, region: &str) -> Result<PortalPolicyRe
 
         if let Some(list_node) = external_list {
             for entry in list_node.children().filter(|c| c.has_tag_name("entry")) {
+                if gateways.len() >= MAX_GATEWAYS {
+                    break;
+                }
                 let host = entry.attribute("name").unwrap_or("").trim().to_string();
-                if host.is_empty() {
+                if host.is_empty() || !seen_hosts.insert(host.to_ascii_lowercase()) {
                     continue;
                 }
                 let name = entry
                     .children()
                     .find(|c| c.has_tag_name("description"))
                     .and_then(|n| n.text())
-                    .map(|s| s.trim().to_string())
+                    .map(|s| {
+                        s.chars()
+                            .filter(|c| !c.is_control())
+                            .take(128)
+                            .collect::<String>()
+                            .trim()
+                            .to_string()
+                    })
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| host.clone());
 
@@ -1914,9 +1952,7 @@ pub fn parse_portal_policy_xml(xml: &str, region: &str) -> Result<PortalPolicyRe
                         .and_then(|s| s.trim().parse::<u32>().ok());
                 }
 
-                if !gateways.iter().any(|g: &GatewayOption| g.host == host) {
-                    gateways.push(GatewayOption { name, host, priority });
-                }
+                gateways.push(GatewayOption { name, host, priority });
             }
         }
     }
@@ -1972,8 +2008,8 @@ pub fn parse_jnlp_gateway_cookie(xml: &str, computer: &str) -> Result<String, St
                 .map_err(|e| format!("Failed to decode gateway argument ({key}): {e}"))?
                 .into_owned(),
         );
-        let cleaned = decoded.trim().to_string();
-        if cleaned.is_empty() || cleaned == "(null)" || cleaned == "-1" {
+        let cleaned = zeroize::Zeroizing::new(decoded.trim().to_string());
+        if cleaned.is_empty() || cleaned.as_str() == "(null)" || cleaned.as_str() == "-1" {
             if required {
                 return Err(format!("Gateway response missing required field {key}."));
             }
@@ -1982,7 +2018,7 @@ pub fn parse_jnlp_gateway_cookie(xml: &str, computer: &str) -> Result<String, St
         if cleaned.chars().any(char::is_control) {
             return Err(format!("Gateway argument ({key}) contains invalid characters."));
         }
-        pairs.push((key, cleaned));
+        pairs.push((key, (*cleaned).clone()));
         Ok(())
     };
 
@@ -2111,7 +2147,10 @@ pub fn parse_gateway_config_xml(xml: &str) -> Result<GatewayTunnelConfig, String
 
     let ssl_tunnel_url = find_descendant_text_ci(&doc, "ssl-tunnel-url")
         .filter(|s| {
-            s.starts_with('/') && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+            s.starts_with('/')
+                && !s
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#'))
         })
         .unwrap_or_else(|| "/ssl-tunnel-connect.sslvpn".to_string());
 
@@ -2207,7 +2246,7 @@ fn parse_ipsec_block(doc: &Document<'_>) -> Option<EspParams> {
 
     let udp_port = child_text("udp-port")
         .and_then(|s| s.parse::<u16>().ok())
-        .filter(|&p| p > 0)
+        .filter(|&p| matches!(p, 500 | 4500 | 4501) || p >= 1024)
         .unwrap_or(4501);
     let c2s_spi = parse_hex_u32(&child_text("c2s-spi")?).filter(|&s| s != 0)?;
     let s2c_spi = parse_hex_u32(&child_text("s2c-spi")?).filter(|&s| s != 0)?;
@@ -2227,7 +2266,21 @@ fn parse_ipsec_block(doc: &Document<'_>) -> Option<EspParams> {
     let hmac_key_guard = zeroize::Zeroizing::new(decode_hex(&hmac_key_hex)?);
     let enc_key = (*enc_key_guard).clone();
     let hmac_key = (*hmac_key_guard).clone();
-    let gw_address = find_descendant_text_ci(doc, "gw-address");
+    // Accept `<gw-address>` strictly as a routable numeric IP literal (no hostnames, loopback,
+    // link-local, multicast, broadcast, or unspecified addresses).
+    let gw_address = find_descendant_text_ci(doc, "gw-address").and_then(|raw| {
+        let ip = raw.trim().parse::<IpAddr>().ok()?;
+        let usable = match ip {
+            IpAddr::V4(v4) => is_usable_tunnel_ipv4(v4) && !v4.is_link_local(),
+            IpAddr::V6(v6) => {
+                !v6.is_unspecified()
+                    && !v6.is_loopback()
+                    && !v6.is_multicast()
+                    && (v6.segments()[0] & 0xffc0) != 0xfe80
+            }
+        };
+        usable.then(|| ip.to_string())
+    });
 
     Some(EspParams {
         udp_port,
@@ -2323,9 +2376,11 @@ pub fn parse_saml_callback_url_for_host(
         );
         if let Ok(doc) = Document::parse(&decoded_text) {
             let cookie = find_descendant_text_ci(&doc, "prelogin-cookie")
-                .or_else(|| find_descendant_text_ci(&doc, "portal-userauthcookie"))?;
+                .or_else(|| find_descendant_text_ci(&doc, "portal-userauthcookie"))
+                .filter(|c| !c.is_empty() && !c.chars().any(char::is_control))?;
             let user = find_descendant_text_ci(&doc, "saml-username")
-                .or_else(|| find_descendant_text_ci(&doc, "username"));
+                .or_else(|| find_descendant_text_ci(&doc, "username"))
+                .filter(|u| !u.is_empty() && !u.chars().any(char::is_control));
             return Some((user, cookie));
         }
         if let Some((u, c)) = parse_cookie_from_query(&decoded_text) {
@@ -2363,14 +2418,17 @@ fn parse_cookie_from_query(query: &str) -> Option<(Option<String>, String)> {
             let val = zeroize::Zeroizing::new(
                 decode(v).map(|c| c.into_owned()).unwrap_or_else(|_| v.to_string()),
             );
+            if val.chars().any(char::is_control) {
+                continue;
+            }
+            let trimmed_val = val.trim();
+            if trimmed_val.is_empty() {
+                continue;
+            }
             if key == "prelogin-cookie" || key == "portal-userauthcookie" {
-                if !val.trim().is_empty() {
-                    cookie = Some(val.trim().to_string());
-                }
-            } else if (key == "saml-username" || key == "username" || key == "user")
-                && !val.trim().is_empty()
-            {
-                user = Some(val.trim().to_string());
+                cookie = Some(trimmed_val.to_string());
+            } else if key == "saml-username" || key == "username" || key == "user" {
+                user = Some(trimmed_val.to_string());
             }
         }
     }
@@ -2408,17 +2466,23 @@ fn format_prelogin_http_error(status_code: u16, body: &str) -> String {
 /// for the `GET /ssl-tunnel-connect.sslvpn?user=...&authcookie=...` GPST tunnel handshake.
 #[allow(dead_code)] // Consumed by Android GPST backend and desktop unit tests
 pub fn extract_tunnel_query_params(jnlp_cookie: &str) -> Result<String, String> {
-    let mut parts = Vec::new();
+    let mut user_pair: Option<&str> = None;
+    let mut cookie_pair: Option<&str> = None;
     for pair in jnlp_cookie.split('&') {
-        if let Some((k, _)) = pair.split_once('=')
-            && (k == "user" || k == "authcookie") {
-                parts.push(pair);
+        if let Some((k, v)) = pair.split_once('=')
+            && !v.is_empty()
+        {
+            if k == "user" && user_pair.is_none() {
+                user_pair = Some(pair);
+            } else if k == "authcookie" && cookie_pair.is_none() {
+                cookie_pair = Some(pair);
             }
+        }
     }
-    if parts.len() < 2 {
-        return Err("Session cookie missing user or authcookie field.".to_string());
+    match (cookie_pair, user_pair) {
+        (Some(c), Some(u)) => Ok(format!("{c}&{u}")),
+        _ => Err("Session cookie missing user or authcookie field.".to_string()),
     }
-    Ok(parts.join("&"))
 }
 
 fn find_descendant_text(doc: &Document<'_>, tag: &str) -> Option<String> {
@@ -2817,6 +2881,41 @@ pub fn compare_semver(current: &str, latest: &str) -> bool {
     parse(latest) > parse(current)
 }
 
+fn is_valid_official_github_url(raw: &str, require_download_asset: bool) -> bool {
+    let Ok(parsed) = tauri::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https"
+        || parsed.host_str() != Some("github.com")
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    let segs: Vec<&str> = parsed
+        .path_segments()
+        .map(|s| s.collect())
+        .unwrap_or_default();
+    if segs.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
+        return false;
+    }
+    if require_download_asset {
+        segs.len() == 6
+            && segs[0] == "mattmurdock0011"
+            && segs[1] == "GPClient-Open"
+            && segs[2] == "releases"
+            && segs[3] == "download"
+    } else {
+        segs.len() >= 3
+            && segs[0] == "mattmurdock0011"
+            && segs[1] == "GPClient-Open"
+            && segs[2] == "releases"
+    }
+}
+
 /// Checks GitHub Releases API for a newer version of GPClient Open.
 pub fn check_github_latest_release(
     current_version: &str,
@@ -2865,7 +2964,7 @@ pub fn check_github_latest_release(
     let release_url = json
         .get("html_url")
         .and_then(|v| v.as_str())
-        .filter(|u| u.starts_with("https://github.com/mattmurdock0011/GPClient-Open/"))
+        .filter(|u| is_valid_official_github_url(u, false))
         .unwrap_or("https://github.com/mattmurdock0011/GPClient-Open/releases/latest")
         .to_string();
     let published_at = json
@@ -2910,6 +3009,8 @@ pub fn check_github_latest_release(
         } else if cfg!(target_os = "android") {
             pick(&|n| n.ends_with("_android-arm.apk"))
                 .or_else(|| pick(&|n| n.ends_with(".apk")))
+        } else if cfg!(target_os = "ios") {
+            None
         } else {
             pick(&|n| n.ends_with(".AppImage"))
                 .or_else(|| pick(&|n| n.ends_with(".deb")))
@@ -2920,7 +3021,7 @@ pub fn check_github_latest_release(
             asset_download_url = a
                 .get("browser_download_url")
                 .and_then(|v| v.as_str())
-                .filter(|u| u.starts_with("https://github.com/mattmurdock0011/GPClient-Open/releases/download/"))
+                .filter(|u| is_valid_official_github_url(u, true))
                 .map(|s| s.to_string());
             asset_size_bytes = a.get("size").and_then(|v| v.as_u64());
             asset_sha256 = a
@@ -2939,7 +3040,7 @@ pub fn check_github_latest_release(
                 pick(&|n| n.eq_ignore_ascii_case("SHA256SUMS.txt"))
                     .and_then(|a| a.get("browser_download_url"))
                     .and_then(|v| v.as_str())
-                    .filter(|u| u.starts_with("https://github.com/mattmurdock0011/GPClient-Open/releases/download/")),
+                    .filter(|u| is_valid_official_github_url(u, true)),
             )
                 && let Ok(sums_resp) = client.get(sums_url).send()
                     && sums_resp.status().is_success() {
@@ -3551,6 +3652,34 @@ thisForm.inputStr.value = "5ef64e83000119ed";"#;
         // Multi-byte UTF-8 input crossing byte offset 22 must never panic in parse_saml_callback_url_for_host
         assert_eq!(
             parse_saml_callback_url_for_host("aüüüüüüüüüüüüüüüüüüüü", Some("vpn.example.com")),
+            None
+        );
+
+        // v1.9.13 regressions: distinct user+authcookie, strict MFA respStatus, routable IPsec gw-address,
+        // ssl-tunnel-url query/fragment rejection, and control-char rejection in SAML callback
+        assert!(extract_tunnel_query_params("user=alice&user=bob").is_err());
+        assert!(extract_tunnel_query_params("authcookie=c1&authcookie=c2").is_err());
+        assert_eq!(
+            extract_tunnel_query_params("user=alice&authcookie=c1").unwrap(),
+            "authcookie=c1&user=alice"
+        );
+        assert!(parse_mfa_challenge(r#"var respStatus = "Error"; var respMsg = "Enter OTP"; var challenge = "1";"#).is_none());
+        assert_eq!(
+            parse_gateway_config_xml(
+                r#"<response><ip-address>10.1.2.3</ip-address><ssl-tunnel-url>/ssl-tunnel-connect.sslvpn?evil=1</ssl-tunnel-url></response>"#
+            )
+            .unwrap()
+            .ssl_tunnel_url,
+            "/ssl-tunnel-connect.sslvpn"
+        );
+        assert!(parse_gateway_config_xml(
+            r#"<response><ip-address>10.1.2.3</ip-address><gw-address>127.0.0.1</gw-address><ipsec><udp-port>4501</udp-port><ipsec-mode>esp-tunnel</ipsec-mode><enc-algo>aes-256-cbc</enc-algo><hmac-algo>sha256</hmac-algo><c2s-spi>0x11223344</c2s-spi><s2c-spi>0x55667788</s2c-spi><ekey>00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff</ekey><akey>00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff</akey></ipsec></response>"#
+        ).unwrap().ipsec.unwrap().gw_address.is_none());
+        assert_eq!(
+            parse_saml_callback_url_for_host(
+                "globalprotectcallback:prelogin-cookie=tok\r\n&saml-username=alice",
+                Some("vpn.example.com")
+            ),
             None
         );
     }

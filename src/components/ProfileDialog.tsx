@@ -121,20 +121,27 @@ export function ProfileDialog({
   }, []);
 
   useEffect(() => {
+    setLiveTotp(null);
     if (!open || !editing?.hasTotpSecret) {
-      setLiveTotp(null);
       return;
     }
     let active = true;
     let fetching = false;
+    let remainingSec = 0;
     const fetchOnce = async () => {
       if (!active || fetching || document.visibilityState === "hidden") return;
       fetching = true;
       try {
         const snap = await vpnApi.getProfileTotpCode(editing.id);
-        if (active) setLiveTotp(snap);
+        if (active) {
+          remainingSec = snap.secondsRemaining;
+          setLiveTotp(snap);
+        }
       } catch {
-        if (active) setLiveTotp(null);
+        if (active) {
+          remainingSec = 0;
+          setLiveTotp(null);
+        }
       } finally {
         fetching = false;
       }
@@ -142,13 +149,13 @@ export function ProfileDialog({
     void fetchOnce();
     const id = window.setInterval(() => {
       if (document.visibilityState === "hidden") return;
-      setLiveTotp((prev) => {
-        if (!prev || prev.secondsRemaining <= 1) {
-          void fetchOnce();
-          return prev;
-        }
-        return { ...prev, secondsRemaining: prev.secondsRemaining - 1 };
-      });
+      if (remainingSec <= 1) {
+        void fetchOnce();
+        return;
+      }
+      remainingSec -= 1;
+      const nextRem = remainingSec;
+      setLiveTotp((prev) => (prev ? { ...prev, secondsRemaining: nextRem } : prev));
     }, 1000);
     const onVis = () => {
       if (document.visibilityState === "visible") void fetchOnce();
@@ -248,6 +255,8 @@ export function ProfileDialog({
       setPassword("");
       setTotpSecret("");
       setClientCertPassword("");
+      setCliInput("");
+      setImportNotice(null);
       setLiveTotp(null);
       setCertInspection(null);
       setFetchingPin(false);
@@ -260,7 +269,7 @@ export function ProfileDialog({
 
   const applyScannedTotpQr = (rawText: string): boolean => {
     const trimmed = rawText.trim();
-    if (!trimmed.toLowerCase().startsWith("otpauth://")) {
+    if (!trimmed.toLowerCase().startsWith("otpauth://totp/")) {
       return false;
     }
     setTotpSecret(trimmed);
@@ -469,6 +478,7 @@ export function ProfileDialog({
     <dialog
       ref={dialogRef}
       className="app-dialog"
+      aria-labelledby="profile-dialog-title"
       onCancel={(e) => {
         e.preventDefault();
         onClose();
@@ -476,7 +486,9 @@ export function ProfileDialog({
     >
       <form onSubmit={handleSubmit} noValidate>
         <div className="dialog-header">
-          <h2 className="dialog-title">{editing ? t.editTitle : t.createTitle}</h2>
+          <h2 id="profile-dialog-title" className="dialog-title">
+            {editing ? t.editTitle : t.createTitle}
+          </h2>
           <button
             type="button"
             className="btn btn-ghost btn-icon"
@@ -862,17 +874,9 @@ export function ProfileDialog({
                       onClick={async () => {
                         const codeVal = liveTotp.code;
                         try {
-                          await navigator.clipboard.writeText(codeVal);
+                          await vpnApi.copySecretToClipboard(codeVal, 45);
                           setTotpCopied(true);
                           window.setTimeout(() => setTotpCopied(false), 1600);
-                          window.setTimeout(() => {
-                            void navigator.clipboard
-                              ?.readText?.()
-                              .then((cur) => {
-                                if (cur === codeVal) return navigator.clipboard.writeText("");
-                              })
-                              .catch(() => {});
-                          }, 45_000);
                         } catch {
                           // ignore clipboard failure
                         }

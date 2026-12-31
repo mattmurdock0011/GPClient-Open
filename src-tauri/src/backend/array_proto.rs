@@ -18,6 +18,9 @@ pub const ARRAY_FLAG_DISCONNECT: u16 = 0x0003;
 static ARRAY_COOKIE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)\b(?:AN_global_var_cookie|an_session|AN_SESSION)=([^;\s]+)"#).unwrap()
 });
+static FORM_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)<form\b[^>]*>.*?</form>"#).unwrap()
+});
 static FORM_ACTION_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?is)<form[^>]+action\s*=\s*["']([^"']+)["']"#).unwrap()
 });
@@ -96,6 +99,25 @@ pub fn extract_array_session_cookie(set_cookies: &[String], body: &str) -> Optio
     None
 }
 
+fn decode_html_entities(raw: &str) -> String {
+    raw.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+fn is_cancel_submit(name: &str, value: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    let v = value.to_ascii_lowercase();
+    n.contains("cancel")
+        || n.contains("reset")
+        || n.contains("back")
+        || v.contains("cancel")
+        || v.contains("reset")
+}
+
 fn parse_tag_attrs(tag: &str) -> Vec<(String, String)> {
     ATTR_RE
         .captures_iter(tag)
@@ -105,7 +127,7 @@ fn parse_tag_attrs(tag: &str) -> Vec<(String, String)> {
                 .get(2)
                 .or_else(|| c.get(3))
                 .or_else(|| c.get(4))
-                .map(|m| m.as_str().to_string())
+                .map(|m| decode_html_entities(m.as_str()))
                 .unwrap_or_default();
             Some((k, v))
         })
@@ -134,27 +156,49 @@ pub fn parse_array_login_response(
         return ArrayLoginOutcome::Authenticated { session_cookie };
     }
 
+    if let Some(cap) = ERR_RE.captures(body)
+        && let Some(msg) = cap.get(1)
+    {
+        let clean = msg.as_str().trim();
+        if !clean.is_empty() {
+            return ArrayLoginOutcome::Error(format!("Array VPN login failed: {clean}"));
+        }
+    }
+
+    let form_scope = FORM_BLOCK_RE
+        .find_iter(body)
+        .map(|m| m.as_str())
+        .find(|f| {
+            let fl = f.to_ascii_lowercase();
+            fl.contains("pwd2")
+                || fl.contains("passcode")
+                || fl.contains("otp")
+                || fl.contains("challenge")
+                || fl.contains("sms")
+        })
+        .or_else(|| FORM_BLOCK_RE.find(body).map(|m| m.as_str()));
+
     let lower = body.to_ascii_lowercase();
     let looks_like_2fa = lower.contains("passcode")
         || lower.contains("otp")
-        || lower.contains("token")
+        || lower.contains("token code")
         || lower.contains("sms")
         || lower.contains("challenge")
         || lower.contains("pwd2")
         || lower.contains("verification code");
 
-    if looks_like_2fa {
+    if looks_like_2fa && let Some(scope) = form_scope {
         let form_action = FORM_ACTION_RE
-            .captures(body)
+            .captures(scope)
             .and_then(|c| c.get(1))
-            .map(|m| m.as_str().trim().to_string())
+            .map(|m| decode_html_entities(m.as_str().trim()))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "/prx/000/http/localhost/login".to_string());
 
         let mut hidden_fields = Vec::new();
         let mut code_field = String::new();
 
-        for m in INPUT_TAG_RE.find_iter(body) {
+        for m in INPUT_TAG_RE.find_iter(scope) {
             let attrs = parse_tag_attrs(m.as_str());
             let itype = attrs
                 .iter()
@@ -171,10 +215,10 @@ pub fn parse_array_login_response(
                 .find(|(k, _)| k == "value")
                 .map(|(_, v)| v.clone())
                 .unwrap_or_default();
-            if name.is_empty() {
+            if name.is_empty() || itype == "reset" || itype == "button" {
                 continue;
             }
-            if itype == "hidden" || itype == "submit" {
+            if itype == "hidden" || (itype == "submit" && !is_cancel_submit(&name, &value)) {
                 hidden_fields.push((name, value));
             } else if (itype == "password" || itype == "text" || itype == "tel" || itype == "number")
                 && code_field.is_empty()
@@ -183,24 +227,18 @@ pub fn parse_array_login_response(
             }
         }
 
-        if code_field.is_empty() {
-            code_field = "pwd2".to_string();
-        }
-        return ArrayLoginOutcome::Challenge {
-            prompt: "Enter your Array Networks verification code".to_string(),
-            form_action,
-            code_field,
-            hidden_fields,
-        };
-    }
-
-    if let Some(cap) = ERR_RE.captures(body)
-        && let Some(msg) = cap.get(1) {
-            let clean = msg.as_str().trim();
-            if !clean.is_empty() {
-                return ArrayLoginOutcome::Error(format!("Array VPN login failed: {clean}"));
+        if !code_field.is_empty() || scope.to_ascii_lowercase().contains("pwd2") {
+            if code_field.is_empty() {
+                code_field = "pwd2".to_string();
             }
+            return ArrayLoginOutcome::Challenge {
+                prompt: "Enter your Array Networks verification code".to_string(),
+                form_action,
+                code_field,
+                hidden_fields,
+            };
         }
+    }
 
     ArrayLoginOutcome::Error(
         "Array VPN login did not return a session cookie (verify username, password, or method)."

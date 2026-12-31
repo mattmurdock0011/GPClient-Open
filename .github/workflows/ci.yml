@@ -112,3 +112,57 @@ jobs:
           export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$BIN/armv7a-linux-androideabi26-clang"
           cargo clippy --target aarch64-linux-android --lib -- -D warnings
           cargo clippy --target armv7-linux-androideabi --lib -- -D warnings
+
+  android-kotlin:
+    name: Android Kotlin & Manifest Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Ensure Android SDK 36 and NDK 27
+        run: |
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" \
+            "build-tools;36.1.0" \
+            "ndk;27.0.12077973"
+          echo "NDK_HOME=$SDK/ndk/27.0.12077973" >> "$GITHUB_ENV"
+
+      - name: Install dependencies & sync Android project
+        run: |
+          npm ci
+          npm run build
+          npx tauri android init --ci
+          node scripts/sync-android-project.mjs
+
+      - name: Compile Android Kotlin & verify merged manifest (direct + Play Store)
+        working-directory: src-tauri/gen/android
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :app:compileUniversalReleaseKotlin :app:processUniversalReleaseMainManifest --console=plain
+          cd ../../..
+          node scripts/sync-android-project.mjs --play-store
+          cd src-tauri/gen/android
+          ./gradlew :app:compileUniversalReleaseKotlin :app:processUniversalReleaseMainManifest --console=plain
+          if grep -q "REQUEST_INSTALL_PACKAGES" app/build/intermediates/merged_manifests/universalRelease/processUniversalReleaseMainManifest/AndroidManifest.xml; then
+            echo "Play Store manifest unexpectedly contains REQUEST_INSTALL_PACKAGES" >&2
+            exit 1
+          fi

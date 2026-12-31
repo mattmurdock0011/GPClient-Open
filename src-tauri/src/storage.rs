@@ -34,9 +34,15 @@ impl StorageManager {
 
     pub fn new_with_dir(config_dir: PathBuf) -> Self {
         let logs_dir = config_dir.join("logs");
-        let _ = fs::create_dir_all(&logs_dir);
-        harden_dir_permissions(&config_dir);
-        harden_dir_permissions(&logs_dir);
+        #[cfg(windows)]
+        let safe_to_create = !crate::models::has_reparse_point_in_existing_ancestors(&logs_dir);
+        #[cfg(not(windows))]
+        let safe_to_create = true;
+        if safe_to_create {
+            let _ = fs::create_dir_all(&logs_dir);
+            harden_dir_permissions(&config_dir);
+            harden_dir_permissions(&logs_dir);
+        }
         Self {
             config_dir,
             io_lock: Mutex::new(()),
@@ -1073,23 +1079,55 @@ impl StorageManager {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         if let Ok(mut file) = opts.open(&log_path) {
-            harden_file_permissions(&log_path);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+            }
             let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
             let _ = writeln!(file, "[{ts}] [{level}] {clean}");
         }
     }
 }
 
-fn atomic_write_private(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_write_private(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
     #[cfg(windows)]
     if crate::models::has_reparse_point_in_existing_ancestors(path) {
         return Err(format!(
             "Refusing to write through a symlink/junction path: {}",
             path.display()
         ));
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(sm) = fs::symlink_metadata(path)
+            && sm.file_type().is_symlink()
+        {
+            return Err(format!(
+                "Refusing to overwrite symlink storage file: {}",
+                path.display()
+            ));
+        }
+        let mut cur = path.parent();
+        while let Some(dir) = cur {
+            if let Ok(dm) = fs::symlink_metadata(dir)
+                && dm.file_type().is_symlink()
+            {
+                // Allow standard OS symlinks owned by root (e.g. /var -> private/var on macOS),
+                // but block user-owned symlink redirections inside home/config dirs.
+                use std::os::unix::fs::MetadataExt;
+                if dm.uid() != 0 {
+                    return Err(format!(
+                        "Refusing to write through non-root symlink directory: {}",
+                        dir.display()
+                    ));
+                }
+            }
+            cur = dir.parent();
+        }
     }
     let parent = path
         .parent()
@@ -1106,10 +1144,14 @@ fn atomic_write_private(path: &std::path::Path, data: &[u8]) -> Result<(), Strin
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         let mut file = opts.open(&tmp_path)?;
-        harden_file_permissions(&tmp_path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
         file.write_all(data)?;
         file.sync_all()?;
         Ok(())

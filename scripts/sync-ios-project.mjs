@@ -43,9 +43,8 @@ const tauriConfPath = path.join(root, "src-tauri", "tauri.conf.json");
 const plistDest = path.join(extDest, "Info.plist");
 if (fs.existsSync(tauriConfPath) && fs.existsSync(plistDest)) {
   const conf = JSON.parse(fs.readFileSync(tauriConfPath, "utf8"));
-  const ver = String(conf.version || "1.9.12");
-  const parts = ver.split(".").map((n) => Number.parseInt(n, 10) || 0);
-  const buildCode = String((parts[0] || 0) * 10000 + (parts[1] || 0) * 100 + (parts[2] || 0));
+  const ver = String(conf.version || "1.9.13");
+  const buildVer = String(conf.bundle?.iOS?.bundleVersion || ver);
   let plist = fs.readFileSync(plistDest, "utf8");
   plist = plist.replace(
     /(<key>CFBundleShortVersionString<\/key>\s*<string>)[^<]+(<\/string>)/,
@@ -53,7 +52,7 @@ if (fs.existsSync(tauriConfPath) && fs.existsSync(plistDest)) {
   );
   plist = plist.replace(
     /(<key>CFBundleVersion<\/key>\s*<string>)[^<]+(<\/string>)/,
-    `$1${buildCode}$2`
+    `$1${buildVer}$2`
   );
   fs.writeFileSync(plistDest, plist, "utf8");
 }

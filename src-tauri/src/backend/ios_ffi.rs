@@ -152,17 +152,12 @@ mod ios_runtime {
     }
 
     fn strip_proxy_credentials(raw: &str) -> String {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return String::new();
-        }
-        let Ok(mut parsed) = tauri::Url::parse(trimmed) else {
-            // Fail closed: never persist malformed proxy strings that could still embed credentials.
+        let Ok(Some(valid)) = crate::backend::gp_auth::validate_proxy_url(raw) else {
             return String::new();
         };
-        if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h") {
+        let Ok(mut parsed) = tauri::Url::parse(&valid) else {
             return String::new();
-        }
+        };
         let _ = parsed.set_username("");
         let _ = parsed.set_password(None);
         parsed.to_string().trim_end_matches('/').to_string()
@@ -188,8 +183,8 @@ mod ios_runtime {
         }
 
         pub fn set_callbacks(&self, on_state: StateCallback, on_log: LogCallback) {
-            *self.on_state.lock().unwrap() = Some(on_state);
-            *self.on_log.lock().unwrap() = Some(on_log);
+            *self.on_state.lock().unwrap_or_else(|e| e.into_inner()) = Some(on_state);
+            *self.on_log.lock().unwrap_or_else(|e| e.into_inner()) = Some(on_log);
         }
 
         pub fn set_gateway_cache_callback(&self, _cb: GatewayCacheCallback) {}
@@ -197,11 +192,11 @@ mod ios_runtime {
         pub fn set_session_callback(&self, _cb: SessionRecordedCallback) {}
 
         pub fn get_logs(&self) -> Vec<LogEntry> {
-            self.logs.lock().unwrap().clone()
+            self.logs.lock().unwrap_or_else(|e| e.into_inner()).clone()
         }
 
         pub fn clear_logs(&self) {
-            self.logs.lock().unwrap().clear();
+            self.logs.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
 
         fn emit_log(&self, level: &str, message: String) {
@@ -212,7 +207,7 @@ mod ios_runtime {
                 message: scrubbed.clone(),
             };
             {
-                let mut logs = self.logs.lock().unwrap();
+                let mut logs = self.logs.lock().unwrap_or_else(|e| e.into_inner());
                 logs.push(entry.clone());
                 if logs.len() > 600 {
                     let drain_count = logs.len() - 500;
@@ -220,14 +215,14 @@ mod ios_runtime {
                 }
             }
             self.storage.append_log_line(level, &scrubbed);
-            let cb = self.on_log.lock().unwrap().clone();
+            let cb = self.on_log.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some(cb) = cb {
                 cb(entry);
             }
         }
 
         fn emit_state(&self, snap: VpnStatusSnapshot) {
-            let cb = self.on_state.lock().unwrap().clone();
+            let cb = self.on_state.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some(cb) = cb {
                 cb(snap);
             }
@@ -240,7 +235,7 @@ mod ios_runtime {
         }
 
         fn status(&self) -> VpnStatusSnapshot {
-            self.status.lock().unwrap().clone()
+            self.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
         }
 
         fn connect(
@@ -283,7 +278,7 @@ mod ios_runtime {
                 return Err(format!("iOS Network Extension failed to start (code {rc})."));
             }
             let snap = {
-                let mut st = self.status.lock().unwrap();
+                let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
                 st.state = VpnState::Connecting;
                 st.active_profile_id = Some(profile.id.clone());
                 st.active_server = profile.server.clone();
@@ -296,7 +291,11 @@ mod ios_runtime {
         }
 
         fn submit_sms(&self, code: &str) -> Result<(), String> {
-            let c_code = CString::new(code.trim()).map_err(|_| "Invalid OTP code".to_string())?;
+            let trimmed = code.trim();
+            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                return Err("Invalid OTP code.".to_string());
+            }
+            let c_code = CString::new(trimmed).map_err(|_| "Invalid OTP code.".to_string())?;
             let rc = unsafe { gpclient_swift_submit_otp(c_code.as_ptr()) };
             let mut raw_code = c_code.into_bytes_with_nul();
             zeroize::Zeroize::zeroize(&mut raw_code);
@@ -307,21 +306,21 @@ mod ios_runtime {
         }
 
         fn submit_saml(&self, _prelogin_cookie: &str, _username: Option<&str>) -> Result<(), String> {
-            Ok(())
+            Err("Interactive SAML sign-in is not yet implemented on iOS.".to_string())
         }
 
         fn select_gateway(&self, _gateway_name: &str) -> Result<(), String> {
-            Ok(())
+            Err("Interactive gateway selection is not yet implemented on iOS.".to_string())
         }
 
         fn respond_cert(&self, _accept: bool) -> Result<(), String> {
-            Ok(())
+            Err("Interactive certificate approval is not yet implemented on iOS; pin the certificate SHA-256 instead.".to_string())
         }
 
         fn disconnect(&self) -> Result<(), String> {
             let rc = unsafe { gpclient_swift_stop_tunnel() };
             let snap = {
-                let mut st = self.status.lock().unwrap();
+                let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
                 *st = VpnStatusSnapshot {
                     state: VpnState::Disconnected,
                     message: "Disconnected.".to_string(),
@@ -370,14 +369,22 @@ mod ios_runtime {
             }
             match serde_json::from_str::<IosTunnelStartRequest>(raw) {
                 Ok(req)
-                    if crate::models::is_safe_server_endpoint(&req.server)
+                    if StorageManager::is_valid_profile_id(&req.profile_id)
+                        && crate::models::is_safe_server_endpoint(&req.server)
                         && matches!(
                             req.protocol.as_str(),
                             "gp" | "anyconnect" | "fortinet" | "pulse" | "nc" | "f5" | "array"
                         )
                         && req.mtu.is_none_or(|m| (576..=1500).contains(&m))
+                        && req.custom_include_routes.len() <= 512
+                        && req.custom_exclude_routes.len() <= 512
+                        && req.custom_dns.len() <= 8
                         && (req.proxy_url.trim().is_empty()
-                            || crate::backend::gp_auth::validate_proxy_url(&req.proxy_url).is_ok()) =>
+                            || crate::backend::gp_auth::validate_proxy_url(&req.proxy_url)
+                                .ok()
+                                .flatten()
+                                .and_then(|u| tauri::Url::parse(&u).ok())
+                                .is_some_and(|p| p.username().is_empty() && p.password().is_none())) =>
                 {
                     0
                 }

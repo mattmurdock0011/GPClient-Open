@@ -110,18 +110,32 @@ export function App() {
 
   const latestStoreRef = useRef<PersistedStore | null>(null);
   const latestSettingsRef = useRef<AppSettings | null>(null);
+  const settingsQueueRef = useRef<Promise<void>>(Promise.resolve());
   const latestStatusRef = useRef<VpnStatusSnapshot>(status);
   const appLockedRef = useRef<boolean>(appLocked);
   const bioAuthInFlightRef = useRef<boolean>(false);
+  const updateDownloadInFlightRef = useRef<boolean>(false);
+  const updateDownloadGenRef = useRef<number>(0);
   const refreshInFlightRef = useRef<boolean>(false);
   const otherModalOpenRef = useRef<boolean>(false);
   latestStoreRef.current = store;
-  if (store?.settings) latestSettingsRef.current = store.settings;
   latestStatusRef.current = status;
   appLockedRef.current = appLocked;
   otherModalOpenRef.current = Boolean(
     profileDialogOpen || qrShareProfile || qrImportOpen || backupDialogOpen || logsDialogOpen
   );
+
+  const withBiometricGuard = async <T,>(fn: () => Promise<T>): Promise<T> => {
+    if (bioAuthInFlightRef.current) {
+      throw new Error("Biometric prompt already active.");
+    }
+    bioAuthInFlightRef.current = true;
+    try {
+      return await fn();
+    } finally {
+      bioAuthInFlightRef.current = false;
+    }
+  };
 
   const closeTransientDialogs = () => {
     setProfileDialogOpen(false);
@@ -139,6 +153,20 @@ export function App() {
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
+  // Redirect mobile-only #/settings index to #/settings/general on desktop viewports
+  useEffect(() => {
+    if (route !== "settings") return;
+    const mq = window.matchMedia("(min-width: 721px)");
+    const maybeRedirect = () => {
+      if (mq.matches && window.location.hash.replace(/^#\/?/, "") === "settings") {
+        window.location.hash = "#/settings/general";
+      }
+    };
+    maybeRedirect();
+    mq.addEventListener("change", maybeRedirect);
+    return () => mq.removeEventListener("change", maybeRedirect);
+  }, [route]);
+
   // Global keyboard shortcut: Ctrl/Cmd + K opens Command Palette (blocked while locked or another dialog is open)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -153,17 +181,85 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  // Load initial state and subscribe to Tauri/Backend events
+  // Subscribe to backend events first, then hydrate initial state so no early events are missed
   useEffect(() => {
     let active = true;
     let unsub: (() => void) | undefined;
 
     (async () => {
       try {
-        const [initialStore, initialStatus, info] = await vpnApi.getInitialState();
-        const existingLogs = await vpnApi.getLogs();
-        const bioAvail = await vpnApi.checkBiometricAvailable().catch(() => false);
+        const subCleanup = await vpnApi.subscribeEvents(
+          (nextStatus) => {
+            if (!active) return;
+            setStatus(nextStatus);
+            if (nextStatus.state !== "waiting_for_sms") {
+              setReceivedSmsOtp(null);
+            }
+            if (
+              nextStatus.state === "waiting_for_sms" ||
+              nextStatus.state === "waiting_for_cert_approval" ||
+              nextStatus.state === "waiting_for_gateway_selection" ||
+              nextStatus.state === "waiting_for_saml"
+            ) {
+              window.location.hash = "#/connect";
+            }
+          },
+          (entry) => {
+            if (!active) return;
+            setLogs((prev) => [...prev.slice(-499), entry]);
+          },
+          (nextStore) => {
+            if (!active) return;
+            latestSettingsRef.current = nextStore.settings;
+            setStore(nextStore);
+          },
+          (code) => {
+            if (!active) return;
+            setReceivedSmsOtp((prev) => ({ code, seq: (prev?.seq ?? 0) + 1 }));
+          },
+          () => {
+            if (!active || appLockedRef.current) return;
+            const st = latestStoreRef.current;
+            const cur = latestStatusRef.current;
+            if (!st || cur.state !== "disconnected") return;
+            const target =
+              st.profiles.find((p) => p.id === st.activeProfileId) ?? st.profiles[0];
+            if (target && (target.hasSavedPassword || target.protocol === "gp")) {
+              window.location.hash = "#/connect";
+              void vpnApi.connectVpn(target.id).catch(() => {});
+            }
+          },
+          (prog) => {
+            if (!active) return;
+            if (!updateDownloadInFlightRef.current && prog.stage !== "permission_required" && prog.stage !== "done") {
+              return;
+            }
+            setUpdateProgress(prog);
+          },
+          (uri) => {
+            if (!active) return;
+            const cleaned = uri.trim();
+            if (cleaned) {
+              setPendingImportUri(cleaned);
+              if (!appLockedRef.current) {
+                setQrImportOpen(true);
+              }
+            }
+          }
+        );
+        if (!active) {
+          subCleanup();
+          return;
+        }
+        unsub = subCleanup;
+
+        const [[initialStore, initialStatus, info], existingLogs, bioAvail] = await Promise.all([
+          vpnApi.getInitialState(),
+          vpnApi.getLogs(),
+          vpnApi.checkBiometricAvailable().catch(() => false),
+        ]);
         if (!active) return;
+        latestSettingsRef.current = initialStore.settings;
         setStore(initialStore);
         setStatus(initialStatus);
         setEnvInfo(info);
@@ -196,61 +292,6 @@ export function App() {
               // Silent during offline startup
             });
         }
-
-        const subCleanup = await vpnApi.subscribeEvents(
-          (nextStatus) => {
-            setStatus(nextStatus);
-            if (nextStatus.state !== "waiting_for_sms") {
-              setReceivedSmsOtp(null);
-            }
-            if (
-              nextStatus.state === "waiting_for_sms" ||
-              nextStatus.state === "waiting_for_cert_approval" ||
-              nextStatus.state === "waiting_for_gateway_selection" ||
-              nextStatus.state === "waiting_for_saml"
-            ) {
-              window.location.hash = "#/connect";
-            }
-          },
-          (entry) => {
-            setLogs((prev) => [...prev.slice(-499), entry]);
-          },
-          (nextStore) => {
-            setStore(nextStore);
-          },
-          (code) => {
-            setReceivedSmsOtp((prev) => ({ code, seq: (prev?.seq ?? 0) + 1 }));
-          },
-          () => {
-            if (appLockedRef.current) return;
-            const st = latestStoreRef.current;
-            const cur = latestStatusRef.current;
-            if (!st || cur.state !== "disconnected") return;
-            const target =
-              st.profiles.find((p) => p.id === st.activeProfileId) ?? st.profiles[0];
-            if (target && (target.hasSavedPassword || target.protocol === "gp")) {
-              window.location.hash = "#/connect";
-              void vpnApi.connectVpn(target.id).catch(() => {});
-            }
-          },
-          (prog) => {
-            setUpdateProgress(prog);
-          },
-          (uri) => {
-            const cleaned = uri.trim();
-            if (cleaned) {
-              setPendingImportUri(cleaned);
-              if (!appLockedRef.current) {
-                setQrImportOpen(true);
-              }
-            }
-          }
-        );
-        if (!active) {
-          subCleanup();
-          return;
-        }
-        unsub = subCleanup;
       } catch (err) {
         if (active) setLoadError(String(err));
       }
@@ -262,36 +303,63 @@ export function App() {
     };
   }, []);
 
-  // Re-lock app on resume from background when biometric lock is enabled (grace window avoids OS prompt loops)
+  // Lock proactively after 15s in background & on resume when biometric lock is enabled
   useEffect(() => {
     if (!biometricAvailable || !store?.settings.biometricLock) return;
+    let active = true;
     let hiddenAt: number | null = null;
+    let bgLockTimer: number | null = null;
+
+    const triggerLockNow = (promptUser: boolean) => {
+      if (!active) return;
+      closeTransientDialogs();
+      setReceivedSmsOtp(null);
+      void vpnApi.clearSecretClipboard();
+      setAppLocked(true);
+      if (promptUser && !bioAuthInFlightRef.current) {
+        const lang = latestStoreRef.current?.settings.language ?? "en";
+        const d = getDictionary(lang);
+        bioAuthInFlightRef.current = true;
+        void vpnApi
+          .authenticateBiometric(d.connect.biometricLockedTitle, d.connect.biometricLockedDesc)
+          .then((ok) => {
+            if (active && ok) setAppLocked(false);
+          })
+          .catch(() => {})
+          .finally(() => {
+            bioAuthInFlightRef.current = false;
+          });
+      }
+    };
+
     const onVisibility = () => {
       if (document.visibilityState === "hidden") {
         hiddenAt = Date.now();
-      } else if (document.visibilityState === "visible" && hiddenAt !== null) {
-        const awayMs = Date.now() - hiddenAt;
+        if (bgLockTimer !== null) window.clearTimeout(bgLockTimer);
+        bgLockTimer = window.setTimeout(() => {
+          bgLockTimer = null;
+          if (document.visibilityState === "hidden" && !bioAuthInFlightRef.current) {
+            triggerLockNow(false);
+          }
+        }, 15_000);
+      } else if (document.visibilityState === "visible") {
+        if (bgLockTimer !== null) {
+          window.clearTimeout(bgLockTimer);
+          bgLockTimer = null;
+        }
+        const awayMs = hiddenAt !== null ? Date.now() - hiddenAt : 0;
         hiddenAt = null;
-        if (awayMs >= 15_000 && !bioAuthInFlightRef.current) {
-          const lang = latestStoreRef.current?.settings.language ?? "en";
-          const d = getDictionary(lang);
-          closeTransientDialogs();
-          setAppLocked(true);
-          bioAuthInFlightRef.current = true;
-          void vpnApi
-            .authenticateBiometric(d.connect.biometricLockedTitle, d.connect.biometricLockedDesc)
-            .then((ok) => {
-              if (ok) setAppLocked(false);
-            })
-            .catch(() => {})
-            .finally(() => {
-              bioAuthInFlightRef.current = false;
-            });
+        if ((awayMs >= 15_000 || appLockedRef.current) && !bioAuthInFlightRef.current) {
+          triggerLockNow(true);
         }
       }
     };
     document.addEventListener("visibilitychange", onVisibility);
-    return () => document.removeEventListener("visibilitychange", onVisibility);
+    return () => {
+      active = false;
+      if (bgLockTimer !== null) window.clearTimeout(bgLockTimer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [biometricAvailable, store?.settings.biometricLock]);
 
   // Open any deep-link import URI queued while biometric lock was active
@@ -394,48 +462,48 @@ export function App() {
   const handleClearPassword = async (id: string) => {
     const updated = await vpnApi.clearProfilePassword(id);
     setStore(updated);
-    if (editingProfile?.id === id) {
-      setEditingProfile({ ...editingProfile, hasSavedPassword: false });
-    }
+    setEditingProfile((prev) => (prev?.id === id ? { ...prev, hasSavedPassword: false } : prev));
   };
 
   const handleClearTotp = async (id: string) => {
     const updated = await vpnApi.clearProfileTotp(id);
     setStore(updated);
-    if (editingProfile?.id === id) {
-      setEditingProfile({ ...editingProfile, hasTotpSecret: false });
-    }
+    setEditingProfile((prev) => (prev?.id === id ? { ...prev, hasTotpSecret: false } : prev));
   };
 
   const handleClearCertPassword = async (id: string) => {
     const updated = await vpnApi.clearProfileCertPassword(id);
     setStore(updated);
-    if (editingProfile?.id === id) {
-      setEditingProfile({ ...editingProfile, hasClientCertPassword: false });
-    }
+    setEditingProfile((prev) =>
+      prev?.id === id ? { ...prev, hasClientCertPassword: false } : prev
+    );
   };
 
   const handleClearGatewayCache = async (id: string) => {
     const updated = await vpnApi.clearProfileGatewayCache(id);
     setStore(updated);
-    if (editingProfile?.id === id) {
-      setEditingProfile({ ...editingProfile, cachedGateways: [], preferredGateway: null });
-    }
+    setEditingProfile((prev) =>
+      prev?.id === id ? { ...prev, cachedGateways: [], preferredGateway: null } : prev
+    );
   };
 
-  const handleUpdateSettings = async (partial: Partial<AppSettings>) => {
-    const base = latestSettingsRef.current ?? latestStoreRef.current?.settings;
-    if (!base) return;
-    const merged: AppSettings = { ...base, ...partial };
-    latestSettingsRef.current = merged;
-    try {
-      const saved = await vpnApi.updateSettings(merged);
-      latestSettingsRef.current = saved;
-      setStore((prev) => (prev ? { ...prev, settings: saved } : prev));
-    } catch (err) {
-      latestSettingsRef.current = base;
-      throw err;
-    }
+  const handleUpdateSettings = (partial: Partial<AppSettings>): Promise<void> => {
+    const run = settingsQueueRef.current.then(async () => {
+      const base = latestSettingsRef.current ?? latestStoreRef.current?.settings;
+      if (!base) return;
+      const merged: AppSettings = { ...base, ...partial };
+      latestSettingsRef.current = merged;
+      try {
+        const saved = await vpnApi.updateSettings(merged);
+        latestSettingsRef.current = saved;
+        setStore((prev) => (prev ? { ...prev, settings: saved } : prev));
+      } catch (err) {
+        latestSettingsRef.current = base;
+        throw err;
+      }
+    });
+    settingsQueueRef.current = run.catch(() => {});
+    return run;
   };
 
   const handleResetSettings = async () => {
@@ -500,12 +568,14 @@ export function App() {
         }
         await new Promise((r) => window.setTimeout(r, 150));
       }
+      throw new Error("Timed out waiting for previous VPN session to disconnect.");
     } finally {
       refreshInFlightRef.current = false;
     }
   };
 
   const handleCheckUpdates = async () => {
+    if (updateDownloadInFlightRef.current) return;
     setCheckingUpdate(true);
     setUpdateError(null);
     setUpdateProgress(null);
@@ -520,18 +590,38 @@ export function App() {
   };
 
   const handleDownloadUpdate = async () => {
+    if (updateDownloadInFlightRef.current) return;
     if (!updateInfo?.assetDownloadUrl || !updateInfo?.assetName) return;
+    updateDownloadInFlightRef.current = true;
+    const gen = ++updateDownloadGenRef.current;
     setUpdateError(null);
-    setUpdateProgress({ downloadedBytes: 0, totalBytes: updateInfo.assetSizeBytes ?? 0, percent: 0, stage: "downloading" });
+    setUpdateProgress({
+      downloadedBytes: 0,
+      totalBytes: updateInfo.assetSizeBytes ?? 0,
+      percent: 0,
+      stage: "downloading",
+    });
     try {
-      await vpnApi.downloadAndLaunchUpdate(
+      const outcome = await vpnApi.downloadAndLaunchUpdate(
         updateInfo.assetDownloadUrl,
         updateInfo.assetName,
         updateInfo.assetSha256
       );
+      if (updateDownloadGenRef.current === gen && outcome === "permission_required") {
+        setUpdateProgress({
+          downloadedBytes: updateInfo.assetSizeBytes ?? 0,
+          totalBytes: updateInfo.assetSizeBytes ?? 0,
+          percent: 100,
+          stage: "permission_required",
+        });
+      }
     } catch (err) {
-      setUpdateError(String(err));
-      setUpdateProgress(null);
+      if (updateDownloadGenRef.current === gen) {
+        setUpdateError(String(err));
+        setUpdateProgress(null);
+      }
+    } finally {
+      updateDownloadInFlightRef.current = false;
     }
   };
 
@@ -650,7 +740,7 @@ export function App() {
       {
         id: "settings/about",
         label: dict.nav.about,
-        subtitle: `v${envInfo?.appVersion || "1.9.12"}`,
+        subtitle: `v${envInfo?.appVersion || "1.9.13"}`,
         icon: <IconInfo className="nav-icon" />,
       },
     ];
@@ -668,10 +758,13 @@ export function App() {
   const isSettingsSubroute = route.startsWith("settings/");
   const activeSettingsItem = navSettings.find((n) => n.id === route);
 
-  const formattedLogs =
-    logs.length === 0
-      ? dict.settings.diagnostics.logsEmpty
-      : logs.map((l) => `[${l.timestamp}] [${l.level}] ${l.message}`).join("\n");
+  const formattedLogs = useMemo(
+    () =>
+      logs.length === 0
+        ? dict.settings.diagnostics.logsEmpty
+        : logs.map((l) => `[${l.timestamp}] [${l.level}] ${l.message}`).join("\n"),
+    [logs, dict.settings.diagnostics.logsEmpty]
+  );
 
   const handleCopyLogs = async () => {
     try {
@@ -744,7 +837,7 @@ export function App() {
   return (
     <div className="app-shell">
       {/* Desktop Left-Rail Sidebar (> 720px) */}
-      <aside className="sidebar" aria-label="Navigation">
+      <aside className="sidebar" aria-label={dict.nav.navigationLabel}>
         <div className="sidebar-brand">
           <BrandMark size={26} />
           <div>
@@ -766,7 +859,7 @@ export function App() {
           <kbd className="cmd-kbd">{envInfo?.os === "macos" ? "⌘ K" : "Ctrl K"}</kbd>
         </button>
 
-        <nav className="sidebar-nav" aria-label="Main sections">
+        <nav className="sidebar-nav" aria-label={dict.nav.mainSectionsLabel}>
           <a
             href="#/connect"
             className={`nav-item ${route === "connect" ? "active" : ""}`}
@@ -896,6 +989,7 @@ export function App() {
           </div>
         ) : route === "settings" ? (
           <div className="content-container">
+            <h1 className="sr-only">{dict.nav.settings}</h1>
             <div className="setting-group mobile-settings-index">
               {navSettings.map((item) => (
                 <a key={item.id} href={`#/${item.id}`} className="mobile-settings-row">
@@ -923,6 +1017,8 @@ export function App() {
             biometricAvailable={biometricAvailable}
             setupHint={setupHint}
             dict={dict}
+            withBiometricGuard={withBiometricGuard}
+            onUpdateError={setUpdateError}
             onUpdateSettings={handleUpdateSettings}
             onResetSettings={handleResetSettings}
             onClearSessionHistory={handleClearSessionHistory}
@@ -938,7 +1034,7 @@ export function App() {
       </main>
 
       {/* Mobile Native Material 3 Bottom Navigation Bar (<= 720px) */}
-      <nav className="mobile-bottom-nav" aria-label="Mobile navigation">
+      <nav className="mobile-bottom-nav" aria-label={dict.nav.mobileNavigationLabel}>
         <a
           href="#/connect"
           className={`mobile-nav-tab ${route === "connect" ? "active" : ""}`}
@@ -1072,6 +1168,7 @@ export function App() {
         key={qrShareProfile?.id ?? "closed"}
         profile={qrShareProfile}
         biometricRequired={biometricAvailable && Boolean(store.settings.biometricLock)}
+        withBiometricGuard={withBiometricGuard}
         dict={dict}
         onClose={() => setQrShareProfile(null)}
       />
@@ -1090,7 +1187,9 @@ export function App() {
       <BackupDialog
         open={backupDialogOpen}
         profiles={store.profiles}
+        isMobile={envInfo?.os === "android" || envInfo?.os === "ios"}
         biometricRequired={biometricAvailable && Boolean(store.settings.biometricLock)}
+        withBiometricGuard={withBiometricGuard}
         dict={dict}
         onClose={() => setBackupDialogOpen(false)}
         onRestoreProfiles={handleRestoreProfiles}

@@ -201,7 +201,7 @@ export function AppSelect<T extends string>({
         role="combobox"
         aria-haspopup="listbox"
         aria-expanded={open}
-        aria-controls={listboxId}
+        aria-controls={open ? listboxId : undefined}
         aria-activedescendant={
           open && options[highlightedIdx] ? `${listboxId}-opt-${highlightedIdx}` : undefined
         }
@@ -225,6 +225,7 @@ export function AppSelect<T extends string>({
           ref={menuRef}
           id={listboxId}
           role="listbox"
+          aria-label={ariaLabel}
           className="app-select-menu"
           style={{
             left: geometry.left,

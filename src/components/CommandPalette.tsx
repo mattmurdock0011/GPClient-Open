@@ -54,6 +54,7 @@ export function CommandPalette({
 }: CommandPaletteProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
 
@@ -275,6 +276,12 @@ export function CommandPalette({
     }
   }, [activeIndex, filtered.length]);
 
+  useEffect(() => {
+    if (!open || !listRef.current) return;
+    const el = listRef.current.querySelector<HTMLElement>(`[data-cmd-idx="${activeIndex}"]`);
+    el?.scrollIntoView({ block: "nearest" });
+  }, [open, activeIndex]);
+
   const groupLabels: Record<CommandItem["group"], string> = {
     profiles: t.profilesGroup,
     actions: t.actionsGroup,
@@ -342,7 +349,13 @@ export function CommandPalette({
         </button>
       </div>
 
-      <div id="command-palette-list" role="listbox" className="cmd-palette-list">
+      <div
+        ref={listRef}
+        id="command-palette-list"
+        role="listbox"
+        aria-label={t.title}
+        className="cmd-palette-list"
+      >
         {filtered.length === 0 ? (
           <div className="cmd-palette-empty">{t.empty}</div>
         ) : (
@@ -359,7 +372,7 @@ export function CommandPalette({
                 )}
                 <button
                   id={`cmd-opt-${item.id}`}
-                  ref={isActive ? (el) => el?.scrollIntoView({ block: "nearest" }) : undefined}
+                  data-cmd-idx={idx}
                   type="button"
                   role="option"
                   tabIndex={-1}

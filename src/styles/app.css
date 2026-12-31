@@ -1834,6 +1834,24 @@ dialog.app-dialog.cmd-palette-dialog {
   width: 100%;
 }
 
+.backup-tabpanel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 /* Native Android / Mobile Layout (<= 720px) */
 @media (max-width: 720px) {
   *,
@@ -1867,7 +1885,10 @@ dialog.app-dialog.cmd-palette-dialog {
     justify-content: space-between;
     gap: 10px;
     min-height: 56px;
-    padding: calc(8px + env(safe-area-inset-top, 0px)) 14px 8px;
+    padding: calc(8px + env(safe-area-inset-top, 0px))
+      calc(14px + env(safe-area-inset-right, 0px))
+      8px
+      calc(14px + env(safe-area-inset-left, 0px));
     background-color: var(--bg-sidebar);
     border-bottom: 1px solid var(--border-subtle);
   }
@@ -1910,6 +1931,8 @@ dialog.app-dialog.cmd-palette-dialog {
     display: inline-flex;
     align-items: center;
     gap: 6px;
+    max-width: 52vw;
+    overflow: hidden;
     padding: 4px 10px;
     border-radius: var(--radius-pill);
     border: 1px solid var(--border-subtle);
@@ -1919,6 +1942,11 @@ dialog.app-dialog.cmd-palette-dialog {
     color: var(--text-secondary);
     white-space: nowrap;
     flex-shrink: 0;
+  }
+
+  .mobile-status-chip > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .mobile-status-chip.connected {
@@ -1935,7 +1963,10 @@ dialog.app-dialog.cmd-palette-dialog {
 
   /* Scrollable Main Viewport */
   .main-viewport {
-    padding: 16px 14px 20px;
+    padding: 16px
+      calc(14px + env(safe-area-inset-right, 0px))
+      20px
+      calc(14px + env(safe-area-inset-left, 0px));
     overflow-y: auto;
     -webkit-overflow-scrolling: touch;
   }
@@ -1950,7 +1981,10 @@ dialog.app-dialog.cmd-palette-dialog {
     grid-template-columns: repeat(3, 1fr);
     align-items: center;
     min-height: 66px;
-    padding: 6px 8px calc(8px + env(safe-area-inset-bottom, 0px));
+    padding: 6px
+      calc(8px + env(safe-area-inset-right, 0px))
+      calc(8px + env(safe-area-inset-bottom, 0px))
+      calc(8px + env(safe-area-inset-left, 0px));
     background-color: var(--bg-sidebar);
     border-top: 1px solid var(--border-subtle);
   }

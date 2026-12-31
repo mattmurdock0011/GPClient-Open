@@ -1,9 +1,18 @@
 #![cfg(desktop)]
 
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 use tauri::AppHandle;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
+use zeroize::Zeroizing;
+
+type SecretClipEntry = (u64, Zeroizing<String>);
+
+static SECRET_CLIP_GEN: AtomicU64 = AtomicU64::new(0);
+static SECRET_CLIP_STATE: LazyLock<Mutex<Option<SecretClipEntry>>> =
+    LazyLock::new(|| Mutex::new(None));
 
 /// Registers or removes GPClient Open from the current OS login startup items.
 /// Supports `"dont_start"`, `"start_minimized"`, and `"start_and_show"`.
@@ -249,6 +258,236 @@ pub fn copy_to_desktop_clipboard(text: &str) -> Result<(), String> {
             }
         }
         Err("No clipboard utility found (wl-copy, xclip, or xsel).".to_string())
+    }
+}
+
+#[cfg(windows)]
+fn write_windows_secret_clipboard(text: &str) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    };
+    const CF_UNICODETEXT: u32 = 13;
+
+    let wide: Vec<u16> = OsStr::new(text)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let byte_len = wide.len().saturating_mul(2);
+
+    unsafe {
+        let mut opened = false;
+        for _ in 0..5 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        if !opened {
+            return Err("Failed to open Windows clipboard.".to_string());
+        }
+        if EmptyClipboard() == 0 {
+            CloseClipboard();
+            return Err("Failed to clear Windows clipboard.".to_string());
+        }
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+        if hmem.is_null() {
+            CloseClipboard();
+            return Err("Failed to allocate clipboard memory.".to_string());
+        }
+        let ptr = GlobalLock(hmem) as *mut u16;
+        if ptr.is_null() {
+            GlobalFree(hmem);
+            CloseClipboard();
+            return Err("Failed to lock clipboard memory.".to_string());
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        GlobalUnlock(hmem);
+        if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+            GlobalFree(hmem);
+            CloseClipboard();
+            return Err("Failed to set Windows clipboard text.".to_string());
+        }
+
+        // Mark secret clipboard entry to be excluded from Windows Clipboard History & Cloud Sync.
+        for fmt_name in [
+            "ExcludeClipboardContentFromMonitorProcessing\0",
+            "CanIncludeInClipboardHistory\0",
+            "CanUploadToCloudClipboard\0",
+        ] {
+            let fmt_wide: Vec<u16> = fmt_name.encode_utf16().collect();
+            let fmt_id = RegisterClipboardFormatW(fmt_wide.as_ptr());
+            if fmt_id != 0 {
+                let fh = GlobalAlloc(GMEM_MOVEABLE, 4);
+                if !fh.is_null() {
+                    let fptr = GlobalLock(fh) as *mut u32;
+                    if !fptr.is_null() {
+                        *fptr = 0;
+                        GlobalUnlock(fh);
+                        if SetClipboardData(fmt_id, fh).is_null() {
+                            GlobalFree(fh);
+                        }
+                    } else {
+                        GlobalFree(fh);
+                    }
+                }
+            }
+        }
+        CloseClipboard();
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn clear_windows_clipboard_if_matches(expected: &str) {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+
+    unsafe {
+        let mut opened = false;
+        for _ in 0..5 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        if !opened {
+            return;
+        }
+        let mut matches = false;
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        if !handle.is_null() {
+            let ptr = GlobalLock(handle) as *const u16;
+            if !ptr.is_null() {
+                let mut len = 0usize;
+                while len < 65536 && *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                let current = Zeroizing::new(String::from_utf16_lossy(slice));
+                if current.as_str() == expected {
+                    matches = true;
+                }
+                GlobalUnlock(handle);
+            }
+        }
+        if matches {
+            let _ = EmptyClipboard();
+        }
+        CloseClipboard();
+    }
+}
+
+#[cfg(not(windows))]
+fn read_unix_desktop_clipboard() -> Option<Zeroizing<String>> {
+    use std::process::{Command, Stdio};
+
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("/usr/bin/pbpaste")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if out.status.success() {
+            return Some(Zeroizing::new(
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+            ));
+        }
+        None
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for (bin_name, args) in [
+            ("wl-paste", &["--no-newline"][..]),
+            ("xclip", &["-selection", "clipboard", "-o"][..]),
+            ("xsel", &["--clipboard", "--output"][..]),
+        ] {
+            let Some(bin) = resolve_trusted_linux_bin(bin_name) else {
+                continue;
+            };
+            if let Ok(out) = Command::new(bin)
+                .args(args)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                && out.status.success()
+            {
+                return Some(Zeroizing::new(
+                    String::from_utf8_lossy(&out.stdout).into_owned(),
+                ));
+            }
+        }
+        None
+    }
+}
+
+fn clear_desktop_clipboard_if_matches(expected: &str) {
+    #[cfg(windows)]
+    {
+        clear_windows_clipboard_if_matches(expected);
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(current) = read_unix_desktop_clipboard()
+            && current.as_str() == expected
+        {
+            let _ = copy_to_desktop_clipboard("");
+        }
+    }
+}
+
+/// Copies a sensitive secret (TOTP code, QR URI, etc.) to the desktop OS clipboard and schedules
+/// a reliable native background clear after `ttl_secs`, even if the WebView loses focus.
+pub fn copy_secret_to_desktop_clipboard(secret: String, ttl_secs: u64) -> Result<(), String> {
+    let secret = Zeroizing::new(secret);
+    #[cfg(windows)]
+    write_windows_secret_clipboard(&secret)?;
+    #[cfg(not(windows))]
+    copy_to_desktop_clipboard(&secret)?;
+
+    let gen_id = SECRET_CLIP_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    *SECRET_CLIP_STATE.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((gen_id, Zeroizing::new((*secret).clone())));
+
+    let wait_secs = ttl_secs.clamp(5, 300);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(wait_secs));
+        let to_clear = {
+            let mut guard = SECRET_CLIP_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.as_ref().is_some_and(|(g, _)| *g == gen_id) {
+                guard.take().map(|(_, s)| s)
+            } else {
+                None
+            }
+        };
+        if let Some(expected) = to_clear {
+            clear_desktop_clipboard_if_matches(&expected);
+        }
+    });
+    Ok(())
+}
+
+/// Immediately clears the desktop OS clipboard if it still holds the last copied secret.
+pub fn clear_desktop_secret_clipboard() {
+    let to_clear = {
+        let mut guard = SECRET_CLIP_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        SECRET_CLIP_GEN.fetch_add(1, Ordering::SeqCst);
+        guard.take().map(|(_, s)| s)
+    };
+    if let Some(expected) = to_clear {
+        clear_desktop_clipboard_if_matches(&expected);
     }
 }
 

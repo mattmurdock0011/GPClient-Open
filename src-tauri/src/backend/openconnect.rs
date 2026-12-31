@@ -33,6 +33,9 @@ static SAFE_TOKEN_REGEX: LazyLock<Regex> =
 
 #[cfg(windows)]
 static WINDOWS_NRPT_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+#[cfg(windows)]
+static ACTIVE_WINDOWS_NRPT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 std::thread_local! {
     static CURRENT_NATIVE_GEN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
@@ -87,6 +90,7 @@ struct SessionRuntime {
 
     status: VpnStatusSnapshot,
     line_buffer: String,
+    suppress_cookie_wrap: bool,
     recent_lines: Vec<String>,
     logs: Vec<LogEntry>,
 
@@ -182,28 +186,28 @@ impl OpenConnectDesktopBackend {
     }
 
     pub fn set_callbacks(&self, on_state: StateCallback, on_log: LogCallback) {
-        *self.on_state.lock().unwrap() = Some(on_state);
-        *self.on_log.lock().unwrap() = Some(on_log);
+        *self.on_state.lock().unwrap_or_else(|e| e.into_inner()) = Some(on_state);
+        *self.on_log.lock().unwrap_or_else(|e| e.into_inner()) = Some(on_log);
     }
 
     pub fn set_gateway_cache_callback(&self, cb: GatewayCacheCallback) {
-        *self.on_gateways_cached.lock().unwrap() = Some(cb);
+        *self.on_gateways_cached.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
     }
 
     pub fn set_hip_callback(&self, cb: HipSubmittedCallback) {
-        *self.on_hip_submitted.lock().unwrap() = Some(cb);
+        *self.on_hip_submitted.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
     }
 
     pub fn set_session_callback(&self, cb: SessionRecordedCallback) {
-        *self.on_session_recorded.lock().unwrap() = Some(cb);
+        *self.on_session_recorded.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
     }
 
     pub fn get_logs(&self) -> Vec<LogEntry> {
-        self.runtime.lock().unwrap().logs.clone()
+        self.runtime.lock().unwrap_or_else(|e| e.into_inner()).logs.clone()
     }
 
     pub fn clear_logs(&self) {
-        self.runtime.lock().unwrap().logs.clear();
+        self.runtime.lock().unwrap_or_else(|e| e.into_inner()).logs.clear();
     }
 
     #[cfg(test)]
@@ -503,14 +507,22 @@ impl OpenConnectDesktopBackend {
             dir
         };
         #[cfg(not(windows))]
-        let scripts_dir = self.storage.config_dir().join("scripts");
+        let scripts_dir = {
+            let is_root = unsafe { libc::geteuid() } == 0;
+            if is_root {
+                ensure_unix_root_scripts_dir()?
+            } else {
+                let dir = self.storage.config_dir().join("scripts");
+                std::fs::create_dir_all(&dir)
+                    .map_err(|e| format!("Failed to create scripts directory: {e}"))?;
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+                dir
+            }
+        };
+        #[cfg(windows)]
         std::fs::create_dir_all(&scripts_dir)
             .map_err(|e| format!("Failed to create scripts directory: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&scripts_dir, std::fs::Permissions::from_mode(0o700));
-        }
         // Remove any prior session's temporary wrapper script before creating a fresh unique file.
         if let Some(old_wrapper) = self
             .runtime
@@ -531,7 +543,7 @@ impl OpenConnectDesktopBackend {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o700);
+                opts.mode(0o700).custom_flags(libc::O_NOFOLLOW);
             }
             let mut f = opts.open(&dest)?;
             #[cfg(unix)]
@@ -589,7 +601,7 @@ impl OpenConnectDesktopBackend {
             message: scrubbed.clone(),
         };
         {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.logs.push(entry.clone());
             if rt.logs.len() > 600 {
                 let drain_count = rt.logs.len() - 500;
@@ -597,14 +609,14 @@ impl OpenConnectDesktopBackend {
             }
         }
         self.storage.append_log_line(level, &scrubbed);
-        let cb = self.on_log.lock().unwrap().clone();
+        let cb = self.on_log.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(cb) = cb {
             cb(entry);
         }
     }
 
     fn emit_state(&self, snapshot: VpnStatusSnapshot) {
-        let cb = self.on_state.lock().unwrap().clone();
+        let cb = self.on_state.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(cb) = cb {
             cb(snapshot);
         }
@@ -616,21 +628,21 @@ impl OpenConnectDesktopBackend {
         gateways: Vec<GatewayOption>,
         preferred_gateway: Option<String>,
     ) {
-        let cb = self.on_gateways_cached.lock().unwrap().clone();
+        let cb = self.on_gateways_cached.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(cb) = cb {
             cb(profile_id, gateways, preferred_gateway);
         }
     }
 
     fn emit_hip_submitted(&self, timestamp: String) {
-        let cb = self.on_hip_submitted.lock().unwrap().clone();
+        let cb = self.on_hip_submitted.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(cb) = cb {
             cb(timestamp);
         }
     }
 
     fn emit_session_recorded(&self, entry: SessionHistoryEntry) {
-        let cb = self.on_session_recorded.lock().unwrap().clone();
+        let cb = self.on_session_recorded.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(cb) = cb {
             cb(entry);
         }
@@ -638,7 +650,7 @@ impl OpenConnectDesktopBackend {
 
     fn maybe_submit_hip_report(self: &Arc<Self>, client_ip: &str) {
         let task_data = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if rt.hip_submitted {
                 None
             } else {
@@ -665,7 +677,7 @@ impl OpenConnectDesktopBackend {
             let backend = Arc::clone(self);
             let ip = client_ip.to_string();
             let (proxy_url, cert_pin) = {
-                let rt = self.runtime.lock().unwrap();
+                let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                 let p = rt
                     .active_settings
                     .as_ref()
@@ -725,7 +737,7 @@ impl OpenConnectDesktopBackend {
 
     fn persist_discovered_gateways_if_needed(&self) {
         let update_opt = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if rt.gateways_cache_saved {
                 None
             } else if !rt.using_cached_gateway && !rt.discovered_gateways.is_empty() {
@@ -790,6 +802,7 @@ impl OpenConnectDesktopBackend {
         using_cached_gateway: bool,
         original_portal_profile: Option<VpnProfile>,
         selected_gateway_name: Option<String>,
+        expected_gen: Option<u64>,
     ) -> Result<(), String> {
         let password = zeroize::Zeroizing::new(password);
         let oc_path = resolve_verified_openconnect_path(&settings.openconnect_path)?;
@@ -800,6 +813,13 @@ impl OpenConnectDesktopBackend {
             None => Vec::new(),
         };
 
+        if let Some(exp) = expected_gen {
+            let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if rt.session_generation != exp || rt.user_requested_disconnect {
+                return Ok(());
+            }
+        }
+
         let script_override = self.maybe_prepare_custom_vpnc_script(&oc_path, profile, settings)?;
         let args = OpenConnectDesktopBackend::build_cli_args_with_script(
             profile,
@@ -809,10 +829,17 @@ impl OpenConnectDesktopBackend {
 
         let session_gen = {
             let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            if !is_portal_fallback
-                && (rt.process.as_ref().is_some_and(|p| p.is_running())
-                    || (!rt.native_auth_active
-                        && matches!(
+            if let Some(exp) = expected_gen {
+                if rt.session_generation != exp || rt.user_requested_disconnect {
+                    return Ok(());
+                }
+                if rt.process.as_ref().is_some_and(|p| p.is_running()) {
+                    return Err("A VPN connection is already active.".to_string());
+                }
+            } else if rt.process.as_ref().is_some_and(|p| p.is_running())
+                || (!is_portal_fallback
+                    && (rt.native_auth_active
+                        || matches!(
                             rt.status.state,
                             VpnState::Connecting
                                 | VpnState::Disconnecting
@@ -826,7 +853,12 @@ impl OpenConnectDesktopBackend {
                 return Err("A VPN connection is already active.".to_string());
             }
 
+            rt.native_auth_active = false;
+            rt.native_sms_tx = None;
+            rt.native_gw_tx = None;
+            rt.native_saml_tx = None;
             rt.line_buffer.clear();
+            rt.suppress_cookie_wrap = false;
             rt.recent_lines.clear();
             rt.active_profile = Some(profile.clone());
             rt.original_portal_profile = original_portal_profile;
@@ -840,6 +872,9 @@ impl OpenConnectDesktopBackend {
             rt.last_connect_error = None;
             rt.session_generation = rt.session_generation.wrapping_add(1);
             let cur_gen = rt.session_generation;
+            if expected_gen.is_some() {
+                NativeGenGuard::update(cur_gen);
+            }
 
             rt.pending_password = (*password).clone();
             rt.session_password = (*password).clone();
@@ -945,11 +980,13 @@ impl OpenConnectDesktopBackend {
                     let trimmed = raw.trim_end().to_string();
                     if !trimmed.trim().is_empty() {
                         let lower = trimmed.to_ascii_lowercase();
-                        let is_cookie_echo = lower.contains("authcookie=")
-                            || lower.contains("persistent-cookie=")
-                            || (lower.contains("portal-userauthcookie=")
-                                && !lower.contains("portal-userauthcookie=empty"));
-                        if !is_cookie_echo {
+                        let is_cookie_echo = is_cookie_echo_line(&lower);
+                        if is_cookie_echo {
+                            rt.suppress_cookie_wrap = true;
+                        } else if rt.suppress_cookie_wrap && is_wrapped_cookie_continuation(&trimmed) {
+                            continue;
+                        } else {
+                            rt.suppress_cookie_wrap = false;
                             let scrubbed = crate::diagnostics::scrub_sensitive_line(&trimmed);
                             rt.recent_lines.push(scrubbed);
                             if rt.recent_lines.len() > 30 {
@@ -976,15 +1013,28 @@ impl OpenConnectDesktopBackend {
         let lower = line.to_ascii_lowercase();
 
         // Never echo or persist raw tunnel/session cookies sent via --cookie-on-stdin
-        if lower.contains("authcookie=")
-            || lower.contains("persistent-cookie=")
-            || (lower.contains("portal-userauthcookie=")
-                && !lower.contains("portal-userauthcookie=empty"))
-        {
+        // (including ConPTY column-wrapped continuation lines).
+        if is_cookie_echo_line(&lower) {
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            rt.suppress_cookie_wrap = true;
             if is_partial {
-                self.runtime.lock().unwrap().line_buffer.clear();
+                rt.line_buffer.clear();
             }
             return;
+        }
+        {
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if rt.suppress_cookie_wrap {
+                if is_wrapped_cookie_continuation(line) {
+                    if is_partial {
+                        rt.line_buffer.clear();
+                    }
+                    return;
+                }
+                if !is_partial {
+                    rt.suppress_cookie_wrap = false;
+                }
+            }
         }
 
         if !is_partial {
@@ -1012,20 +1062,20 @@ impl OpenConnectDesktopBackend {
         }
 
         if lower.contains("/ssl-vpn/prelogin.esp") {
-            self.runtime.lock().unwrap().saw_ssl_vpn_prelogin = true;
+            self.runtime.lock().unwrap_or_else(|e| e.into_inner()).saw_ssl_vpn_prelogin = true;
         }
         if is_openconnect_https_established(&lower) {
-            self.runtime.lock().unwrap().saw_https_connected = true;
+            self.runtime.lock().unwrap_or_else(|e| e.into_inner()).saw_https_connected = true;
         }
         if lower.contains("globalprotect gateway does not exist")
             || lower.contains("unexpected 404 result from server")
             || lower.contains("got http response: http/1.1 404")
         {
-            self.runtime.lock().unwrap().saw_gateway_missing = true;
+            self.runtime.lock().unwrap_or_else(|e| e.into_inner()).saw_gateway_missing = true;
         }
         if !is_partial
             && let Some((is_dns, msg)) = classify_openconnect_connect_error(line) {
-                let mut rt = self.runtime.lock().unwrap();
+                let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                 rt.saw_dns_or_connect_error = true;
                 if is_dns || rt.last_connect_error.is_none() {
                     rt.last_connect_error = Some(msg);
@@ -1034,14 +1084,14 @@ impl OpenConnectDesktopBackend {
 
         if let Some(cap) = CERT_PIN_REGEX.captures(line)
             && let Some(pin) = cap.get(1) {
-                self.runtime.lock().unwrap().last_cert_pin = pin.as_str().to_string();
+                self.runtime.lock().unwrap_or_else(|e| e.into_inner()).last_cert_pin = pin.as_str().to_string();
             }
 
         // Capture available gateways listed by portal before the selection prompt:
         //   GP-EXT-GW-A (gw-a.example.com) [priority 1]
         if !is_partial
             && let Some(gw) = parse_gateway_entry(line) {
-                let mut rt = self.runtime.lock().unwrap();
+                let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                 if !rt.discovered_gateways.iter().any(|g| g.name == gw.name) {
                     rt.discovered_gateways.push(gw);
                 }
@@ -1053,7 +1103,7 @@ impl OpenConnectDesktopBackend {
                 crate::managed_policy::is_cert_errors_locked_false(self.storage.config_dir());
             if locked_reject {
                 let proc_opt = {
-                    let mut rt = self.runtime.lock().unwrap();
+                    let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                     rt.user_requested_disconnect = true;
                     rt.status.state = VpnState::Error;
                     rt.status.message =
@@ -1076,7 +1126,7 @@ impl OpenConnectDesktopBackend {
                 return;
             }
             let snapshot_opt = {
-                let mut rt = self.runtime.lock().unwrap();
+                let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                 if rt.cert_prompt_active {
                     None
                 } else {
@@ -1111,12 +1161,12 @@ impl OpenConnectDesktopBackend {
         if is_gateway_prompt {
             enum GatewayAction {
                 Ignore,
-                AutoPick(Vec<GatewayOption>),
+                AutoPick(u64, Vec<GatewayOption>),
                 ManualPrompt(Box<VpnStatusSnapshot>),
             }
 
             let action = {
-                let mut rt = self.runtime.lock().unwrap();
+                let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                 let recently_selected = rt.gateway_selected
                     && rt
                         .gateway_selected_at
@@ -1159,7 +1209,7 @@ impl OpenConnectDesktopBackend {
                         if auto_mode {
                             rt.status.state = VpnState::Connecting;
                             rt.status.message = "Selecting fastest gateway automatically...".to_string();
-                            GatewayAction::AutoPick(rt.discovered_gateways.clone())
+                            GatewayAction::AutoPick(rt.session_generation, rt.discovered_gateways.clone())
                         } else {
                             rt.status.state = VpnState::WaitingForGatewaySelection;
                             rt.status.message = "Select a GlobalProtect gateway to connect.".to_string();
@@ -1178,7 +1228,7 @@ impl OpenConnectDesktopBackend {
                     }
                     self.emit_state(*snap);
                 }
-                GatewayAction::AutoPick(gateways) => {
+                GatewayAction::AutoPick(pick_gen, gateways) => {
                     if is_partial {
                         self.emit_log("INFO", line.to_string());
                     }
@@ -1188,12 +1238,20 @@ impl OpenConnectDesktopBackend {
                         let has_proxy = backend
                             .runtime
                             .lock()
-                            .unwrap()
+                            .unwrap_or_else(|e| e.into_inner())
                             .active_settings
                             .as_ref()
                             .map(|s| !s.proxy_url.trim().is_empty())
                             .unwrap_or(false);
                         let chosen = pick_fastest_gateway(&gateways, has_proxy);
+                        std::thread::sleep(Duration::from_millis(120));
+                        let still_same = {
+                            let rt = backend.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                            rt.session_generation == pick_gen && !rt.user_requested_disconnect
+                        };
+                        if !still_same {
+                            return;
+                        }
                         backend.emit_log(
                             "INFO",
                             format!(
@@ -1202,7 +1260,6 @@ impl OpenConnectDesktopBackend {
                                 if chosen.host.is_empty() { "portal" } else { &chosen.host }
                             ),
                         );
-                        std::thread::sleep(Duration::from_millis(120));
                         let _ = backend.select_gateway(&chosen.name);
                     });
                 }
@@ -1217,7 +1274,7 @@ impl OpenConnectDesktopBackend {
             || lower.contains("invalid username or password")
         {
             let stop_info = {
-                let mut rt = self.runtime.lock().unwrap();
+                let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                 if rt.user_requested_disconnect || rt.status.state == VpnState::Disconnecting {
                     None
                 } else {
@@ -1253,7 +1310,7 @@ impl OpenConnectDesktopBackend {
         // 3b. Per-profile PKCS#12 / PEM client certificate passphrase prompt (never passed via CLI args)
         if CERT_PASSPHRASE_REGEX.is_match(line) {
             let cert_send = {
-                let mut rt = self.runtime.lock().unwrap();
+                let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                 if !rt.pending_cert_password.is_empty() && !rt.user_requested_disconnect {
                     if is_partial {
                         rt.line_buffer.clear();
@@ -1288,7 +1345,7 @@ impl OpenConnectDesktopBackend {
             }
 
             let (action, proc_opt) = {
-                let mut rt = self.runtime.lock().unwrap();
+                let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                 if rt.sms_prompt_active {
                     (PasswordAction::Ignore, None)
                 } else if rt.password_sent {
@@ -1365,7 +1422,7 @@ impl OpenConnectDesktopBackend {
 
         // 5. SMS / OTP Challenge prompt
         let can_prompt_sms = {
-            let rt = self.runtime.lock().unwrap();
+            let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             let allow_retry = rt.sms_submitted
                 && rt
                     .sms_submitted_at
@@ -1392,7 +1449,7 @@ impl OpenConnectDesktopBackend {
             if looks_like_challenge {
                 if let Some(code) = self.try_auto_generate_totp() {
                     let (proc_opt, snap) = {
-                        let mut rt = self.runtime.lock().unwrap();
+                        let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                         if is_partial {
                             rt.line_buffer.clear();
                         }
@@ -1417,7 +1474,7 @@ impl OpenConnectDesktopBackend {
                 }
 
                 let snap = {
-                    let mut rt = self.runtime.lock().unwrap();
+                    let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                     rt.sms_prompt_active = true;
                     rt.sms_submitted = false;
                     if is_partial {
@@ -1440,12 +1497,12 @@ impl OpenConnectDesktopBackend {
         // Capture server-requested HIP md5sum if OpenConnect reports it
         if let Some(cap) = HIP_MD5_REGEX.captures(line)
             && let Some(m) = cap.get(1) {
-                self.runtime.lock().unwrap().requested_hip_md5 = Some(m.as_str().to_string());
+                self.runtime.lock().unwrap_or_else(|e| e.into_inner()).requested_hip_md5 = Some(m.as_str().to_string());
             }
 
         // Capture live tunnel inspector metadata (gateway IP, MTU, DNS, split routes, session expiry)
         {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             let changed = apply_openconnect_inspector_line(&mut rt.status, line);
             let flush_now = (changed && rt.status.state == VpnState::Connected)
                 || lower.contains("legacy ip route configuration done");
@@ -1461,7 +1518,7 @@ impl OpenConnectDesktopBackend {
             && let Some(split_ctx) = parse_split_dns_context_line(line)
         {
             let nonce_ok = {
-                let mut rt = self.runtime.lock().unwrap();
+                let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                 let matched = matches!(
                     (rt.split_dns_nonce.as_deref(), split_ctx.nonce.as_deref()),
                     (Some(expected), Some(got)) if !expected.is_empty() && expected == got
@@ -1482,7 +1539,7 @@ impl OpenConnectDesktopBackend {
             && let Some(ip_m) = cap.get(1) {
                 let ip = ip_m.as_str().to_string();
                 let snap = {
-                    let mut rt = self.runtime.lock().unwrap();
+                    let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                     rt.pending_password.zeroize();
                     rt.session_password.zeroize();
                     rt.pending_cert_password.zeroize();
@@ -1508,7 +1565,7 @@ impl OpenConnectDesktopBackend {
 
         if lower.contains("esp session established") || lower.contains("esp tunnel connected") {
             let snap = {
-                let mut rt = self.runtime.lock().unwrap();
+                let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                 rt.pending_password.zeroize();
                 rt.session_password.zeroize();
                 rt.pending_cert_password.zeroize();
@@ -1529,7 +1586,7 @@ impl OpenConnectDesktopBackend {
 
         if lower.contains("cstp connected") || lower.contains("tunnel is up") {
             let snap = {
-                let mut rt = self.runtime.lock().unwrap();
+                let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                 rt.pending_password.zeroize();
                 rt.session_password.zeroize();
                 rt.pending_cert_password.zeroize();
@@ -1558,7 +1615,7 @@ impl OpenConnectDesktopBackend {
 
         if lower.contains("failed to open tun device") || lower.contains("access is denied") {
             let snap_opt = {
-                let mut rt = self.runtime.lock().unwrap();
+                let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                 if rt.user_requested_disconnect {
                     None
                 } else {
@@ -1576,21 +1633,21 @@ impl OpenConnectDesktopBackend {
 
     fn handle_exit(self: &Arc<Self>, session_gen: u64, exit_code: i32) {
         {
-            let rt = self.runtime.lock().unwrap();
+            let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if rt.session_generation != session_gen {
                 return;
             }
         }
         enum FallbackKind {
-            CachedGatewayToPortal(VpnProfile, String, AppSettings),
-            DirectGatewayToPortal(VpnProfile, String, AppSettings),
+            CachedGatewayToPortal(VpnProfile, zeroize::Zeroizing<String>, AppSettings),
+            DirectGatewayToPortal(VpnProfile, zeroize::Zeroizing<String>, AppSettings),
         }
 
         // Smart auto-fallback:
         // 1) If a cached gateway could not be reached/accepted before auth, invalidate stale cache & fall back to Portal.
         // 2) If a manually configured Direct Gateway failed prelogin on a Portal-only URL, retry once in Portal mode.
         let fallback_action = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             let can_fallback = !rt.user_requested_disconnect
                 && !rt.auto_portal_fallback_attempted
                 && !rt.password_sent
@@ -1611,7 +1668,7 @@ impl OpenConnectDesktopBackend {
                         portal_profile.cached_gateways.clear();
                         portal_profile.preferred_gateway = None;
                         let settings = rt.active_settings.clone().unwrap_or_default();
-                        let pw = rt.session_password.clone();
+                        let pw = zeroize::Zeroizing::new(rt.session_password.clone());
                         rt.process = None;
                         rt.native_auth_active = true;
                         rt.session_generation = rt.session_generation.wrapping_add(1);
@@ -1638,7 +1695,7 @@ impl OpenConnectDesktopBackend {
                 let mut portal_profile = rt.active_profile.clone().unwrap();
                 portal_profile.use_direct_gateway = false;
                 let settings = rt.active_settings.clone().unwrap_or_default();
-                let pw = rt.session_password.clone();
+                let pw = zeroize::Zeroizing::new(rt.session_password.clone());
                 rt.process = None;
                 rt.native_auth_active = true;
                 rt.session_generation = rt.session_generation.wrapping_add(1);
@@ -1670,13 +1727,13 @@ impl OpenConnectDesktopBackend {
             self.emit_log("WARN", warn_msg.to_string());
             let backend = Arc::clone(self);
             std::thread::spawn(move || {
-                backend.run_native_gp_portal_flow(auth_gen, portal_profile, pw, settings, true);
+                backend.run_native_gp_portal_flow(auth_gen, portal_profile, (*pw).clone(), settings, true);
             });
             return;
         }
 
         let wake_recovery = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             let auto_wake = rt
                 .active_settings
                 .as_ref()
@@ -1710,6 +1767,7 @@ impl OpenConnectDesktopBackend {
                     if let Some(pw) = pw_opt {
                         rt.last_wake_reconnect_at = Some(Instant::now());
                         rt.session_generation = rt.session_generation.wrapping_add(1);
+                        let wake_gen = rt.session_generation;
                         rt.process = None;
                         rt.telemetry_running = false;
                         rt.native_auth_active = false;
@@ -1726,7 +1784,15 @@ impl OpenConnectDesktopBackend {
                         rt.status.state = VpnState::Disconnected;
                         rt.status.message = "Recovering VPN connection after sleep...".to_string();
                         rt.status.latency_ms = None;
-                        Some((p, pw, sets, rt.status.clone(), wake_cleanup_nrpt, wake_wrapper))
+                        Some((
+                            wake_gen,
+                            p,
+                            zeroize::Zeroizing::new(pw),
+                            sets,
+                            rt.status.clone(),
+                            wake_cleanup_nrpt,
+                            wake_wrapper,
+                        ))
                     } else {
                         None
                     }
@@ -1738,13 +1804,13 @@ impl OpenConnectDesktopBackend {
             }
         };
 
-        if let Some((prof, pw, sets, snap, wake_cleanup_nrpt, wake_wrapper)) = wake_recovery {
+        if let Some((wake_gen, prof, pw, sets, snap, wake_cleanup_nrpt, wake_wrapper)) = wake_recovery {
             if let Some(w) = wake_wrapper {
                 let _ = std::fs::remove_file(w);
             }
             #[cfg(windows)]
             if wake_cleanup_nrpt {
-                spawn_windows_nrpt_cleanup();
+                run_windows_nrpt_cleanup_sync();
             }
             #[cfg(not(windows))]
             let _ = wake_cleanup_nrpt;
@@ -1756,7 +1822,16 @@ impl OpenConnectDesktopBackend {
             let backend = Arc::clone(self);
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(1500));
-                if let Err(err) = backend.connect(&prof, pw, &sets) {
+                let still_valid = {
+                    let rt = backend.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                    rt.session_generation == wake_gen
+                        && !rt.user_requested_disconnect
+                        && rt.status.state == VpnState::Disconnected
+                };
+                if !still_valid {
+                    return;
+                }
+                if let Err(err) = backend.connect(&prof, (*pw).clone(), &sets) {
                     backend.emit_log(
                         "ERROR",
                         format!("[GPClient Open] Auto-reconnect after sleep failed: {err}"),
@@ -1767,8 +1842,28 @@ impl OpenConnectDesktopBackend {
         }
 
         self.emit_log("INFO", format!("[GPClient Open] Session ended (code: {exit_code})."));
-        let (snap, session_entry, disconnect_hook_ctx, cleanup_nrpt) = {
-            let mut rt = self.runtime.lock().unwrap();
+        // Clean up Windows NRPT rules BEFORE bumping session_generation / marking Disconnected so
+        // an immediate reconnect cannot race with PowerShell NRPT teardown.
+        #[cfg(windows)]
+        {
+            let needs_nrpt = {
+                let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                if rt.session_generation == session_gen && rt.used_windows_split_hostnames {
+                    rt.used_windows_split_hostnames = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            if needs_nrpt {
+                run_windows_nrpt_cleanup_sync();
+            }
+        }
+        let (snap, session_entry, disconnect_hook_ctx) = {
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if rt.session_generation != session_gen {
+                return;
+            }
             let was_connected = rt.status.connected_at_epoch_ms.is_some() || rt.post_connect_hook_ran;
             let hook_ctx = if was_connected {
                 let allow = rt
@@ -1836,7 +1931,6 @@ impl OpenConnectDesktopBackend {
             });
 
             let connect_error_msg = rt.last_connect_error.take();
-            let cleanup_nrpt = rt.used_windows_split_hostnames;
             rt.used_windows_split_hostnames = false;
             rt.session_generation = rt.session_generation.wrapping_add(1);
             rt.saw_ssl_vpn_prelogin = false;
@@ -1897,15 +1991,8 @@ impl OpenConnectDesktopBackend {
                 });
             }
 
-            (rt.status.clone(), recorded, hook_ctx, cleanup_nrpt)
+            (rt.status.clone(), recorded, hook_ctx)
         };
-
-        #[cfg(windows)]
-        if cleanup_nrpt {
-            run_windows_nrpt_cleanup_sync();
-        }
-        #[cfg(not(windows))]
-        let _ = cleanup_nrpt;
 
         if let Some((cmd, prof, assigned_ip)) = disconnect_hook_ctx {
             self.spawn_desktop_hook("disconnected", cmd, prof, assigned_ip);
@@ -1919,7 +2006,7 @@ impl OpenConnectDesktopBackend {
     #[cfg(windows)]
     fn maybe_spawn_windows_post_connect_split_dns(self: &Arc<Self>, ctx: SplitDnsContext) {
         let setup = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if rt.user_requested_disconnect
                 || rt.process.is_none()
                 || matches!(
@@ -1991,7 +2078,7 @@ impl OpenConnectDesktopBackend {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
             let is_still_active = |b: &Arc<OpenConnectDesktopBackend>| -> bool {
-                let rt = b.runtime.lock().unwrap();
+                let rt = b.runtime.lock().unwrap_or_else(|e| e.into_inner());
                 rt.session_generation == generation
                     && !rt.user_requested_disconnect
                     && rt.process.is_some()
@@ -2136,7 +2223,7 @@ impl OpenConnectDesktopBackend {
                                             "[GPClient Open] Added VPN split-include route for {host}: {cidr}"
                                         ),
                                     );
-                                    let mut rt = backend.runtime.lock().unwrap();
+                                    let mut rt = backend.runtime.lock().unwrap_or_else(|e| e.into_inner());
                                     if rt.session_generation == generation
                                         && !rt.status.include_routes.contains(&cidr)
                                     {
@@ -2173,7 +2260,7 @@ impl OpenConnectDesktopBackend {
 
                         if routes_updated {
                             let snap_opt = {
-                                let rt = backend.runtime.lock().unwrap();
+                                let rt = backend.runtime.lock().unwrap_or_else(|e| e.into_inner());
                                 if rt.session_generation == generation {
                                     Some(rt.status.clone())
                                 } else {
@@ -2239,6 +2326,9 @@ impl OpenConnectDesktopBackend {
                     run_windows_nrpt_cleanup_locked();
                     return;
                 }
+                if out.as_ref().is_ok_and(|o| o.status.success()) {
+                    ACTIVE_WINDOWS_NRPT.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 out
             };
 
@@ -2276,7 +2366,7 @@ impl OpenConnectDesktopBackend {
 
     fn maybe_run_post_connect_hook(self: &Arc<Self>, assigned_ip: &str) {
         let hook_ctx = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if rt.post_connect_hook_ran {
                 return;
             }
@@ -2362,6 +2452,16 @@ impl OpenConnectDesktopBackend {
                 c.args(["/C", &command]).creation_flags(CREATE_NO_WINDOW);
                 c
             };
+            #[cfg(not(windows))]
+            if unsafe { libc::geteuid() } == 0 {
+                backend.emit_log(
+                    "WARN",
+                    format!(
+                        "[GPClient Open] Automation hook ({event}) blocked: refusing to run user hook as root (euid=0)."
+                    ),
+                );
+                return;
+            }
             #[cfg(not(windows))]
             let mut cmd = {
                 use std::os::unix::process::CommandExt;
@@ -2668,7 +2768,7 @@ impl OpenConnectDesktopBackend {
 
     fn start_desktop_telemetry_loop(self: &Arc<Self>, assigned_ip: String) {
         let session_gen = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if rt.telemetry_running {
                 return;
             }
@@ -2686,7 +2786,7 @@ impl OpenConnectDesktopBackend {
             loop {
                 std::thread::sleep(Duration::from_secs(2));
                 let (active_server, auto_wake_enabled, proxy_active, proc_running) = {
-                    let rt = backend.runtime.lock().unwrap();
+                    let rt = backend.runtime.lock().unwrap_or_else(|e| e.into_inner());
                     if rt.session_generation != session_gen
                         || rt.status.state != VpnState::Connected
                         || !rt.telemetry_running
@@ -2718,7 +2818,7 @@ impl OpenConnectDesktopBackend {
                     wall_jump >= Duration::from_secs(15) || mono_jump >= Duration::from_secs(15);
                 if woke_from_sleep {
                     let secs = wall_jump.max(mono_jump).as_secs();
-                    backend.runtime.lock().unwrap().last_wake_detected_at = Some(Instant::now());
+                    backend.runtime.lock().unwrap_or_else(|e| e.into_inner()).last_wake_detected_at = Some(Instant::now());
                     backend.emit_log(
                         "INFO",
                         format!(
@@ -2740,7 +2840,7 @@ impl OpenConnectDesktopBackend {
                                 {
                                     let ms = rtt.as_millis().max(1) as u32;
                                     let snap_opt = {
-                                        let mut rt = backend.runtime.lock().unwrap();
+                                        let mut rt = backend.runtime.lock().unwrap_or_else(|e| e.into_inner());
                                         if rt.session_generation == session_gen
                                             && rt.status.state == VpnState::Connected
                                         {
@@ -2761,7 +2861,7 @@ impl OpenConnectDesktopBackend {
 
                         // If the tunnel process died or gateway timed out across sleep (>120s), trigger clean auto-recovery
                         let should_recover = (!proc_running || (!reachable && secs >= 60)) && {
-                            let rt = backend.runtime.lock().unwrap();
+                            let rt = backend.runtime.lock().unwrap_or_else(|e| e.into_inner());
                             rt.session_generation == session_gen
                                 && rt.status.state == VpnState::Connected
                                 && !rt.user_requested_disconnect
@@ -2772,7 +2872,7 @@ impl OpenConnectDesktopBackend {
                         };
                         if should_recover {
                             let rec_opt = {
-                                let mut rt = backend.runtime.lock().unwrap();
+                                let mut rt = backend.runtime.lock().unwrap_or_else(|e| e.into_inner());
                                 let prof = rt
                                     .original_portal_profile
                                     .clone()
@@ -2859,7 +2959,7 @@ impl OpenConnectDesktopBackend {
                     };
 
                     let snap_opt = {
-                        let mut rt = backend.runtime.lock().unwrap();
+                        let mut rt = backend.runtime.lock().unwrap_or_else(|e| e.into_inner());
                         if rt.session_generation == session_gen
                             && rt.status.state == VpnState::Connected
                         {
@@ -2882,7 +2982,7 @@ impl OpenConnectDesktopBackend {
                     }
                 }
             }
-            let mut rt = backend.runtime.lock().unwrap();
+            let mut rt = backend.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if rt.session_generation == session_gen {
                 rt.telemetry_running = false;
             }
@@ -3034,6 +3134,7 @@ impl OpenConnectDesktopBackend {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(80));
             let deadline = Instant::now() + Duration::from_secs(60);
+            let mut ready = false;
             while Instant::now() < deadline {
                 let (same_gen, wait_prompt, disconnected) = {
                     let rt = cookie_backend
@@ -3042,7 +3143,9 @@ impl OpenConnectDesktopBackend {
                         .unwrap_or_else(|e| e.into_inner());
                     (
                         rt.session_generation == session_gen,
-                        rt.cert_prompt_active || rt.status.state == VpnState::WaitingForCertApproval,
+                        rt.cert_prompt_active
+                            || rt.status.state == VpnState::WaitingForCertApproval
+                            || !rt.pending_cert_password.is_empty(),
                         rt.user_requested_disconnect,
                     )
                 };
@@ -3050,9 +3153,13 @@ impl OpenConnectDesktopBackend {
                     return;
                 }
                 if !wait_prompt {
+                    ready = true;
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(120));
+            }
+            if !ready {
+                return;
             }
             let _ = proc.send_line(&jnlp_cookie);
         });
@@ -3281,7 +3388,7 @@ impl OpenConnectDesktopBackend {
                 pick_fastest_gateway(&cached, !settings.proxy_url.trim().is_empty())
             };
 
-            if self.runtime.lock().unwrap().user_requested_disconnect {
+            if self.runtime.lock().unwrap_or_else(|e| e.into_inner()).user_requested_disconnect {
                 return;
             }
 
@@ -3391,7 +3498,6 @@ impl OpenConnectDesktopBackend {
                 }
                 Ok(GpHttpOutcome::FallbackToOpenConnect(reason)) => {
                     self.emit_log("INFO", format!("[GPClient Open] {reason}"));
-                    self.runtime.lock().unwrap().native_auth_active = false;
                     let direct_profile = build_cached_gateway_profile(&portal_profile, &chosen);
                     if let Err(err) = self.start_process_internal(
                         &direct_profile,
@@ -3401,6 +3507,7 @@ impl OpenConnectDesktopBackend {
                         true,
                         Some(portal_profile),
                         Some(chosen.name),
+                        Some(auth_gen),
                     ) {
                         self.fail_native_auth(err);
                     }
@@ -3488,7 +3595,6 @@ impl OpenConnectDesktopBackend {
                     (saml.region, Some((saml_user, zeroize::Zeroizing::new(prelogin_cookie))))
                 } else {
                     self.emit_log("INFO", "[GPClient Open] Handing off SAML POST flow to OpenConnect.".to_string());
-                    self.runtime.lock().unwrap().native_auth_active = false;
                     if let Err(err) = self.start_process_internal(
                         &portal_profile,
                         (*password).clone(),
@@ -3497,6 +3603,7 @@ impl OpenConnectDesktopBackend {
                         false,
                         None,
                         None,
+                        Some(auth_gen),
                     ) {
                         self.fail_native_auth(err);
                     }
@@ -3505,7 +3612,6 @@ impl OpenConnectDesktopBackend {
             }
             Ok(GpHttpOutcome::FallbackToOpenConnect(reason)) => {
                 self.emit_log("INFO", format!("[GPClient Open] {reason}"));
-                self.runtime.lock().unwrap().native_auth_active = false;
                 if let Err(err) = self.start_process_internal(
                     &portal_profile,
                     (*password).clone(),
@@ -3514,6 +3620,7 @@ impl OpenConnectDesktopBackend {
                     false,
                     None,
                     None,
+                    Some(auth_gen),
                 ) {
                     self.fail_native_auth(err);
                 }
@@ -3526,7 +3633,7 @@ impl OpenConnectDesktopBackend {
             }
         };
 
-        if self.runtime.lock().unwrap().user_requested_disconnect {
+        if self.runtime.lock().unwrap_or_else(|e| e.into_inner()).user_requested_disconnect {
             return;
         }
 
@@ -3588,7 +3695,6 @@ impl OpenConnectDesktopBackend {
                     }
                     Ok(GpHttpOutcome::FallbackToOpenConnect(r)) => {
                         self.emit_log("INFO", format!("[GPClient Open] {r}"));
-                        self.runtime.lock().unwrap().native_auth_active = false;
                         if let Err(err) = self.start_process_internal(
                             &portal_profile,
                             (*password).clone(),
@@ -3597,6 +3703,7 @@ impl OpenConnectDesktopBackend {
                             false,
                             None,
                             None,
+                            Some(auth_gen),
                         ) {
                             self.fail_native_auth(err);
                         }
@@ -3614,7 +3721,6 @@ impl OpenConnectDesktopBackend {
             }
             Ok(GpHttpOutcome::FallbackToOpenConnect(r)) => {
                 self.emit_log("INFO", format!("[GPClient Open] {r}"));
-                self.runtime.lock().unwrap().native_auth_active = false;
                 if let Err(err) = self.start_process_internal(
                     &portal_profile,
                     (*password).clone(),
@@ -3623,6 +3729,7 @@ impl OpenConnectDesktopBackend {
                     false,
                     None,
                     None,
+                    Some(auth_gen),
                 ) {
                     self.fail_native_auth(err);
                 }
@@ -3712,7 +3819,7 @@ impl OpenConnectDesktopBackend {
             Some(chosen.name.clone()),
         );
 
-        if self.runtime.lock().unwrap().user_requested_disconnect {
+        if self.runtime.lock().unwrap_or_else(|e| e.into_inner()).user_requested_disconnect {
             return;
         }
 
@@ -3725,7 +3832,6 @@ impl OpenConnectDesktopBackend {
             }
             Ok(GpHttpOutcome::FallbackToOpenConnect(reason)) => {
                 self.emit_log("INFO", format!("[GPClient Open] {reason}"));
-                self.runtime.lock().unwrap().native_auth_active = false;
                 let direct = build_cached_gateway_profile(&portal_profile, &chosen);
                 if let Err(err) = self.start_process_internal(
                     &direct,
@@ -3735,6 +3841,7 @@ impl OpenConnectDesktopBackend {
                     true,
                     Some(portal_profile),
                     Some(chosen.name),
+                    Some(auth_gen),
                 ) {
                     self.fail_native_auth(err);
                 }
@@ -3892,7 +3999,7 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
     }
 
     fn status(&self) -> VpnStatusSnapshot {
-        self.runtime.lock().unwrap().status.clone()
+        self.runtime.lock().unwrap_or_else(|e| e.into_inner()).status.clone()
     }
 
     fn connect(
@@ -3975,6 +4082,7 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
             false,
             None,
             None,
+            None,
         )
     }
 
@@ -3988,7 +4096,7 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
         }
 
         let (native_tx, proc_opt, snap) = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if rt.status.state != VpnState::WaitingForSms {
                 return Err("No pending SMS / OTP challenge.".to_string());
             }
@@ -4039,7 +4147,7 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
 
     fn cancel_saml(&self) {
         let (tx_opt, snap_opt) = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(tx) = rt.native_saml_tx.take() {
                 rt.native_auth_active = false;
                 rt.user_requested_disconnect = true;
@@ -4071,7 +4179,7 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
 
         // Case 0: Native GlobalProtect manual gateway selection channel
         let native_gw = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(tx) = rt.native_gw_tx.take() {
                 rt.gateway_prompt_active = false;
                 rt.selected_gateway_name = Some(trimmed.to_string());
@@ -4093,7 +4201,7 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
 
         // Case 1: Pre-launch manual selection from cached gateways (legacy fallback)
         let pre_launch = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if !rt.pre_launch_cached_gateways.is_empty() && rt.process.is_none() {
                 let chosen = rt
                     .pre_launch_cached_gateways
@@ -4114,6 +4222,7 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
         };
 
         if let Some((chosen, portal_profile, pw, settings)) = pre_launch {
+            let pw = zeroize::Zeroizing::new(pw);
             let direct_profile = build_cached_gateway_profile(&portal_profile, &chosen);
             self.emit_log(
                 "INFO",
@@ -4124,18 +4233,19 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
             );
             return self.start_process_internal(
                 &direct_profile,
-                pw,
+                (*pw).clone(),
                 &settings,
                 false,
                 true,
                 Some(portal_profile),
                 Some(chosen.name),
+                None,
             );
         }
 
         // Case 2: Mid-session Portal gateway prompt (interactive OpenConnect fallback)
         let (proc_opt, snap) = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if !rt.gateway_prompt_active {
                 return Ok(());
             }
@@ -4166,7 +4276,7 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
 
     fn respond_cert(&self, accept: bool) -> Result<(), String> {
         let (proc_opt, snap) = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if !rt.cert_prompt_active {
                 return Ok(());
             }
@@ -4193,7 +4303,7 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
 
     fn disconnect(&self) -> Result<(), String> {
         let (sms_tx, gw_tx, saml_tx, proc_opt, disconnect_gen, snap_opt, cleanup_nrpt, wrapper_opt) = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.pending_password.zeroize();
             rt.session_password.zeroize();
             rt.pending_cert_password.zeroize();
@@ -4280,7 +4390,7 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
                 let wait_start = Instant::now();
                 while wait_start.elapsed() < Duration::from_millis(1500) {
                     let done = {
-                        let rt = self.runtime.lock().unwrap();
+                        let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                         rt.session_generation != expected_gen
                             || rt.status.state != VpnState::Disconnecting
                     };
@@ -4291,7 +4401,7 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
                 }
 
                 let (fallback_snap, fallback_nrpt, fallback_wrapper) = {
-                    let mut rt = self.runtime.lock().unwrap();
+                    let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                     if rt.session_generation == expected_gen
                         && rt.status.state == VpnState::Disconnecting
                     {
@@ -4542,6 +4652,8 @@ pub fn is_safe_file_arg(raw: &str) -> bool {
     let t = raw.trim();
     !t.is_empty()
         && !t.starts_with('-')
+        && !t.starts_with(r"\\")
+        && !t.starts_with("//")
         && !t.contains('"')
         && !t.contains('\0')
         && !t.contains('\r')
@@ -4549,8 +4661,9 @@ pub fn is_safe_file_arg(raw: &str) -> bool {
 }
 
 /// Validates a custom OpenConnect `--csd-wrapper` HIP script path before execution.
-/// When running elevated on Windows, strictly requires a local fixed admin-protected path;
-/// on Unix canonicalizes symlinks and rejects world-writable (or non-root when euid==0) paths.
+/// On Windows, unconditionally requires a local fixed drive (blocking SMB/WebDAV UNC scripts)
+/// and admin-protected ACLs when elevated; on Unix canonicalizes symlinks and rejects
+/// world-writable (or non-root when euid==0) paths.
 fn is_trusted_csd_wrapper(raw: &str) -> bool {
     if !is_safe_file_arg(raw) {
         return false;
@@ -4558,9 +4671,11 @@ fn is_trusted_csd_wrapper(raw: &str) -> bool {
     let p = Path::new(raw.trim());
     #[cfg(windows)]
     {
+        if !crate::models::is_windows_local_fixed_path(p) {
+            return false;
+        }
         if crate::models::windows_is_elevated()
-            && (!crate::models::is_windows_local_fixed_path(p)
-                || !crate::models::windows_is_admin_protected_path(p))
+            && !crate::models::windows_is_admin_protected_path(p)
         {
             return false;
         }
@@ -4570,6 +4685,78 @@ fn is_trusted_csd_wrapper(raw: &str) -> bool {
     {
         crate::models::unix_is_trusted_exec_path(p)
     }
+}
+
+#[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+fn ensure_unix_root_scripts_dir() -> Result<std::path::PathBuf, String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    for base in ["/run", "/var/run"] {
+        let base_path = Path::new(base);
+        let Ok(base_canon) = std::fs::canonicalize(base_path) else {
+            continue;
+        };
+        let Ok(bm) = std::fs::symlink_metadata(&base_canon) else {
+            continue;
+        };
+        if !bm.is_dir() || bm.uid() != 0 || (bm.mode() & 0o022) != 0 {
+            continue;
+        }
+        let app_dir = base_canon.join("gpclient-open");
+        let scripts_dir = app_dir.join("scripts");
+        for dir in [&app_dir, &scripts_dir] {
+            if let Err(e) = std::fs::create_dir(dir)
+                && e.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(format!("Failed to create root scripts dir {}: {e}", dir.display()));
+            }
+            let dm = std::fs::symlink_metadata(dir)
+                .map_err(|e| format!("Failed to stat {}: {e}", dir.display()))?;
+            if !dm.is_dir() || dm.file_type().is_symlink() || dm.uid() != 0 {
+                return Err(format!(
+                    "Refusing to stage root vpnc-script inside untrusted directory: {}",
+                    dir.display()
+                ));
+            }
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("Failed to chmod {}: {e}", dir.display()))?;
+            let dm2 = std::fs::symlink_metadata(dir)
+                .map_err(|e| format!("Failed to re-stat {}: {e}", dir.display()))?;
+            if (dm2.mode() & 0o077) != 0 {
+                return Err(format!(
+                    "Root scripts directory has permissive mode: {}",
+                    dir.display()
+                ));
+            }
+        }
+        return Ok(scripts_dir);
+    }
+    Err("Could not prepare a root-owned 0700 directory under /run or /var/run for custom vpnc-script.".to_string())
+}
+
+fn is_cookie_echo_line(lower: &str) -> bool {
+    lower.contains("authcookie=")
+        || lower.contains("persistent-cookie=")
+        || (lower.contains("portal-userauthcookie=")
+            && !lower.contains("portal-userauthcookie=empty"))
+}
+
+fn is_wrapped_cookie_continuation(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return false;
+    }
+    // ConPTY wraps long stdin lines (such as 512+ char JNLP cookies) across terminal rows without spaces.
+    !t.contains(' ')
+        && (t.starts_with('&')
+            || t.contains("&portal=")
+            || t.contains("&computer=")
+            || t.contains("&preferred-ip=")
+            || t.contains("&domain=")
+            || t.contains("&user=")
+            || (t.len() >= 16
+                && t.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'&' | b'=' | b'%' | b'+' | b'/' | b'-' | b'_' | b'.')
+                })))
 }
 
 fn proxy_has_credentials(valid_proxy_url: &str) -> bool {
@@ -4600,9 +4787,9 @@ fn resolve_verified_openconnect_path(configured_raw: &str) -> Result<String, Str
     if !configured.is_empty() && crate::models::is_valid_openconnect_filename(configured) {
         let p = Path::new(configured);
         #[cfg(windows)]
-        let path_trusted = (!crate::models::windows_is_elevated()
-            || (crate::models::is_windows_local_fixed_path(p)
-                && crate::models::windows_is_admin_protected_path(p)))
+        let path_trusted = crate::models::is_windows_local_fixed_path(p)
+            && (!crate::models::windows_is_elevated()
+                || crate::models::windows_is_admin_protected_path(p))
             && p.is_file();
         #[cfg(not(windows))]
         let path_trusted = crate::models::unix_is_trusted_exec_path(p);
@@ -4809,17 +4996,21 @@ fn run_windows_nrpt_cleanup_sync() {
     let _guard = WINDOWS_NRPT_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    ACTIVE_WINDOWS_NRPT.store(false, std::sync::atomic::Ordering::SeqCst);
     run_windows_nrpt_cleanup_locked();
 }
 
 #[cfg(windows)]
-fn spawn_windows_nrpt_cleanup() {
-    std::thread::spawn(run_windows_nrpt_cleanup_sync);
-}
-
-#[cfg(windows)]
 pub fn cleanup_stale_windows_nrpt_rules_async() {
-    spawn_windows_nrpt_cleanup();
+    std::thread::spawn(|| {
+        let _guard = WINDOWS_NRPT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if ACTIVE_WINDOWS_NRPT.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        run_windows_nrpt_cleanup_locked();
+    });
 }
 
 /// Runs a user-configured Windows automation hook strictly under the non-elevated interactive
@@ -6667,7 +6858,7 @@ mod tests {
         let storage = Arc::new(StorageManager::new());
         let backend = OpenConnectDesktopBackend::new(storage);
         let active_gen = {
-            let mut rt = backend.runtime.lock().unwrap();
+            let mut rt = backend.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.session_generation = 7;
             rt.user_requested_disconnect = true;
             rt.status.state = VpnState::Disconnecting;
@@ -6691,7 +6882,7 @@ mod tests {
         let final_status = backend.status();
         assert_eq!(final_status.state, VpnState::Disconnected);
         assert!(final_status.assigned_ip.is_empty());
-        let rt = backend.runtime.lock().unwrap();
+        let rt = backend.runtime.lock().unwrap_or_else(|e| e.into_inner());
         assert!(rt.active_gp_hip_ctx.is_none());
         assert_eq!(rt.session_generation, active_gen + 1);
     }
@@ -6752,7 +6943,7 @@ mod tests {
         // cancel_saml must set user_requested_disconnect so fail_native_auth stays Disconnected
         let (tx, _rx) = mpsc::channel();
         {
-            let mut rt = backend.runtime.lock().unwrap();
+            let mut rt = backend.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.native_auth_active = true;
             rt.native_saml_tx = Some(tx);
             rt.status.state = VpnState::WaitingForSaml;

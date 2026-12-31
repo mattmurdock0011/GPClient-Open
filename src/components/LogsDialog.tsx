@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Dictionary } from "../i18n";
 import type { LogEntry } from "../types/vpn";
 import { IconClose } from "./Icons";
@@ -22,10 +22,13 @@ export function LogsDialog({ open, logs, dict, onClose, onClear }: LogsDialogPro
     if (!open && dlg.open) dlg.close();
   }, [open]);
 
-  const formatted =
-    logs.length === 0
-      ? dict.settings.diagnostics.logsEmpty
-      : logs.map((l) => `[${l.timestamp}] [${l.level}] ${l.message}`).join("\n");
+  const formatted = useMemo(
+    () =>
+      logs.length === 0
+        ? dict.settings.diagnostics.logsEmpty
+        : logs.map((l) => `[${l.timestamp}] [${l.level}] ${l.message}`).join("\n"),
+    [logs, dict.settings.diagnostics.logsEmpty]
+  );
 
   const handleCopy = async () => {
     try {
@@ -41,6 +44,7 @@ export function LogsDialog({ open, logs, dict, onClose, onClear }: LogsDialogPro
     <dialog
       ref={dialogRef}
       className="app-dialog"
+      aria-labelledby="logs-dialog-title"
       style={{ width: "min(680px, calc(100vw - 24px))" }}
       onCancel={(e) => {
         e.preventDefault();
@@ -48,7 +52,9 @@ export function LogsDialog({ open, logs, dict, onClose, onClear }: LogsDialogPro
       }}
     >
       <div className="dialog-header">
-        <h2 className="dialog-title">{dict.settings.diagnostics.logsModalTitle}</h2>
+        <h2 id="logs-dialog-title" className="dialog-title">
+          {dict.settings.diagnostics.logsModalTitle}
+        </h2>
         <button
           type="button"
           className="btn btn-ghost btn-icon"

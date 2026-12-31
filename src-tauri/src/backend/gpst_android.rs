@@ -188,8 +188,8 @@ fn read_http_upgrade_response(
         let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
             return Err(format!("{label} response header timed out."));
         };
-        let _ = tls.sock.set_read_timeout(Some(rem.min(Duration::from_millis(500))));
-        match read_exact_interruptible(tls, &mut one, stop_flag) {
+        let _ = tls.sock.set_read_timeout(Some(rem.min(Duration::from_millis(300))));
+        match read_exact_with_deadline(tls, &mut one, stop_flag, deadline) {
             Ok(()) => {
                 hdr_bytes.push(one[0]);
                 if hdr_bytes.ends_with(b"\r\n\r\n") {
@@ -260,28 +260,28 @@ impl AndroidVpnBackend {
     }
 
     pub fn set_callbacks(&self, on_state: StateCallback, on_log: LogCallback) {
-        *self.on_state.lock().unwrap() = Some(on_state);
-        *self.on_log.lock().unwrap() = Some(on_log);
+        *self.on_state.lock().unwrap_or_else(|e| e.into_inner()) = Some(on_state);
+        *self.on_log.lock().unwrap_or_else(|e| e.into_inner()) = Some(on_log);
     }
 
     pub fn set_gateway_cache_callback(&self, cb: GatewayCacheCallback) {
-        *self.on_gateways_cached.lock().unwrap() = Some(cb);
+        *self.on_gateways_cached.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
     }
 
     pub fn set_hip_callback(&self, cb: HipSubmittedCallback) {
-        *self.on_hip_submitted.lock().unwrap() = Some(cb);
+        *self.on_hip_submitted.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
     }
 
     pub fn set_session_callback(&self, cb: SessionRecordedCallback) {
-        *self.on_session_recorded.lock().unwrap() = Some(cb);
+        *self.on_session_recorded.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
     }
 
     pub fn get_logs(&self) -> Vec<LogEntry> {
-        self.runtime.lock().unwrap().logs.clone()
+        self.runtime.lock().unwrap_or_else(|e| e.into_inner()).logs.clone()
     }
 
     pub fn clear_logs(&self) {
-        self.runtime.lock().unwrap().logs.clear();
+        self.runtime.lock().unwrap_or_else(|e| e.into_inner()).logs.clear();
     }
 
     pub fn emit_external_log(&self, level: &str, message: String) {
@@ -289,7 +289,7 @@ impl AndroidVpnBackend {
     }
 
     fn emit_hip_submitted(&self, timestamp: String) {
-        let cb = self.on_hip_submitted.lock().unwrap().clone();
+        let cb = self.on_hip_submitted.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(cb) = cb {
             cb(timestamp);
         }
@@ -314,7 +314,7 @@ impl AndroidVpnBackend {
             message: scrubbed.clone(),
         };
         {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.logs.push(entry.clone());
             if rt.logs.len() > 600 {
                 let drain = rt.logs.len() - 500;
@@ -322,14 +322,14 @@ impl AndroidVpnBackend {
             }
         }
         self.storage.append_log_line(level, &scrubbed);
-        let cb = self.on_log.lock().unwrap().clone();
+        let cb = self.on_log.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(cb) = cb {
             cb(entry);
         }
     }
 
     fn emit_state(&self, snapshot: VpnStatusSnapshot) {
-        let cb = self.on_state.lock().unwrap().clone();
+        let cb = self.on_state.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(cb) = cb {
             cb(snapshot);
         }
@@ -341,7 +341,7 @@ impl AndroidVpnBackend {
         gateways: Vec<GatewayOption>,
         preferred_gateway: Option<String>,
     ) {
-        let cb = self.on_gateways_cached.lock().unwrap().clone();
+        let cb = self.on_gateways_cached.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(cb) = cb {
             cb(profile_id, gateways, preferred_gateway);
         }
@@ -511,7 +511,7 @@ impl AndroidVpnBackend {
         latency_ms: Option<u32>,
     ) {
         let snap = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if rt.status.state != VpnState::Connected {
                 return;
             }
@@ -534,7 +534,7 @@ impl AndroidVpnBackend {
     ) -> Option<(Option<String>, String)> {
         let (tx, rx) = mpsc::channel::<Option<(Option<String>, String)>>();
         let snap = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if rt.stop_flag.load(Ordering::SeqCst) {
                 return None;
             }
@@ -556,6 +556,9 @@ impl AndroidVpnBackend {
         // Release runtime mutex before reading KeyStore-backed TOTP secret from disk/JNI.
         let pid_opt = {
             let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if rt.stop_flag.load(Ordering::SeqCst) {
+                return None;
+            }
             let recent = rt
                 .last_auto_totp_at
                 .map(|t| t.elapsed() < Duration::from_secs(25))
@@ -571,7 +574,12 @@ impl AndroidVpnBackend {
             .and_then(|pid| self.storage.get_totp_secret(pid).map(Zeroizing::new))
             .and_then(|sec| crate::totp::generate_totp_now(&sec).ok());
         if let Some(code) = auto_totp {
-            self.runtime.lock().unwrap().last_auto_totp_at = Some(Instant::now());
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if rt.stop_flag.load(Ordering::SeqCst) {
+                return None;
+            }
+            rt.last_auto_totp_at = Some(Instant::now());
+            drop(rt);
             self.emit_log(
                 "INFO",
                 "[GPClient Open] Auto-submitting RFC 6238 TOTP code.".to_string(),
@@ -581,7 +589,7 @@ impl AndroidVpnBackend {
 
         let (tx, rx) = mpsc::channel::<Option<String>>();
         let snap = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if rt.stop_flag.load(Ordering::SeqCst) {
                 return None;
             }
@@ -603,7 +611,7 @@ impl AndroidVpnBackend {
     ) -> Option<GatewayOption> {
         let (tx, rx) = mpsc::channel::<Option<String>>();
         let snap = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if rt.stop_flag.load(Ordering::SeqCst) {
                 return None;
             }
@@ -661,7 +669,7 @@ impl AndroidVpnBackend {
         let password = Zeroizing::new(password);
         let username = profile.username.trim().to_string();
 
-        let stop_flag = self.runtime.lock().unwrap().stop_flag.clone();
+        let stop_flag = self.runtime.lock().unwrap_or_else(|e| e.into_inner()).stop_flag.clone();
         let pin_opt = {
             let p = profile.server_cert_pin.trim();
             if p.is_empty() { None } else { Some(p) }
@@ -816,7 +824,7 @@ impl AndroidVpnBackend {
                 } else if usable_cached.len() == 1 {
                     Some(usable_cached[0].clone())
                 } else {
-                    Some(pick_fastest_gateway(&usable_cached, proxy_opt.is_some()))
+                    Some(pick_fastest_gateway(&usable_cached, proxy_opt.is_some(), &stop_flag))
                 };
 
                 if let Some(chosen) = chosen_opt {
@@ -1081,7 +1089,7 @@ impl AndroidVpnBackend {
                             }
                         }
                     } else {
-                        pick_fastest_gateway(&safe_gateways, proxy_opt.is_some())
+                        pick_fastest_gateway(&safe_gateways, proxy_opt.is_some(), &stop_flag)
                     };
 
                     let same_host = extract_bare_host_android(&chosen.host)
@@ -1443,7 +1451,7 @@ impl AndroidVpnBackend {
 
         let max_wait_secs = reconnect_timeout_secs.clamp(10, 60) as u64;
         let mut attempt: u32 = 0;
-        let has_proxy = !self.runtime.lock().unwrap().active_proxy_url.trim().is_empty();
+        let has_proxy = !self.runtime.lock().unwrap_or_else(|e| e.into_inner()).active_proxy_url.trim().is_empty();
         // Never bypass a configured corporate HTTP/SOCKS5 proxy with direct UDP ESP packets.
         let mut esp_blocked = force_tcp || has_proxy;
         let mut total_rx: u64 = 0;
@@ -1608,22 +1616,25 @@ impl AndroidVpnBackend {
         latency_atomic: &Arc<AtomicI32>,
     ) -> Result<GpstExitReason, String> {
         let udp_port = esp.params().udp_port;
-        let host_src = esp
+        let Some((gw_host_only, _)) = crate::models::parse_host_port(&gateway.host, udp_port) else {
+            return Ok(GpstExitReason::EspFallbackToTls);
+        };
+        let Ok(resolved_gw_addrs) = (gw_host_only.as_str(), udp_port).to_socket_addrs() else {
+            return Ok(GpstExitReason::EspFallbackToTls);
+        };
+        let resolved_addrs: Vec<std::net::SocketAddr> = resolved_gw_addrs.collect();
+        if resolved_addrs.is_empty() {
+            return Ok(GpstExitReason::EspFallbackToTls);
+        }
+        // Only honor XML `<gw-address>` if it matches an IP actually resolved for the authenticated
+        // TLS gateway host (prevents a compromised/malicious XML response redirecting ESP traffic).
+        let addr = esp
             .params()
             .gw_address
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(gateway.host.as_str());
-        let Some((host_only, _)) = crate::models::parse_host_port(host_src, udp_port) else {
-            return Ok(GpstExitReason::EspFallbackToTls);
-        };
-
-        let Ok(mut addrs) = (host_only.as_str(), udp_port).to_socket_addrs() else {
-            return Ok(GpstExitReason::EspFallbackToTls);
-        };
-        let Some(addr) = addrs.next() else {
-            return Ok(GpstExitReason::EspFallbackToTls);
-        };
+            .and_then(|raw| raw.trim().parse::<std::net::IpAddr>().ok())
+            .and_then(|claimed_ip| resolved_addrs.iter().copied().find(|sa| sa.ip() == claimed_ip))
+            .unwrap_or(resolved_addrs[0]);
 
         let bind_addr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
         let Ok(udp) = UdpSocket::bind(bind_addr) else {
@@ -1662,7 +1673,7 @@ impl AndroidVpnBackend {
         }
 
         let snap = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.status.state = VpnState::Connected;
             rt.status.active_server = gateway.host.clone();
             rt.status.assigned_ip = cfg.ip_address.clone();
@@ -1781,7 +1792,7 @@ impl AndroidVpnBackend {
         let host_only = host_only.as_str();
 
         let active_proxy = {
-            let p = self.runtime.lock().unwrap().active_proxy_url.clone();
+            let p = self.runtime.lock().unwrap_or_else(|e| e.into_inner()).active_proxy_url.clone();
             if p.is_empty() { None } else { Some(Zeroizing::new(p)) }
         };
         let tcp = gp_auth::connect_tcp_stream(
@@ -1796,7 +1807,7 @@ impl AndroidVpnBackend {
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
 
         let active_pin = {
-            let p = self.runtime.lock().unwrap().active_cert_pin.clone();
+            let p = self.runtime.lock().unwrap_or_else(|e| e.into_inner()).active_cert_pin.clone();
             if p.is_empty() { None } else { Some(p) }
         };
         let tls_cfg = Arc::new(gp_auth::build_android_rustls_config_pinned(
@@ -1820,7 +1831,17 @@ impl AndroidVpnBackend {
         } else {
             "/ssl-tunnel-connect.sslvpn"
         };
-        let safe_host = gp_auth::sanitize_http_header_token(host_only);
+        let safe_host = gp_auth::sanitize_http_header_token(&if port == 443 {
+            if host_only.contains(':') {
+                format!("[{host_only}]")
+            } else {
+                host_only.to_string()
+            }
+        } else if host_only.contains(':') {
+            format!("[{host_only}]:{port}")
+        } else {
+            format!("{host_only}:{port}")
+        });
         let handshake = Zeroizing::new(format!(
             "GET {safe_tunnel_path}?{} HTTP/1.1\r\nHost: {safe_host}\r\n\r\n",
             query.as_str()
@@ -1832,8 +1853,10 @@ impl AndroidVpnBackend {
         drop(handshake);
         drop(query);
 
+        let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(300)));
         let mut start_buf = [0u8; 12];
-        read_exact_interruptible(&mut tls, &mut start_buf, &stop_flag)
+        let start_deadline = Instant::now() + Duration::from_secs(10);
+        read_exact_with_deadline(&mut tls, &mut start_buf, &stop_flag, start_deadline)
             .map_err(|e| format!("Failed to receive GPST START_TUNNEL response: {e}"))?;
         if &start_buf != b"START_TUNNEL" {
             return Err("Gateway did not return START_TUNNEL (session invalid or rejected).".to_string());
@@ -1843,7 +1866,7 @@ impl AndroidVpnBackend {
 
         // Connected! Emit live status
         let snap = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.status.state = VpnState::Connected;
             rt.status.active_server = gateway.host.clone();
             rt.status.assigned_ip = cfg.ip_address.clone();
@@ -1983,7 +2006,7 @@ impl AndroidVpnBackend {
             self.fail_with("Please enter a valid username.".to_string());
             return;
         }
-        let stop_flag = self.runtime.lock().unwrap().stop_flag.clone();
+        let stop_flag = self.runtime.lock().unwrap_or_else(|e| e.into_inner()).stop_flag.clone();
         let pin_opt = {
             let p = profile.server_cert_pin.trim();
             if p.is_empty() { None } else { Some(p) }
@@ -2158,7 +2181,7 @@ impl AndroidVpnBackend {
         let mut tls = StreamOwned::new(conn, tcp);
 
         let req_mtu = settings.mtu.unwrap_or(1326).clamp(576, 1500);
-        let clean_host = gp_auth::sanitize_http_header_token(host_only);
+        let clean_host = gp_auth::sanitize_http_header_token(&host_port);
         let clean_webvpn = Zeroizing::new(gp_auth::sanitize_http_header_token(&webvpn_cookie));
         let connect_req = Zeroizing::new(format!(
             "CONNECT /CSCOSSLC/tunnel HTTP/1.1\r\n\
@@ -2396,7 +2419,7 @@ X-CSTP-Address-Type: IPv4\r\n\r\n",
             self.fail_with("Please enter a valid username.".to_string());
             return;
         }
-        let stop_flag = self.runtime.lock().unwrap().stop_flag.clone();
+        let stop_flag = self.runtime.lock().unwrap_or_else(|e| e.into_inner()).stop_flag.clone();
         let pin_opt = {
             let p = profile.server_cert_pin.trim();
             if p.is_empty() { None } else { Some(p) }
@@ -2464,16 +2487,24 @@ X-CSTP-Address-Type: IPv4\r\n\r\n",
                 return;
             }
         };
-        let cookie_vals: Vec<String> = resp
+        let mut cookie_vals: Vec<String> = resp
             .headers()
             .get_all(reqwest::header::SET_COOKIE)
             .iter()
             .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
             .collect();
-        let svpn_hdr = fortinet_proto::extract_svpn_cookie(cookie_vals.iter().map(|s| s.as_str()));
+        let svpn_hdr = fortinet_proto::extract_svpn_cookie(cookie_vals.iter().map(|s| s.as_str()))
+            .map(Zeroizing::new);
+        for c in &mut cookie_vals {
+            c.zeroize();
+        }
+        drop(cookie_vals);
         let login_body = Zeroizing::new(gp_auth::read_response_text_limited(resp, 2 * 1024 * 1024));
 
-        let svpn_cookie = match fortinet_proto::parse_logincheck_response(&login_body, svpn_hdr.as_deref()) {
+        let svpn_cookie = match fortinet_proto::parse_logincheck_response(
+            &login_body,
+            svpn_hdr.as_deref().map(|s| s.as_str()),
+        ) {
             FortiAuthStep::Authenticated { svpn_cookie } => svpn_cookie,
             FortiAuthStep::NeedsOtp {
                 prompt,
@@ -2513,16 +2544,24 @@ X-CSTP-Address-Type: IPv4\r\n\r\n",
                         return;
                     }
                 };
-                let otp_cookies: Vec<String> = otp_resp
+                let mut otp_cookies: Vec<String> = otp_resp
                     .headers()
                     .get_all(reqwest::header::SET_COOKIE)
                     .iter()
                     .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
                     .collect();
                 let otp_hdr =
-                    fortinet_proto::extract_svpn_cookie(otp_cookies.iter().map(|s| s.as_str()));
+                    fortinet_proto::extract_svpn_cookie(otp_cookies.iter().map(|s| s.as_str()))
+                        .map(Zeroizing::new);
+                for c in &mut otp_cookies {
+                    c.zeroize();
+                }
+                drop(otp_cookies);
                 let otp_body = Zeroizing::new(gp_auth::read_response_text_limited(otp_resp, 2 * 1024 * 1024));
-                match fortinet_proto::parse_logincheck_response(&otp_body, otp_hdr.as_deref()) {
+                match fortinet_proto::parse_logincheck_response(
+                    &otp_body,
+                    otp_hdr.as_deref().map(|s| s.as_str()),
+                ) {
                     FortiAuthStep::Authenticated { svpn_cookie } => svpn_cookie,
                     FortiAuthStep::Failed(msg) => {
                         self.fail_with(msg);
@@ -2630,9 +2669,12 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
         drop(clean_svpn);
 
         // Negotiate LCP + IPCP over Fortinet 0x5050 PPP-over-TLS frames
+        let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(300)));
         let mut assigned_ip = forti_cfg
             .ip_address
             .parse::<Ipv4Addr>()
+            .ok()
+            .filter(|&ip| gp_auth::is_usable_tunnel_ipv4(ip))
             .unwrap_or(Ipv4Addr::UNSPECIFIED);
         let mut lcp_id: u8 = 1;
         let mut ipcp_id: u8 = 1;
@@ -2649,23 +2691,20 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
         let nego_deadline = Instant::now() + Duration::from_secs(12);
 
         while (!lcp_up || !ipcp_up) && Instant::now() < nego_deadline && !stop_flag.load(Ordering::SeqCst) {
-            if read_exact_interruptible(&mut tls, &mut hdr, &stop_flag).is_err() {
+            if read_exact_with_deadline(&mut tls, &mut hdr, &stop_flag, nego_deadline).is_err() {
                 break;
             }
             let Some(ppp_len) = fortinet_proto::decode_forti_ppp_header(&hdr) else {
                 break;
             };
-            if read_exact_interruptible(&mut tls, &mut frame_buf[..ppp_len], &stop_flag).is_err() {
+            if read_exact_with_deadline(&mut tls, &mut frame_buf[..ppp_len], &stop_flag, nego_deadline).is_err() {
                 break;
             }
             let proto = u16::from_be_bytes([frame_buf[0], frame_buf[1]]);
             let payload = &frame_buf[2..ppp_len];
-            if payload.len() < 4 {
+            let Some((code, id, body)) = parse_ppp_ctrl_fields(payload) else {
                 continue;
-            }
-            let code = payload[0];
-            let id = payload[1];
-            let body = &payload[4..];
+            };
 
             if proto == PPP_PROTO_LCP {
                 match code {
@@ -2721,7 +2760,7 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
             self.fail_with("Connection cancelled.".to_string());
             return;
         }
-        if !lcp_up || !ipcp_up || assigned_ip == Ipv4Addr::UNSPECIFIED {
+        if !lcp_up || !ipcp_up || !gp_auth::is_usable_tunnel_ipv4(assigned_ip) {
             self.fail_with("FortiGate PPP/IPCP negotiation failed or timed out.".to_string());
             return;
         }
@@ -2862,13 +2901,15 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
                         if let Some(written) = write_ipv4_to_tun(tun_fd, payload) {
                             total_rx = total_rx.saturating_add(written as u64);
                         }
-                    } else if proto == PPP_PROTO_LCP && payload.len() >= 4 {
-                        match payload[0] {
+                    } else if proto == PPP_PROTO_LCP
+                        && let Some((code, id, body)) = parse_ppp_ctrl_fields(payload)
+                    {
+                        match code {
                             LCP_ECHO_REQ => {
                                 let rep = fortinet_proto::build_ppp_ctrl_packet(
                                     LCP_ECHO_REPLY,
-                                    payload[1],
-                                    &payload[4..],
+                                    id,
+                                    body,
                                 );
                                 let _ = tls.write_all(&fortinet_proto::encode_forti_ppp_frame(
                                     PPP_PROTO_LCP,
@@ -2877,7 +2918,7 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
                                 let _ = tls.flush();
                             }
                             LCP_TERM_REQ => {
-                                let ack = fortinet_proto::build_ppp_ctrl_packet(LCP_TERM_ACK, payload[1], &[]);
+                                let ack = fortinet_proto::build_ppp_ctrl_packet(LCP_TERM_ACK, id, &[]);
                                 let _ = tls.write_all(&fortinet_proto::encode_forti_ppp_frame(
                                     PPP_PROTO_LCP,
                                     &ack,
@@ -2886,6 +2927,15 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
                             }
                             _ => {}
                         }
+                    } else if proto == PPP_PROTO_IPCP
+                        && let Some((LCP_CONF_REQ, id, body)) = parse_ppp_ctrl_fields(payload)
+                    {
+                        let ack = fortinet_proto::build_ppp_ctrl_packet(LCP_CONF_ACK, id, body);
+                        let _ = tls.write_all(&fortinet_proto::encode_forti_ppp_frame(
+                            PPP_PROTO_IPCP,
+                            &ack,
+                        ));
+                        let _ = tls.flush();
                     }
                 }
                 Ok(_) => {}
@@ -3019,7 +3069,7 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
         };
 
         let status_code = resp.status().as_u16();
-        let cookies: Vec<String> = resp
+        let mut cookies: Vec<String> = resp
             .headers()
             .get_all(reqwest::header::SET_COOKIE)
             .iter()
@@ -3038,6 +3088,9 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
                 let code = match self.wait_for_sms(&prompt) {
                     Some(c) => c,
                     None => {
+                        for c in &mut cookies {
+                            c.zeroize();
+                        }
                         self.fail_with("2FA verification cancelled.".to_string());
                         return;
                     }
@@ -3045,28 +3098,37 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
                 let action_url = match gp_auth::resolve_same_origin_https_action(&origin, &form_action) {
                     Ok(u) => u,
                     Err(e) => {
+                        for c in &mut cookies {
+                            c.zeroize();
+                        }
                         self.fail_with(e);
                         return;
                     }
                 };
                 let mut chal_form = hidden_fields;
                 chal_form.push((code_field, code));
-                let cookie_hdr = cookies
-                    .iter()
-                    .filter_map(|c| c.split(';').next().map(|s| s.trim().to_string()))
-                    .collect::<Vec<_>>()
-                    .join("; ");
+                let cookie_hdr = Zeroizing::new(
+                    cookies
+                        .iter()
+                        .filter_map(|c| c.split(';').next().map(|s| s.trim().to_string()))
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                );
                 let mut req_b = client.post(&action_url).form(&chal_form);
                 if !cookie_hdr.is_empty() {
-                    req_b = req_b.header(reqwest::header::COOKIE, &cookie_hdr);
+                    req_b = req_b.header(reqwest::header::COOKIE, cookie_hdr.as_str());
                 }
                 let resp2_res = req_b.send();
                 for (_, v) in &mut chal_form {
                     v.zeroize();
                 }
+                drop(cookie_hdr);
                 let resp2 = match resp2_res {
                     Ok(r) => r,
                     Err(e) => {
+                        for c in &mut cookies {
+                            c.zeroize();
+                        }
                         self.fail_with(gp_auth::format_reqwest_error(
                             "Pulse 2FA submission failed",
                             host_port,
@@ -3076,30 +3138,48 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
                     }
                 };
                 let s2 = resp2.status().as_u16();
-                let c2: Vec<String> = resp2
+                let mut c2: Vec<String> = resp2
                     .headers()
                     .get_all(reqwest::header::SET_COOKIE)
                     .iter()
                     .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
                     .collect();
                 let b2 = Zeroizing::new(gp_auth::read_response_text_limited(resp2, 2 * 1024 * 1024));
-                match pulse_proto::parse_pulse_login_response(s2, &c2, &b2) {
+                let outcome2 = pulse_proto::parse_pulse_login_response(s2, &c2, &b2);
+                for c in &mut c2 {
+                    c.zeroize();
+                }
+                drop(c2);
+                match outcome2 {
                     PulseLoginOutcome::Authenticated { dsid } => dsid,
                     PulseLoginOutcome::Error(e) => {
+                        for c in &mut cookies {
+                            c.zeroize();
+                        }
                         self.fail_with(e);
                         return;
                     }
                     PulseLoginOutcome::Challenge { .. } => {
+                        for c in &mut cookies {
+                            c.zeroize();
+                        }
                         self.fail_with("Pulse gateway rejected the verification code.".to_string());
                         return;
                     }
                 }
             }
             PulseLoginOutcome::Error(e) => {
+                for c in &mut cookies {
+                    c.zeroize();
+                }
                 self.fail_with(e);
                 return;
             }
         };
+        for c in &mut cookies {
+            c.zeroize();
+        }
+        drop(cookies);
 
         let dsid = Zeroizing::new(dsid);
         let cookie_header = Zeroizing::new(format!("DSID={}", dsid.as_str()));
@@ -3445,7 +3525,7 @@ Cookie: {}\r\n\r\n",
             self.fail_with("Please enter a valid username.".to_string());
             return;
         }
-        let stop_flag = self.runtime.lock().unwrap().stop_flag.clone();
+        let stop_flag = self.runtime.lock().unwrap_or_else(|e| e.into_inner()).stop_flag.clone();
         let Some((host_only_str, port)) = crate::models::parse_host_port(&profile.server, 443) else {
             self.fail_with("Invalid Juniper NC server address.".to_string());
             return;
@@ -3522,7 +3602,7 @@ Cookie: {}\r\n\r\n",
             }
         };
         let status_code = resp.status().as_u16();
-        let cookies: Vec<String> = resp
+        let mut cookies: Vec<String> = resp
             .headers()
             .get_all(reqwest::header::SET_COOKIE)
             .iter()
@@ -3539,34 +3619,46 @@ Cookie: {}\r\n\r\n",
                 hidden_fields,
             } => {
                 let Some(code) = self.wait_for_sms(&prompt) else {
+                    for c in &mut cookies {
+                        c.zeroize();
+                    }
                     self.fail_with("2FA verification cancelled.".to_string());
                     return;
                 };
                 let action_url = match gp_auth::resolve_same_origin_https_action(&origin, &form_action) {
                     Ok(u) => u,
                     Err(e) => {
+                        for c in &mut cookies {
+                            c.zeroize();
+                        }
                         self.fail_with(e);
                         return;
                     }
                 };
                 let mut chal_form = hidden_fields;
                 chal_form.push((code_field, code));
-                let cookie_hdr = cookies
-                    .iter()
-                    .filter_map(|c| c.split(';').next().map(|s| s.trim().to_string()))
-                    .collect::<Vec<_>>()
-                    .join("; ");
+                let cookie_hdr = Zeroizing::new(
+                    cookies
+                        .iter()
+                        .filter_map(|c| c.split(';').next().map(|s| s.trim().to_string()))
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                );
                 let mut req_b = client.post(&action_url).form(&chal_form);
                 if !cookie_hdr.is_empty() {
-                    req_b = req_b.header(reqwest::header::COOKIE, &cookie_hdr);
+                    req_b = req_b.header(reqwest::header::COOKIE, cookie_hdr.as_str());
                 }
                 let resp2_res = req_b.send();
                 for (_, v) in &mut chal_form {
                     v.zeroize();
                 }
+                drop(cookie_hdr);
                 let resp2 = match resp2_res {
                     Ok(r) => r,
                     Err(e) => {
+                        for c in &mut cookies {
+                            c.zeroize();
+                        }
                         self.fail_with(gp_auth::format_reqwest_error(
                             "Juniper NC 2FA submission failed",
                             host_port,
@@ -3576,30 +3668,48 @@ Cookie: {}\r\n\r\n",
                     }
                 };
                 let s2 = resp2.status().as_u16();
-                let c2: Vec<String> = resp2
+                let mut c2: Vec<String> = resp2
                     .headers()
                     .get_all(reqwest::header::SET_COOKIE)
                     .iter()
                     .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
                     .collect();
                 let b2 = Zeroizing::new(gp_auth::read_response_text_limited(resp2, 2 * 1024 * 1024));
-                match pulse_proto::parse_pulse_login_response(s2, &c2, &b2) {
+                let outcome2 = pulse_proto::parse_pulse_login_response(s2, &c2, &b2);
+                for c in &mut c2 {
+                    c.zeroize();
+                }
+                drop(c2);
+                match outcome2 {
                     PulseLoginOutcome::Authenticated { dsid } => dsid,
                     PulseLoginOutcome::Error(e) => {
+                        for c in &mut cookies {
+                            c.zeroize();
+                        }
                         self.fail_with(e);
                         return;
                     }
                     PulseLoginOutcome::Challenge { .. } => {
+                        for c in &mut cookies {
+                            c.zeroize();
+                        }
                         self.fail_with("Juniper NC gateway rejected the verification code.".to_string());
                         return;
                     }
                 }
             }
             PulseLoginOutcome::Error(e) => {
+                for c in &mut cookies {
+                    c.zeroize();
+                }
                 self.fail_with(e);
                 return;
             }
         };
+        for c in &mut cookies {
+            c.zeroize();
+        }
+        drop(cookies);
 
         let dsid = Zeroizing::new(dsid);
         let cookie_header = Zeroizing::new(format!("DSID={}", dsid.as_str()));
@@ -3910,7 +4020,7 @@ Cookie: {}\r\n\r\n",
             self.fail_with("Please enter a valid username.".to_string());
             return;
         }
-        let stop_flag = self.runtime.lock().unwrap().stop_flag.clone();
+        let stop_flag = self.runtime.lock().unwrap_or_else(|e| e.into_inner()).stop_flag.clone();
         let Some((host_only_str, port)) = crate::models::parse_host_port(&profile.server, 443) else {
             self.fail_with("Invalid F5 BIG-IP server address.".to_string());
             return;
@@ -3967,13 +4077,17 @@ Cookie: {}\r\n\r\n",
             .send()
             .ok()
             .and_then(|r| {
-                let c: Vec<String> = r
+                let mut c: Vec<String> = r
                     .headers()
                     .get_all(reqwest::header::SET_COOKIE)
                     .iter()
                     .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
                     .collect();
-                f5_proto::extract_mrh_session(&c)
+                let extracted = f5_proto::extract_mrh_session(&c).map(Zeroizing::new);
+                for s in &mut c {
+                    s.zeroize();
+                }
+                extracted
             });
 
         let mut login_req = client.post(&policy_url).form(&[
@@ -3982,7 +4096,8 @@ Cookie: {}\r\n\r\n",
             ("vhost", "standard"),
         ]);
         if let Some(ref s) = init_session {
-            login_req = login_req.header(reqwest::header::COOKIE, format!("MRHSession={s}"));
+            let init_hdr = Zeroizing::new(format!("MRHSession={}", s.as_str()));
+            login_req = login_req.header(reqwest::header::COOKIE, init_hdr.as_str());
         }
 
         let resp = match login_req.send() {
@@ -4002,7 +4117,7 @@ Cookie: {}\r\n\r\n",
             .get(reqwest::header::LOCATION)
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
-        let cookies: Vec<String> = resp
+        let mut cookies: Vec<String> = resp
             .headers()
             .get_all(reqwest::header::SET_COOKIE)
             .iter()
@@ -4015,7 +4130,7 @@ Cookie: {}\r\n\r\n",
             location.as_deref(),
             &cookies,
             &body,
-            init_session.as_deref(),
+            init_session.as_deref().map(|s| s.as_str()),
         ) {
             F5LoginOutcome::Authenticated { mrh_session } => mrh_session,
             F5LoginOutcome::Challenge {
@@ -4025,10 +4140,18 @@ Cookie: {}\r\n\r\n",
                 hidden_fields,
             } => {
                 let Some(code) = self.wait_for_sms(&prompt) else {
+                    for c in &mut cookies {
+                        c.zeroize();
+                    }
                     self.fail_with("2FA verification cancelled.".to_string());
                     return;
                 };
-                let cur_sess = f5_proto::extract_mrh_session(&cookies).or(init_session);
+                let cur_sess = f5_proto::extract_mrh_session(&cookies)
+                    .map(Zeroizing::new)
+                    .or(init_session);
+                for c in &mut cookies {
+                    c.zeroize();
+                }
                 let action_url = match gp_auth::resolve_same_origin_https_action(&origin, &form_action) {
                     Ok(u) => u,
                     Err(e) => {
@@ -4040,7 +4163,8 @@ Cookie: {}\r\n\r\n",
                 chal_form.push((code_field, code));
                 let mut req2 = client.post(&action_url).form(&chal_form);
                 if let Some(ref s) = cur_sess {
-                    req2 = req2.header(reqwest::header::COOKIE, format!("MRHSession={s}"));
+                    let hdr2 = Zeroizing::new(format!("MRHSession={}", s.as_str()));
+                    req2 = req2.header(reqwest::header::COOKIE, hdr2.as_str());
                 }
                 let resp2_res = req2.send();
                 for (_, v) in &mut chal_form {
@@ -4063,20 +4187,25 @@ Cookie: {}\r\n\r\n",
                     .get(reqwest::header::LOCATION)
                     .and_then(|v| v.to_str().ok())
                     .map(|s| s.to_string());
-                let c2: Vec<String> = resp2
+                let mut c2: Vec<String> = resp2
                     .headers()
                     .get_all(reqwest::header::SET_COOKIE)
                     .iter()
                     .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
                     .collect();
                 let b2 = Zeroizing::new(gp_auth::read_response_text_limited(resp2, 2 * 1024 * 1024));
-                match f5_proto::parse_f5_login_response(
+                let outcome2 = f5_proto::parse_f5_login_response(
                     s2,
                     loc2.as_deref(),
                     &c2,
                     &b2,
-                    cur_sess.as_deref(),
-                ) {
+                    cur_sess.as_deref().map(|s| s.as_str()),
+                );
+                for c in &mut c2 {
+                    c.zeroize();
+                }
+                drop(c2);
+                match outcome2 {
                     F5LoginOutcome::Authenticated { mrh_session } => mrh_session,
                     F5LoginOutcome::Error(e) => {
                         self.fail_with(e);
@@ -4089,10 +4218,17 @@ Cookie: {}\r\n\r\n",
                 }
             }
             F5LoginOutcome::Error(e) => {
+                for c in &mut cookies {
+                    c.zeroize();
+                }
                 self.fail_with(e);
                 return;
             }
         };
+        for c in &mut cookies {
+            c.zeroize();
+        }
+        drop(cookies);
 
         let mrh_session = Zeroizing::new(mrh_session);
         let cookie_header = Zeroizing::new(format!("MRHSession={}", mrh_session.as_str()));
@@ -4186,12 +4322,14 @@ Cookie: {}\r\n\r\n",
             self.fail_with(e);
             return;
         }
-        let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(250)));
+        let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(300)));
 
         // Negotiate RFC 1661 LCP + RFC 1332 IPCP over F5 HDLC-free PPP-over-TLS
         let mut assigned_ip = f5_prof
             .ip_address
             .parse::<Ipv4Addr>()
+            .ok()
+            .filter(|&ip| gp_auth::is_usable_tunnel_ipv4(ip))
             .unwrap_or(Ipv4Addr::UNSPECIFIED);
         let mut lcp_id: u8 = 1;
         let mut ipcp_id: u8 = 1;
@@ -4208,22 +4346,22 @@ Cookie: {}\r\n\r\n",
         let nego_deadline = Instant::now() + Duration::from_secs(12);
 
         while (!lcp_up || !ipcp_up) && Instant::now() < nego_deadline && !stop_flag.load(Ordering::SeqCst) {
-            if read_exact_interruptible(&mut tls, &mut len_hdr, &stop_flag).is_err() {
+            if read_exact_with_deadline(&mut tls, &mut len_hdr, &stop_flag, nego_deadline).is_err() {
                 break;
             }
             let flen = u16::from_be_bytes(len_hdr) as usize;
-            if flen == 0 || read_exact_interruptible(&mut tls, &mut frame_buf[..flen], &stop_flag).is_err() {
+            if flen == 0
+                || read_exact_with_deadline(&mut tls, &mut frame_buf[..flen], &stop_flag, nego_deadline)
+                    .is_err()
+            {
                 break;
             }
             let Some((proto, payload)) = f5_proto::decode_f5_ppp_body(&frame_buf[..flen]) else {
                 continue;
             };
-            if payload.len() < 4 {
+            let Some((code, id, body)) = parse_ppp_ctrl_fields(payload) else {
                 continue;
-            }
-            let code = payload[0];
-            let id = payload[1];
-            let body = &payload[4..];
+            };
 
             if proto == PPP_PROTO_LCP {
                 match code {
@@ -4279,7 +4417,7 @@ Cookie: {}\r\n\r\n",
             self.fail_with("Connection cancelled.".to_string());
             return;
         }
-        if !lcp_up || !ipcp_up || assigned_ip == Ipv4Addr::UNSPECIFIED {
+        if !lcp_up || !ipcp_up || !gp_auth::is_usable_tunnel_ipv4(assigned_ip) {
             self.fail_with("F5 BIG-IP PPP/IPCP negotiation failed or timed out.".to_string());
             return;
         }
@@ -4423,13 +4561,15 @@ Cookie: {}\r\n\r\n",
                             if let Some(written) = write_ipv4_to_tun(tun_fd, payload) {
                                 total_rx = total_rx.saturating_add(written as u64);
                             }
-                        } else if proto == PPP_PROTO_LCP && payload.len() >= 4 {
-                            match payload[0] {
+                        } else if proto == PPP_PROTO_LCP
+                            && let Some((code, id, body)) = parse_ppp_ctrl_fields(payload)
+                        {
+                            match code {
                                 LCP_ECHO_REQ => {
                                     let rep = fortinet_proto::build_ppp_ctrl_packet(
                                         LCP_ECHO_REPLY,
-                                        payload[1],
-                                        &payload[4..],
+                                        id,
+                                        body,
                                     );
                                     let _ = tls
                                         .write_all(&f5_proto::encode_f5_ppp_frame(PPP_PROTO_LCP, &rep))
@@ -4438,7 +4578,7 @@ Cookie: {}\r\n\r\n",
                                 LCP_TERM_REQ => {
                                     let ack = fortinet_proto::build_ppp_ctrl_packet(
                                         LCP_TERM_ACK,
-                                        payload[1],
+                                        id,
                                         &[],
                                     );
                                     let _ = tls.write_all(&f5_proto::encode_f5_ppp_frame(
@@ -4449,6 +4589,13 @@ Cookie: {}\r\n\r\n",
                                 }
                                 _ => {}
                             }
+                        } else if proto == PPP_PROTO_IPCP
+                            && let Some((LCP_CONF_REQ, id, body)) = parse_ppp_ctrl_fields(payload)
+                        {
+                            let ack = fortinet_proto::build_ppp_ctrl_packet(LCP_CONF_ACK, id, body);
+                            let _ = tls
+                                .write_all(&f5_proto::encode_f5_ppp_frame(PPP_PROTO_IPCP, &ack))
+                                .and_then(|_| tls.flush());
                         }
                     }
                 }
@@ -4498,7 +4645,7 @@ Cookie: {}\r\n\r\n",
             self.fail_with("Please enter a valid username.".to_string());
             return;
         }
-        let stop_flag = self.runtime.lock().unwrap().stop_flag.clone();
+        let stop_flag = self.runtime.lock().unwrap_or_else(|e| e.into_inner()).stop_flag.clone();
         let Some((host_only_str, port)) = crate::models::parse_host_port(&profile.server, 443) else {
             self.fail_with("Invalid Array VPN server address.".to_string());
             return;
@@ -4574,7 +4721,7 @@ Cookie: {}\r\n\r\n",
             }
         };
         let status_code = resp.status().as_u16();
-        let cookies: Vec<String> = resp
+        let mut cookies: Vec<String> = resp
             .headers()
             .get_all(reqwest::header::SET_COOKIE)
             .iter()
@@ -4591,34 +4738,46 @@ Cookie: {}\r\n\r\n",
                 hidden_fields,
             } => {
                 let Some(code) = self.wait_for_sms(&prompt) else {
+                    for c in &mut cookies {
+                        c.zeroize();
+                    }
                     self.fail_with("2FA verification cancelled.".to_string());
                     return;
                 };
                 let action_url = match gp_auth::resolve_same_origin_https_action(&origin, &form_action) {
                     Ok(u) => u,
                     Err(e) => {
+                        for c in &mut cookies {
+                            c.zeroize();
+                        }
                         self.fail_with(e);
                         return;
                     }
                 };
                 let mut chal_form = hidden_fields;
                 chal_form.push((code_field, code));
-                let cookie_hdr = cookies
-                    .iter()
-                    .filter_map(|c| c.split(';').next().map(|s| s.trim().to_string()))
-                    .collect::<Vec<_>>()
-                    .join("; ");
+                let cookie_hdr = Zeroizing::new(
+                    cookies
+                        .iter()
+                        .filter_map(|c| c.split(';').next().map(|s| s.trim().to_string()))
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                );
                 let mut req2 = client.post(&action_url).form(&chal_form);
                 if !cookie_hdr.is_empty() {
-                    req2 = req2.header(reqwest::header::COOKIE, &cookie_hdr);
+                    req2 = req2.header(reqwest::header::COOKIE, cookie_hdr.as_str());
                 }
                 let resp2_res = req2.send();
                 for (_, v) in &mut chal_form {
                     v.zeroize();
                 }
+                drop(cookie_hdr);
                 let resp2 = match resp2_res {
                     Ok(r) => r,
                     Err(e) => {
+                        for c in &mut cookies {
+                            c.zeroize();
+                        }
                         self.fail_with(gp_auth::format_reqwest_error(
                             "Array VPN 2FA submission failed",
                             host_port,
@@ -4628,30 +4787,48 @@ Cookie: {}\r\n\r\n",
                     }
                 };
                 let s2 = resp2.status().as_u16();
-                let c2: Vec<String> = resp2
+                let mut c2: Vec<String> = resp2
                     .headers()
                     .get_all(reqwest::header::SET_COOKIE)
                     .iter()
                     .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
                     .collect();
                 let b2 = Zeroizing::new(gp_auth::read_response_text_limited(resp2, 2 * 1024 * 1024));
-                match array_proto::parse_array_login_response(s2, &c2, &b2) {
+                let outcome2 = array_proto::parse_array_login_response(s2, &c2, &b2);
+                for c in &mut c2 {
+                    c.zeroize();
+                }
+                drop(c2);
+                match outcome2 {
                     ArrayLoginOutcome::Authenticated { session_cookie } => session_cookie,
                     ArrayLoginOutcome::Error(e) => {
+                        for c in &mut cookies {
+                            c.zeroize();
+                        }
                         self.fail_with(e);
                         return;
                     }
                     ArrayLoginOutcome::Challenge { .. } => {
+                        for c in &mut cookies {
+                            c.zeroize();
+                        }
                         self.fail_with("Array VPN gateway rejected the verification code.".to_string());
                         return;
                     }
                 }
             }
             ArrayLoginOutcome::Error(e) => {
+                for c in &mut cookies {
+                    c.zeroize();
+                }
                 self.fail_with(e);
                 return;
             }
         };
+        for c in &mut cookies {
+            c.zeroize();
+        }
+        drop(cookies);
 
         let session_cookie = Zeroizing::new(session_cookie);
         let cookie_header = Zeroizing::new(format!("AN_global_var_cookie={}", session_cookie.as_str()));
@@ -5147,17 +5324,35 @@ fn build_android_no_redirect_http_client(
     b.build().map_err(|e| e.to_string())
 }
 
-fn read_exact_interruptible<R: Read>(
+/// Parses an RFC 1661 PPP control packet (`[code: u8][id: u8][len: u16 BE][data...]`)
+/// enforcing `4 <= len <= payload.len()` so trailing PPP padding is excluded cleanly.
+fn parse_ppp_ctrl_fields(payload: &[u8]) -> Option<(u8, u8, &[u8])> {
+    if payload.len() < 4 {
+        return None;
+    }
+    let ctrl_len = u16::from_be_bytes([payload[2], payload[3]]) as usize;
+    if ctrl_len < 4 || ctrl_len > payload.len() {
+        return None;
+    }
+    Some((payload[0], payload[1], &payload[4..ctrl_len]))
+}
+
+fn read_exact_with_deadline<R: Read>(
     reader: &mut R,
     buf: &mut [u8],
     stop_flag: &AtomicBool,
+    deadline: Instant,
 ) -> Result<(), std::io::Error> {
-    const MAX_STALL_DURATION: Duration = Duration::from_secs(15);
     let mut offset = 0;
-    let mut last_progress = Instant::now();
     while offset < buf.len() {
         if stop_flag.load(Ordering::SeqCst) {
             return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "stopped"));
+        }
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "tunnel read timed out",
+            ));
         }
         match reader.read(&mut buf[offset..]) {
             Ok(0) => {
@@ -5165,18 +5360,11 @@ fn read_exact_interruptible<R: Read>(
             }
             Ok(n) => {
                 offset += n;
-                last_progress = Instant::now();
             }
             Err(e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut =>
             {
-                if last_progress.elapsed() >= MAX_STALL_DURATION {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "tunnel read stalled for 15s",
-                    ));
-                }
                 continue;
             }
             Err(e) => return Err(e),
@@ -5185,33 +5373,67 @@ fn read_exact_interruptible<R: Read>(
     Ok(())
 }
 
+fn read_exact_interruptible<R: Read>(
+    reader: &mut R,
+    buf: &mut [u8],
+    stop_flag: &AtomicBool,
+) -> Result<(), std::io::Error> {
+    read_exact_with_deadline(reader, buf, stop_flag, Instant::now() + Duration::from_secs(15))
+}
+
 fn extract_bare_host_android(server: &str) -> String {
     crate::models::extract_bare_host_common(server)
 }
 
-fn pick_fastest_gateway(gateways: &[GatewayOption], skip_direct_probe: bool) -> GatewayOption {
+fn is_routable_probe_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => gp_auth::is_usable_tunnel_ipv4(v4) && !v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => {
+            !v6.is_unspecified()
+                && !v6.is_loopback()
+                && !v6.is_multicast()
+                && (v6.segments()[0] & 0xffc0) != 0xfe80
+        }
+    }
+}
+
+fn pick_fastest_gateway(
+    gateways: &[GatewayOption],
+    skip_direct_probe: bool,
+    stop_flag: &AtomicBool,
+) -> GatewayOption {
     if gateways.len() <= 1 {
         return gateways[0].clone();
     }
     let min_prio = gateways.iter().filter_map(|g| g.priority).min();
     let candidates: Vec<&GatewayOption> = match min_prio {
-        Some(p) => gateways.iter().filter(|g| g.priority == Some(p)).collect(),
-        None => gateways.iter().collect(),
+        Some(p) => gateways.iter().filter(|g| g.priority == Some(p)).take(12).collect(),
+        None => gateways.iter().take(12).collect(),
     };
-    if skip_direct_probe {
+    if skip_direct_probe || stop_flag.load(Ordering::SeqCst) {
         return candidates[0].clone();
     }
+    let overall_deadline = Instant::now() + Duration::from_secs(4);
     let mut best = candidates[0];
     let mut best_rtt = Duration::from_secs(10);
     for gw in candidates {
+        if stop_flag.load(Ordering::SeqCst) || Instant::now() >= overall_deadline {
+            break;
+        }
         if let Some((host, port)) = crate::models::parse_host_port(&gw.host, 443)
             && let Some(addr) = (host.as_str(), port)
                 .to_socket_addrs()
                 .ok()
-                .and_then(|mut it| it.next())
+                .and_then(|mut it| it.find(|a| is_routable_probe_ip(a.ip())))
         {
+            let rem = overall_deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(650));
+            if rem.is_zero() {
+                break;
+            }
             let start = Instant::now();
-            if TcpStream::connect_timeout(&addr, Duration::from_millis(650)).is_ok() {
+            if TcpStream::connect_timeout(&addr, rem).is_ok() {
                 let rtt = start.elapsed();
                 if rtt < best_rtt {
                     best_rtt = rtt;
@@ -5845,7 +6067,7 @@ pub fn jni_get_current_wifi_ssid() -> Option<String> {
 }
 
 pub fn register_sms_app_handle(handle: tauri::AppHandle) {
-    *SMS_OTP_APP_HANDLE.lock().unwrap() = Some(handle);
+    *SMS_OTP_APP_HANDLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
 }
 
 static LAST_TILE_STATE: LazyLock<Mutex<Option<(i32, String)>>> =
@@ -5894,8 +6116,193 @@ pub fn jni_update_tile_state(state_code: i32, subtitle: &str) {
     let _ = &context_obj;
 }
 
+/// Returns whether Android in-app APK self-update is permitted for this build/install source.
+pub fn jni_is_self_update_supported() -> bool {
+    let ctx = ndk_context::android_context();
+    let Ok(vm) = (unsafe { JavaVM::from_raw(ctx.vm().cast()) }) else {
+        return false;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return false;
+    };
+    let context_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
+    let supported = env
+        .with_local_frame(16, |env| -> jni::errors::Result<Option<bool>> {
+            Ok((|| -> Option<bool> {
+                let cls = jni_load_bridge_class(env, &context_obj, "org.gpclientopen.desktop.VpnBridge")?;
+                env.call_static_method(
+                    cls,
+                    "isSelfUpdateSupported",
+                    "(Landroid/content/Context;)Z",
+                    &[JValue::Object(&context_obj)],
+                )
+                .ok()?
+                .z()
+                .ok()
+            })())
+        })
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    clear_jni_exception(&mut env);
+    let _ = &context_obj;
+    supported
+}
+
+/// Verifies (packageName, versionCode, signing certificate digest) and launches the Android
+/// PackageInstaller for a downloaded APK staged under `<cacheDir>/apk_updates/`.
+pub fn jni_install_downloaded_apk(apk_path: &std::path::Path) -> Result<String, String> {
+    let path_str = apk_path.to_string_lossy().to_string();
+    let ctx = ndk_context::android_context();
+    let vm = unsafe { JavaVM::from_raw(ctx.vm().cast()) }
+        .map_err(|e| format!("Failed to acquire Android JVM: {e}"))?;
+    let mut env = vm
+        .attach_current_thread()
+        .map_err(|e| format!("Failed to attach JNI thread: {e}"))?;
+    let context_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
+    let raw = env
+        .with_local_frame(16, |env| -> jni::errors::Result<Option<String>> {
+            Ok((|| -> Option<String> {
+                let cls = jni_load_bridge_class(env, &context_obj, "org.gpclientopen.desktop.VpnBridge")?;
+                let j_path = env.new_string(&path_str).ok()?;
+                let out_obj = env
+                    .call_static_method(
+                        cls,
+                        "installDownloadedApk",
+                        "(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;",
+                        &[JValue::Object(&context_obj), JValue::Object(&j_path)],
+                    )
+                    .ok()?
+                    .l()
+                    .ok()?;
+                let j_str = JString::from(out_obj);
+                env.get_string(&j_str).ok().map(|s| s.to_string_lossy().into_owned())
+            })())
+        })
+        .ok()
+        .flatten();
+    clear_jni_exception(&mut env);
+    let _ = &context_obj;
+    match raw.as_deref() {
+        Some("launched") => Ok("launched".to_string()),
+        Some("permission_required") => Ok("permission_required".to_string()),
+        Some(other) => Err(other
+            .strip_prefix("error:")
+            .unwrap_or(other)
+            .trim()
+            .to_string()),
+        None => Err("Failed to invoke Android APK installer bridge.".to_string()),
+    }
+}
+
+/// Opens the native Android Share Sheet for an exported file staged under `<cacheDir>/exports/`.
+pub fn jni_share_exported_file(file_path: &std::path::Path, mime_type: &str) -> bool {
+    let path_str = file_path.to_string_lossy().to_string();
+    let ctx = ndk_context::android_context();
+    let Ok(vm) = (unsafe { JavaVM::from_raw(ctx.vm().cast()) }) else {
+        return false;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return false;
+    };
+    let context_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
+    let ok = env
+        .with_local_frame(16, |env| -> jni::errors::Result<Option<bool>> {
+            Ok((|| -> Option<bool> {
+                let cls = jni_load_bridge_class(env, &context_obj, "org.gpclientopen.desktop.VpnBridge")?;
+                let j_path = env.new_string(&path_str).ok()?;
+                let j_mime = env.new_string(mime_type).ok()?;
+                env.call_static_method(
+                    cls,
+                    "shareExportedFile",
+                    "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Z",
+                    &[
+                        JValue::Object(&context_obj),
+                        JValue::Object(&j_path),
+                        JValue::Object(&j_mime),
+                    ],
+                )
+                .ok()?
+                .z()
+                .ok()
+            })())
+        })
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    clear_jni_exception(&mut env);
+    let _ = &context_obj;
+    ok
+}
+
+/// Copies a secret string to the Android clipboard marked `EXTRA_IS_SENSITIVE = true` (API 33+)
+/// and schedules automatic native clearing after `ttl_seconds`.
+pub fn jni_copy_secret_to_clipboard(secret: &str, ttl_seconds: u32) -> bool {
+    let ctx = ndk_context::android_context();
+    let Ok(vm) = (unsafe { JavaVM::from_raw(ctx.vm().cast()) }) else {
+        return false;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return false;
+    };
+    let context_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
+    let ok = env
+        .with_local_frame(16, |env| -> jni::errors::Result<Option<bool>> {
+            Ok((|| -> Option<bool> {
+                let cls = jni_load_bridge_class(env, &context_obj, "org.gpclientopen.desktop.VpnBridge")?;
+                let j_secret = env.new_string(secret).ok()?;
+                env.call_static_method(
+                    cls,
+                    "copySecretToClipboard",
+                    "(Landroid/content/Context;Ljava/lang/String;I)Z",
+                    &[
+                        JValue::Object(&context_obj),
+                        JValue::Object(&j_secret),
+                        JValue::Int(ttl_seconds as i32),
+                    ],
+                )
+                .ok()?
+                .z()
+                .ok()
+            })())
+        })
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    clear_jni_exception(&mut env);
+    let _ = &context_obj;
+    ok
+}
+
+/// Immediately clears the Android clipboard if it still holds the last copied sensitive secret.
+pub fn jni_clear_secret_clipboard() {
+    let ctx = ndk_context::android_context();
+    let Ok(vm) = (unsafe { JavaVM::from_raw(ctx.vm().cast()) }) else {
+        return;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return;
+    };
+    let context_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
+    let _ = env.with_local_frame(16, |env| -> jni::errors::Result<()> {
+        if let Some(cls) =
+            jni_load_bridge_class(env, &context_obj, "org.gpclientopen.desktop.VpnBridge")
+        {
+            let _ = env.call_static_method(
+                cls,
+                "clearSecretClipboard",
+                "(Landroid/content/Context;)V",
+                &[JValue::Object(&context_obj)],
+            );
+        }
+        Ok(())
+    });
+    clear_jni_exception(&mut env);
+    let _ = &context_obj;
+}
+
 /// Launches the embedded FLAG_SECURE Android SAML WebView Activity (`SamlAuthActivity`).
-pub fn jni_launch_saml_auth(login_url: &str, expected_host: &str) -> bool {
+pub fn jni_launch_saml_auth(login_url: &str, expected_host: &str, proxy_url: &str) -> bool {
     if !login_url.trim().to_ascii_lowercase().starts_with("https://") {
         return false;
     }
@@ -5913,14 +6320,16 @@ pub fn jni_launch_saml_auth(login_url: &str, expected_host: &str) -> bool {
                 let cls = jni_load_bridge_class(env, &context_obj, "org.gpclientopen.desktop.VpnBridge")?;
                 let j_url = env.new_string(login_url.trim()).ok()?;
                 let j_host = env.new_string(expected_host.trim()).ok()?;
+                let j_proxy = env.new_string(proxy_url.trim()).ok()?;
                 env.call_static_method(
                     cls,
                     "launchSamlAuth",
-                    "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Z",
+                    "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z",
                     &[
                         JValue::Object(&context_obj),
                         JValue::Object(&j_url),
                         JValue::Object(&j_host),
+                        JValue::Object(&j_proxy),
                     ],
                 )
                 .ok()?
@@ -5950,12 +6359,33 @@ pub extern "system" fn Java_org_gpclientopen_desktop_VpnBridge_nativeOnSamlCallb
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default(),
         );
+        clear_jni_exception(&mut env);
         let user_raw = env
             .get_string(&username)
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
+        clear_jni_exception(&mut env);
+
+        let cancel_on_failure = |log_msg: Option<&str>| {
+            let handle_opt = SMS_OTP_APP_HANDLE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(app_handle) = handle_opt
+                && let Some(st) = app_handle.try_state::<crate::commands::AppState>()
+            {
+                if let Some(msg) = log_msg {
+                    st.backend.emit_external_log("ERROR", msg.to_string());
+                }
+                st.backend.cancel_saml();
+            }
+        };
+
         let trimmed = raw.trim();
         if trimmed.is_empty() {
+            cancel_on_failure(Some(
+                "[GPClient Open] Received empty SAML callback payload; cancelling SSO challenge.",
+            ));
             return;
         }
 
@@ -5967,21 +6397,9 @@ pub extern "system" fn Java_org_gpclientopen_desktop_VpnBridge_nativeOnSamlCallb
                 if let Some((u, c)) = gp_auth::parse_saml_callback_url(trimmed) {
                     (Zeroizing::new(c), u)
                 } else {
-                    // Unblock wait_for_saml() instead of silently returning and permanently deadlocking.
-                    let handle_opt = SMS_OTP_APP_HANDLE
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                    if let Some(app_handle) = handle_opt
-                        && let Some(st) = app_handle.try_state::<crate::commands::AppState>()
-                    {
-                        st.backend.emit_external_log(
-                            "ERROR",
-                            "[GPClient Open] SAML callback URI could not be parsed; cancelling SSO challenge."
-                                .to_string(),
-                        );
-                        st.backend.cancel_saml();
-                    }
+                    cancel_on_failure(Some(
+                        "[GPClient Open] SAML callback URI could not be parsed; cancelling SSO challenge.",
+                    ));
                     return;
                 }
             } else {
@@ -6005,7 +6423,9 @@ pub extern "system" fn Java_org_gpclientopen_desktop_VpnBridge_nativeOnSamlCallb
                 "[GPClient Open] Captured SAML SSO session token from embedded Android WebView."
                     .to_string(),
             );
-            let _ = st.backend.submit_saml(&cookie, parsed_user.as_deref());
+            if st.backend.submit_saml(&cookie, parsed_user.as_deref()).is_err() {
+                st.backend.cancel_saml();
+            }
         }
     }));
 }

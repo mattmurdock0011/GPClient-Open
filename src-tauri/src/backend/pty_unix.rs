@@ -262,6 +262,7 @@ impl UnixPtyProcess {
         }
         if let Ok(mut guard) = self.child.lock()
             && let Some(c) = guard.as_mut()
+            && matches!(c.try_wait(), Ok(None))
         {
             if let Ok(pid) = i32::try_from(self.pid)
                 && pid > 0
@@ -288,9 +289,9 @@ impl Drop for UnixPtyProcess {
         if let Ok(mut stdin_guard) = self.stdin.lock() {
             *stdin_guard = None;
         }
-        if self.is_running()
-            && let Ok(mut guard) = self.child.lock()
+        if let Ok(mut guard) = self.child.lock()
             && let Some(c) = guard.as_mut()
+            && matches!(c.try_wait(), Ok(None))
         {
             if let Ok(pid) = i32::try_from(self.pid)
                 && pid > 0

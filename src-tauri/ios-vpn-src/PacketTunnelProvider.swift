@@ -51,7 +51,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         guard let parsed = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
-              let profileId = parsed["profileId"] as? String,
+              let _ = parsed["profileId"] as? String,
               let server = parsed["server"] as? String
         else {
             completionHandler(NSError(
@@ -62,7 +62,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return
         }
 
-        let _ = IosSecurityBridge.loadSecret(account: profileId)
         let proxyUrl = ((parsed["proxyUrl"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         stateLock.lock()
         self.activeGatewayHost = server
@@ -87,11 +86,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 return
             }
             // Apple requires tunnelRemoteAddress to be a numeric IP literal (never a raw URL/hostname).
-            let remoteAddr: String
-            if proxyUrl.isEmpty {
-                remoteAddr = Self.resolveNumericAddress(server) ?? "127.0.0.1"
-            } else {
-                remoteAddr = Self.resolveNumericAddress(proxyUrl) ?? "127.0.0.1"
+            // Fail closed if DNS resolution fails rather than looping outer VPN traffic into 127.0.0.1.
+            let targetForRemote = proxyUrl.isEmpty ? server : proxyUrl
+            guard let remoteAddr = Self.resolveNumericAddress(targetForRemote) else {
+                completionHandler(NSError(
+                    domain: "org.gpclientopen.ios",
+                    code: 1005,
+                    userInfo: [NSLocalizedDescriptionKey: "Failed to resolve numeric IP address for VPN endpoint."]
+                ))
+                return
             }
 
             // Configure NEPacketTunnelNetworkSettings (IPv4 routes, IPv6 leak shield, DNS, MTU, Kill Switch)
@@ -100,14 +103,26 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
             let ipv4 = NEIPv4Settings(addresses: ["10.250.0.2"], subnetMasks: ["255.255.255.255"])
             let parsedIncludes = killSwitch ? [NEIPv4Route.default()] : includeCidrs.compactMap(Self.parseIpv4Route)
-            ipv4.includedRoutes = parsedIncludes.isEmpty ? [NEIPv4Route.default()] : parsedIncludes
-            ipv4.excludedRoutes = killSwitch ? [] : excludeCidrs.compactMap(Self.parseIpv4Route)
+            let effectiveIncludes = parsedIncludes.isEmpty ? [NEIPv4Route.default()] : parsedIncludes
+            let parsedExcludes = killSwitch ? [] : excludeCidrs.compactMap(Self.parseIpv4Route)
+            // Reject exclude sets that cover all traffic (e.g. 0.0.0.0/0), preventing a zero-route bypass TUN.
+            let excludeCoversAll = parsedExcludes.contains { $0.destinationAddress == "0.0.0.0" && $0.destinationSubnetMask == "0.0.0.0" }
+            if !killSwitch && excludeCoversAll {
+                completionHandler(NSError(
+                    domain: "org.gpclientopen.ios",
+                    code: 1006,
+                    userInfo: [NSLocalizedDescriptionKey: "Exclude routes cover all include routes; refusing to create a zero-route bypass tunnel."]
+                ))
+                return
+            }
+            ipv4.includedRoutes = effectiveIncludes
+            ipv4.excludedRoutes = parsedExcludes
             settings.ipv4Settings = ipv4
 
             let hasSplitDefaultPair = includeCidrs.contains("0.0.0.0/1") && includeCidrs.contains("128.0.0.0/1")
             let isFullIpv4Tunnel = killSwitch
-                || includeCidrs.isEmpty
-                || includeCidrs.contains("0.0.0.0/0")
+                || parsedIncludes.isEmpty
+                || effectiveIncludes.contains { $0.destinationAddress == "0.0.0.0" && $0.destinationSubnetMask == "0.0.0.0" }
                 || hasSplitDefaultPair
             if isFullIpv4Tunnel {
                 let ipv6 = NEIPv6Settings(addresses: ["fd00:4750::2"], networkPrefixLengths: [128])
@@ -131,7 +146,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 settings.dnsSettings = sinkDns
             }
 
-            os_log("Applying NEPacketTunnelNetworkSettings for %{public}@ (MTU=%d)", log: self.logger, type: .info, server, mtu)
+            os_log("Applying NEPacketTunnelNetworkSettings for %{private}@ (MTU=%d)", log: self.logger, type: .info, server, mtu)
             self.setTunnelNetworkSettings(settings) { [weak self] error in
                 guard let self else {
                     completionHandler(error ?? NSError(domain: "org.gpclientopen.ios", code: 1004))

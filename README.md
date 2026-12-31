@@ -50,7 +50,7 @@ All official installers, portable archives, and signed Android APKs are publishe
 | **Windows (x64)** | `.exe` (NSIS), `.msi`, **Portable `.zip`** | Built-in SHA-256-verified OpenConnect + Wintun runtime (zero-setup / offline ready) & in-app SHA-256 updater |
 | **macOS** | Apple Silicon (`arm64`) `.dmg` & Intel (`x64`) `.dmg` | Install OpenConnect via `brew install openconnect` |
 | **Linux (x64)** | `.AppImage`, `.deb`, `.rpm` | Install OpenConnect via `sudo apt install openconnect` |
-| **Android (ARM64 + ARMv7)** | Signed Universal `.apk` (Play Store `.aab` local build) | Rootless `VpnService` engine — zero external binaries required |
+| **Android (ARM64 + ARMv7)** | Signed Universal `.apk` (Play Store `.aab` via `--play-store`) | Rootless `VpnService` engine + direct in-app SHA-256 & signing-cert-verified APK updater (zero external binaries required) |
 | **iOS (iPhone / iPad)** | Source Foundation (`NEPacketTunnelProvider` + Rust FFI) | Build & sign on macOS with Xcode — see [`docs/IOS_BUILD_GUIDE.md`](docs/IOS_BUILD_GUIDE.md) |
 
 ```bash

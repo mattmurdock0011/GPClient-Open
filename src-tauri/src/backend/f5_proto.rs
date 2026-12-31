@@ -11,6 +11,9 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+static FORM_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)<form\b[^>]*>.*?</form>"#).unwrap()
+});
 static FORM_ACTION_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?is)<form[^>]+action\s*=\s*["']([^"']+)["']"#).unwrap()
 });
@@ -72,6 +75,25 @@ pub fn extract_mrh_session(set_cookies: &[String]) -> Option<String> {
     None
 }
 
+fn decode_html_entities(raw: &str) -> String {
+    raw.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+fn is_cancel_submit(name: &str, value: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    let v = value.to_ascii_lowercase();
+    n.contains("cancel")
+        || n.contains("reset")
+        || n.contains("back")
+        || v.contains("cancel")
+        || v.contains("reset")
+}
+
 fn parse_tag_attrs(tag: &str) -> Vec<(String, String)> {
     ATTR_RE
         .captures_iter(tag)
@@ -81,7 +103,7 @@ fn parse_tag_attrs(tag: &str) -> Vec<(String, String)> {
                 .get(2)
                 .or_else(|| c.get(3))
                 .or_else(|| c.get(4))
-                .map(|m| m.as_str().to_string())
+                .map(|m| decode_html_entities(m.as_str()))
                 .unwrap_or_default();
             Some((k, v))
         })
@@ -140,6 +162,28 @@ pub fn parse_f5_login_response(
         );
     }
 
+    if let Some(cap) = ERR_RE.captures(body)
+        && let Some(msg) = cap.get(1)
+    {
+        let clean = msg.as_str().trim();
+        if !clean.is_empty() {
+            return F5LoginOutcome::Error(format!("F5 BIG-IP login failed: {clean}"));
+        }
+    }
+
+    let form_scope = FORM_BLOCK_RE
+        .find_iter(body)
+        .map(|m| m.as_str())
+        .find(|f| {
+            let fl = f.to_ascii_lowercase();
+            fl.contains("_f5_challenge")
+                || fl.contains("passcode")
+                || fl.contains("otp")
+                || fl.contains("token")
+                || fl.contains("sms")
+        })
+        .or_else(|| FORM_BLOCK_RE.find(body).map(|m| m.as_str()));
+
     let looks_like_2fa = lower.contains("_f5_challenge")
         || lower.contains("passcode")
         || lower.contains("otp")
@@ -149,18 +193,18 @@ pub fn parse_f5_login_response(
         || lower.contains("two-factor")
         || lower.contains("mfa");
 
-    if looks_like_2fa {
+    if looks_like_2fa && let Some(scope) = form_scope {
         let form_action = FORM_ACTION_RE
-            .captures(body)
+            .captures(scope)
             .and_then(|c| c.get(1))
-            .map(|m| m.as_str().trim().to_string())
+            .map(|m| decode_html_entities(m.as_str().trim()))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "/my.policy".to_string());
 
         let mut hidden_fields = Vec::new();
         let mut code_field = String::new();
 
-        for m in INPUT_TAG_RE.find_iter(body) {
+        for m in INPUT_TAG_RE.find_iter(scope) {
             let attrs = parse_tag_attrs(m.as_str());
             let itype = attrs
                 .iter()
@@ -177,10 +221,10 @@ pub fn parse_f5_login_response(
                 .find(|(k, _)| k == "value")
                 .map(|(_, v)| v.clone())
                 .unwrap_or_default();
-            if name.is_empty() {
+            if name.is_empty() || itype == "reset" || itype == "button" {
                 continue;
             }
-            if itype == "hidden" || itype == "submit" {
+            if itype == "hidden" || (itype == "submit" && !is_cancel_submit(&name, &value)) {
                 hidden_fields.push((name, value));
             } else if (itype == "password" || itype == "text" || itype == "tel" || itype == "number")
                 && code_field.is_empty()
@@ -189,24 +233,18 @@ pub fn parse_f5_login_response(
             }
         }
 
-        if code_field.is_empty() {
-            code_field = "_F5_challenge".to_string();
-        }
-        return F5LoginOutcome::Challenge {
-            prompt: "Enter your F5 BIG-IP APM verification code".to_string(),
-            form_action,
-            code_field,
-            hidden_fields,
-        };
-    }
-
-    if let Some(cap) = ERR_RE.captures(body)
-        && let Some(msg) = cap.get(1) {
-            let clean = msg.as_str().trim();
-            if !clean.is_empty() {
-                return F5LoginOutcome::Error(format!("F5 BIG-IP login failed: {clean}"));
+        if !code_field.is_empty() || scope.to_ascii_lowercase().contains("_f5_challenge") {
+            if code_field.is_empty() {
+                code_field = "_F5_challenge".to_string();
             }
+            return F5LoginOutcome::Challenge {
+                prompt: "Enter your F5 BIG-IP APM verification code".to_string(),
+                form_action,
+                code_field,
+                hidden_fields,
+            };
         }
+    }
 
     F5LoginOutcome::Error(
         "F5 BIG-IP login did not reach webtop (verify username, password, or APM policy)."
@@ -279,14 +317,12 @@ pub fn parse_f5_vpn_profile_xml(xml: &str, fallback_session: &str) -> Result<F5T
                 }
             }
             t if t.starts_with("LAN") && !t.to_ascii_lowercase().contains("exclude") => {
-                parse_f5_route_list(text, &mut prof.include_routes);
-                prof.include_routes.truncate(512);
+                parse_f5_route_list(text, &mut prof.include_routes, 512);
             }
             t if (t.starts_with("LAN") || t.to_ascii_lowercase().contains("route") || t.to_ascii_lowercase().contains("ip"))
                 && t.to_ascii_lowercase().contains("exclude") =>
             {
-                parse_f5_route_list(text, &mut prof.exclude_routes);
-                prof.exclude_routes.truncate(512);
+                parse_f5_route_list(text, &mut prof.exclude_routes, 512);
             }
             _ => {}
         }
@@ -298,29 +334,39 @@ pub fn parse_f5_vpn_profile_xml(xml: &str, fallback_session: &str) -> Result<F5T
     Ok(prof)
 }
 
-fn parse_f5_route_list(raw: &str, dest: &mut Vec<String>) {
+fn parse_f5_route_list(raw: &str, dest: &mut Vec<String>, max_routes: usize) {
+    if dest.len() >= max_routes {
+        return;
+    }
+    let mut seen: std::collections::HashSet<String> = dest.iter().cloned().collect();
     // Supports mixed "10.0.0.0/255.0.0.0", "10.0.0.0/8", and space-separated pairs "10.0.0.0 255.0.0.0"
     for entry in raw.split([',', ';', '\n', '\r']) {
+        if dest.len() >= max_routes {
+            break;
+        }
         let parts: Vec<&str> = entry.split_whitespace().collect();
         let mut i = 0;
-        while i < parts.len() {
+        while i < parts.len() && dest.len() < max_routes {
             if let Some((ip_str, mask_str)) = parts[i].split_once('/') {
                 if let Some(cidr) = pair_to_cidr(ip_str.trim(), mask_str.trim())
-                    && !dest.contains(&cidr) {
-                        dest.push(cidr);
-                    }
+                    && seen.insert(cidr.clone())
+                {
+                    dest.push(cidr);
+                }
                 i += 1;
             } else if i + 1 < parts.len() && is_contiguous_ipv4_mask(parts[i + 1]) {
                 if let Some(cidr) = pair_to_cidr(parts[i], parts[i + 1])
-                    && !dest.contains(&cidr) {
-                        dest.push(cidr);
-                    }
+                    && seen.insert(cidr.clone())
+                {
+                    dest.push(cidr);
+                }
                 i += 2;
             } else {
                 if let Some(cidr) = pair_to_cidr(parts[i], "32")
-                    && !dest.contains(&cidr) {
-                        dest.push(cidr);
-                    }
+                    && seen.insert(cidr.clone())
+                {
+                    dest.push(cidr);
+                }
                 i += 1;
             }
         }

@@ -29,7 +29,7 @@ GPClient Open uses Android's `VpnService` API strictly to provide its core funct
 - **Camera / Photo Picker (QR Profile Import):** Used strictly on-device to decode a QR code you point the camera at or select from your gallery. Images are never uploaded or stored.
 - **Biometrics (Android):** Handled solely by Android `BiometricPrompt` to unlock the app or authorize password export. GPClient Open never accesses biometric templates.
 - **Wi-Fi Network Name (SSID):** Read locally only if you configure *Trusted Wi-Fi Automation* rules.
-- **Update Check:** When enabled (*Settings → About*), the app makes a read-only HTTPS GET request to the GitHub Releases API (`api.github.com/repos/mattmurdock0011/GPClient-Open/releases/latest`) to check whether a newer open-source release is available.
+- **Update Check & In-App Update Download:** When enabled (*Settings → About*), the app makes a read-only HTTPS GET request to the GitHub Releases API (`api.github.com/repos/mattmurdock0011/GPClient-Open/releases/latest`) to check whether a newer open-source release is available. If you explicitly click *Download & Install* (on Desktop or on direct GitHub Release Android APKs), the app downloads the release installer/APK and `SHA256SUMS.txt` directly from GitHub Releases and verifies the cryptographic SHA-256 digest (plus package ID, `versionCode`, and exact signing certificate on Android) before handing off to the OS installer. Google Play builds omit `REQUEST_INSTALL_PACKAGES` and receive updates exclusively through Google Play.
 - **Network & DNS / IPv6 Check (User-Initiated):** Only when you explicitly tap *Run Network Check* under *Settings → Diagnostics*, the app sends lightweight HTTPS GET requests to `api4.ipify.org` and `api6.ipify.org` (`?format=text`, through your configured corporate proxy if set) to determine whether your public IPv4/IPv6 address is routed through the VPN.
 
 ### 5. Data Sharing & Third Parties
@@ -39,8 +39,10 @@ GPClient Open shares **zero** personal data with third parties, advertisers, or 
 You can delete any saved profile and its encrypted credentials at any time inside the app, clear logs from *Diagnostics*, or uninstall the application to remove all local data permanently.
 
 ### 7. Contact
-For privacy questions or security disclosures, open an issue at:  
+For privacy questions, open an issue at:  
 https://github.com/mattmurdock0011/GPClient-Open/issues
+
+For security vulnerabilities, **do not** open a public issue — please use [GitHub Private Vulnerability Reporting](https://github.com/mattmurdock0011/GPClient-Open/security/advisories/new) as described in [`SECURITY.md`](SECURITY.md).
 
 ---
 
@@ -66,8 +68,8 @@ GPClient Open, Android `VpnService` API'sini yalnızca temel VPN istemcisi işle
 - **Kamera / Galeri (QR Profil Aktarımı):** QR kod okuma işlemi tamamen cihaz içinde yapılır; görüntü kaydedilmez veya yüklenmez.
 - **Biyometrik Kilit:** Yalnızca Android `BiometricPrompt` üzerinden yerel kilit açma/doğrulama için kullanılır; biyometrik veriye erişilmez.
 - **Wi-Fi Adı (SSID):** Yalnızca *Güvenilir Wi-Fi Otomasyonu* kuralı tanımlandığında yerel olarak okunur.
-- **Güncelleme Denetimi:** Açık bırakıldığında yeni sürüm kontrolü için GitHub Releases API'sine (`api.github.com`) salt-okunur GET isteği gönderilir.
+- **Güncelleme Denetimi ve Uygulama İçi İndirme:** Açık bırakıldığında yeni sürüm kontrolü için GitHub Releases API'sine (`api.github.com`) salt-okunur GET isteği gönderilir. *İndir ve Kur* düğmesine bastığınızda (Masaüstü veya doğrudan GitHub Release Android APK sürümlerinde) kurulum/APK dosyası ve `SHA256SUMS.txt` doğrudan GitHub Releases üzerinden indirilip kriptografik SHA-256 özeti (Android'de ayrıca paket adı, `versionCode` ve birebir imza sertifikası) doğrulanarak sistem yükleyicisine aktarılır. Google Play derlemelerinde `REQUEST_INSTALL_PACKAGES` izni kaldırılır.
 - **Ağ ve DNS / IPv6 Denetimi (Kullanıcı Tetikli):** Yalnızca *Ayarlar → Tanılama* altından *Ağ Denetimini Çalıştır* düğmesine bastığınızda, genel IPv4/IPv6 çıkışınızın VPN üzerinden geçip geçmediğini kontrol etmek için `api4.ipify.org` ve `api6.ipify.org` (`?format=text`, proxy tanımlıysa proxy üzerinden) adreslerine HTTPS GET isteği gönderilir.
 
-### 5. Veri Paylaşımı ve Silme
-GPClient Open üçüncü taraflarla hiçbir kişisel veri paylaşmaz. Tüm profilleri, şifreleri ve günlükleri uygulama içinden silebilir veya uygulamayı kaldırarak cihazdaki tüm verileri kalıcı olarak temizleyebilirsiniz.
+### 5. Veri Paylaşımı, Silme ve İletişim
+GPClient Open üçüncü taraflarla hiçbir kişisel veri paylaşmaz. Tüm profilleri, şifreleri ve günlükleri uygulama içinden silebilir veya uygulamayı kaldırarak cihazdaki tüm verileri kalıcı olarak temizleyebilirsiniz. Güvenlik açıkları için herkese açık issue açmayın; [`SECURITY.md`](SECURITY.md) dosyasındaki [GitHub Özel Güvenlik Bildirimi](https://github.com/mattmurdock0011/GPClient-Open/security/advisories/new) kanalını kullanın.

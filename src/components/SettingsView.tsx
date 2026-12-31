@@ -42,6 +42,8 @@ interface SettingsViewProps {
   biometricAvailable: boolean;
   setupHint: string | null;
   dict: Dictionary;
+  withBiometricGuard: <T>(fn: () => Promise<T>) => Promise<T>;
+  onUpdateError: (err: string | null) => void;
   onUpdateSettings: (partial: Partial<AppSettings>) => Promise<void>;
   onResetSettings: () => Promise<void>;
   onClearSessionHistory: () => Promise<void>;
@@ -83,6 +85,8 @@ export function SettingsView({
   biometricAvailable,
   setupHint,
   dict,
+  withBiometricGuard,
+  onUpdateError,
   onUpdateSettings,
   onResetSettings,
   onClearSessionHistory,
@@ -154,7 +158,6 @@ export function SettingsView({
   const [hipScriptDraft, setHipScriptDraft] = useState(settings.hipScriptPath ?? "");
   const [ocPathDraft, setOcPathDraft] = useState(settings.openconnectPath ?? "");
   const [settingsError, setSettingsError] = useState<string | null>(null);
-  const bioToggleInFlightRef = useRef<boolean>(false);
 
   const latestDraftsRef = useRef({
     proxyUrl: proxyDraft,
@@ -271,25 +274,39 @@ export function SettingsView({
   const handleExportDiagnostics = async () => {
     try {
       const text = await vpnApi.exportSanitizedDiagnostics();
-      const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
       const stamp = new Date().toISOString().slice(0, 10);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `gpclient-diagnostics-${stamp}.txt`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
-      setResetMessage(dict.settings.diagnostics.exportDiagDone);
-      window.setTimeout(() => setResetMessage(null), 3000);
+      const outcome = await vpnApi.saveExportedFile(
+        `gpclient-diagnostics-${stamp}.txt`,
+        text,
+        "text/plain;charset=utf-8",
+        isMobile
+      );
+      if (outcome !== "cancelled") {
+        setResetMessage(dict.settings.diagnostics.exportDiagDone);
+        window.setTimeout(() => setResetMessage(null), 3000);
+      }
     } catch (err) {
       setDiagError(String(err));
     }
   };
 
   const isAndroid = envInfo?.os === "android";
-  const isMobile = isAndroid || envInfo?.os === "ios";
+  const isIos = envInfo?.os === "ios";
+  const isMobile = isAndroid || isIos;
+  const mobileEngineTitle = isIos
+    ? dict.settings.diagnostics.mobileEngineTitle
+    : dict.settings.diagnostics.androidEngineTitle;
+  const isUpdateActive = Boolean(
+    updateProgress &&
+      (updateProgress.stage === "downloading" ||
+        updateProgress.stage === "verifying" ||
+        updateProgress.stage === "launching")
+  );
+  const canSelfUpdate = Boolean(
+    (envInfo?.selfUpdateSupported ?? !isMobile) &&
+      updateInfo?.assetDownloadUrl &&
+      updateInfo?.assetName
+  );
 
   useEffect(() => {
     if (section !== "settings/connection") return;
@@ -656,11 +673,13 @@ export function SettingsView({
                     onChange={(e) => setProxyDraft(e.target.value)}
                     onBlur={() => {
                       if (proxyDraft !== (settings.proxyUrl ?? "")) {
+                        latestDraftsRef.current.savedProxyUrl = proxyDraft;
                         patch({ proxyUrl: proxyDraft });
                       }
                     }}
                     onKeyDown={(e) => {
                       if (e.key === "Enter" && proxyDraft !== (settings.proxyUrl ?? "")) {
+                        latestDraftsRef.current.savedProxyUrl = proxyDraft;
                         patch({ proxyUrl: proxyDraft });
                       }
                     }}
@@ -745,12 +764,12 @@ export function SettingsView({
                   onChange={(v) => patch({ androidKillSwitch: v })}
                 />
 
-                <div className="setting-row setting-row-inline">
+                <div className="setting-row">
                   <div className="setting-copy">
                     <span className="setting-title">{dict.settings.connection.alwaysOnTitle}</span>
                     <span className="setting-desc">{dict.settings.connection.alwaysOnDesc}</span>
                   </div>
-                  <div className="setting-control setting-control-inline">
+                  <div className="setting-control">
                     <button
                       type="button"
                       className="btn"
@@ -811,7 +830,11 @@ export function SettingsView({
                     {appsLoading ? (
                       <span className="setting-desc">{dict.settings.connection.splitAppsLoading}</span>
                     ) : (
-                      <div className="app-picker-list" role="list">
+                      <div
+                        className="app-picker-list"
+                        role="group"
+                        aria-label={dict.settings.connection.splitTunnelGroup}
+                      >
                         {installedApps
                           .filter((a) => {
                             const q = appFilter.trim().toLowerCase();
@@ -845,6 +868,7 @@ export function SettingsView({
             </section>
           )}
 
+          {!isIos && (
           <section className="section-block">
             <h2 className="section-heading">{dict.settings.connection.trustedWifiGroup}</h2>
             <div className="setting-group">
@@ -939,6 +963,7 @@ export function SettingsView({
               </div>
             </div>
           </section>
+          )}
 
           <section className="section-block">
             <h2 className="section-heading">{dict.settings.connection.openconnectGroup}</h2>
@@ -1037,11 +1062,13 @@ export function SettingsView({
                             onChange={(e) => setHipScriptDraft(e.target.value)}
                             onBlur={() => {
                               if (hipScriptDraft !== settings.hipScriptPath) {
+                                latestDraftsRef.current.savedHipScriptPath = hipScriptDraft;
                                 patch({ hipScriptPath: hipScriptDraft });
                               }
                             }}
                             onKeyDown={(e) => {
                               if (e.key === "Enter" && hipScriptDraft !== settings.hipScriptPath) {
+                                latestDraftsRef.current.savedHipScriptPath = hipScriptDraft;
                                 patch({ hipScriptPath: hipScriptDraft });
                               }
                             }}
@@ -1050,6 +1077,7 @@ export function SettingsView({
                           <button
                             type="button"
                             className="btn"
+                            aria-label={dict.common.browse}
                             disabled={lockedSet.has("allowDesktopHooks") || !settings.allowDesktopHooks}
                             onClick={handlePickHipScript}
                           >
@@ -1149,19 +1177,20 @@ export function SettingsView({
                   onLabel={dict.common.on}
                   offLabel={dict.common.off}
                   onChange={async (v) => {
-                    if (bioToggleInFlightRef.current) return;
-                    bioToggleInFlightRef.current = true;
                     setSettingsError(null);
                     try {
-                      const ok = await vpnApi.authenticateBiometric(
-                        dict.settings.auth.biometricLockTitle,
-                        dict.settings.auth.biometricLockDesc
+                      const ok = await withBiometricGuard(() =>
+                        vpnApi.authenticateBiometric(
+                          dict.settings.auth.biometricLockTitle,
+                          dict.settings.auth.biometricLockDesc
+                        )
                       );
                       if (ok) patch({ biometricLock: v });
                     } catch (err) {
-                      setSettingsError(String(err));
-                    } finally {
-                      bioToggleInFlightRef.current = false;
+                      const msg = String(err);
+                      if (!msg.includes("already active")) {
+                        setSettingsError(msg);
+                      }
                     }
                   }}
                 />
@@ -1543,7 +1572,7 @@ export function SettingsView({
               {isMobile ? (
                 <div className="setting-row setting-row-inline">
                   <div className="setting-copy">
-                    <span className="setting-title">{dict.settings.diagnostics.androidEngineTitle}</span>
+                    <span className="setting-title">{mobileEngineTitle}</span>
                     <span className="setting-desc">
                       {envInfo?.openconnectVersion || "Rust Native VPN Engine"}
                     </span>
@@ -1592,12 +1621,20 @@ export function SettingsView({
                       onChange={(e) => setOcPathDraft(e.target.value)}
                       onBlur={() => {
                         if (ocPathDraft !== settings.openconnectPath) {
-                          patch({ openconnectPath: ocPathDraft });
+                          latestDraftsRef.current.savedOpenconnectPath = ocPathDraft;
+                          setSettingsError(null);
+                          void onUpdateSettings({ openconnectPath: ocPathDraft })
+                            .then(() => onRefreshEnv())
+                            .catch((err) => setSettingsError(String(err)));
                         }
                       }}
                       onKeyDown={(e) => {
                         if (e.key === "Enter" && ocPathDraft !== settings.openconnectPath) {
-                          patch({ openconnectPath: ocPathDraft });
+                          latestDraftsRef.current.savedOpenconnectPath = ocPathDraft;
+                          setSettingsError(null);
+                          void onUpdateSettings({ openconnectPath: ocPathDraft })
+                            .then(() => onRefreshEnv())
+                            .catch((err) => setSettingsError(String(err)));
                         }
                       }}
                       spellCheck={false}
@@ -1688,7 +1725,7 @@ export function SettingsView({
               <div className="about-title-row">
                 <h1 className="about-title">{dict.appName}</h1>
                 <span className="about-version">
-                  v{envInfo?.appVersion || "1.9.12"}
+                  v{envInfo?.appVersion || "1.9.13"}
                 </span>
                 <span className="tag saved">{dict.settings.about.openSourceBadge}</span>
               </div>
@@ -1699,7 +1736,7 @@ export function SettingsView({
                 <button
                   type="button"
                   className="btn"
-                  disabled={checkingUpdate}
+                  disabled={checkingUpdate || isUpdateActive}
                   onClick={() => void onCheckUpdates()}
                 >
                   <IconRefresh size={14} />
@@ -1721,11 +1758,11 @@ export function SettingsView({
                           )}
                         </span>
                       </span>
-                      {!isMobile && updateInfo.assetDownloadUrl ? (
+                      {canSelfUpdate ? (
                         <button
                           type="button"
                           className="btn btn-primary"
-                          disabled={Boolean(updateProgress && updateProgress.stage !== "done")}
+                          disabled={isUpdateActive}
                           onClick={() => void onDownloadUpdate()}
                         >
                           <IconDownload size={14} />
@@ -1739,6 +1776,8 @@ export function SettingsView({
                               ? dict.settings.about.verifyingUpdate
                               : updateProgress && updateProgress.stage === "launching"
                               ? dict.settings.about.launchingUpdate
+                              : updateProgress && updateProgress.stage === "done"
+                              ? dict.settings.about.updateDoneBadge
                               : dict.settings.about.installUpdateBtn}
                           </span>
                         </button>
@@ -1746,9 +1785,12 @@ export function SettingsView({
                         <button
                           type="button"
                           className="btn btn-primary"
-                          onClick={() =>
-                            void vpnApi.openExternalUrl(updateInfo.releaseUrl).catch(() => {})
-                          }
+                          onClick={() => {
+                            onUpdateError(null);
+                            void vpnApi
+                              .openExternalUrl(updateInfo.releaseUrl)
+                              .catch((err) => onUpdateError(String(err)));
+                          }}
                         >
                           <IconDownload size={14} />
                           <span>{dict.settings.about.downloadUpdateBtn}</span>
@@ -1768,6 +1810,12 @@ export function SettingsView({
                   )
                 )}
               </div>
+              {updateProgress?.stage === "permission_required" && (
+                <div className="notice-banner" role="status" style={{ marginTop: 8 }}>
+                  <IconInfo size={16} />
+                  <span>{dict.settings.about.permissionRequiredUpdate}</span>
+                </div>
+              )}
               {updateError && <span className="field-error">{updateError}</span>}
             </div>
           </div>
@@ -1829,7 +1877,7 @@ export function SettingsView({
                 </div>
                 <div className="setting-row">
                   <span className="setting-title">
-                    {isMobile ? dict.settings.diagnostics.androidEngineTitle : "OpenConnect"}
+                    {isMobile ? mobileEngineTitle : "OpenConnect"}
                   </span>
                   <span className="setting-mono">{envInfo.openconnectVersion}</span>
                 </div>
@@ -1845,6 +1893,7 @@ export function SettingsView({
       <dialog
         ref={clientVerDialogRef}
         className="app-dialog"
+        aria-labelledby="client-ver-dialog-title"
         onCancel={(e) => {
           e.preventDefault();
           setClientVersionOpen(false);
@@ -1858,7 +1907,9 @@ export function SettingsView({
           }}
         >
           <div className="dialog-header">
-            <h2 className="dialog-title">{dict.settings.connection.clientVersionModalTitle}</h2>
+            <h2 id="client-ver-dialog-title" className="dialog-title">
+              {dict.settings.connection.clientVersionModalTitle}
+            </h2>
             <button
               type="button"
               className="btn btn-ghost btn-icon"
@@ -1896,6 +1947,7 @@ export function SettingsView({
       <dialog
         ref={tunablesDialogRef}
         className="app-dialog"
+        aria-labelledby="tunables-dialog-title"
         onCancel={(e) => {
           e.preventDefault();
           setTunablesOpen(false);
@@ -1916,7 +1968,9 @@ export function SettingsView({
           }}
         >
           <div className="dialog-header">
-            <h2 className="dialog-title">{dict.settings.connection.tunablesTitle}</h2>
+            <h2 id="tunables-dialog-title" className="dialog-title">
+              {dict.settings.connection.tunablesTitle}
+            </h2>
             <button
               type="button"
               className="btn btn-ghost btn-icon"
@@ -1989,6 +2043,7 @@ export function SettingsView({
       <dialog
         ref={hipDialogRef}
         className="app-dialog"
+        aria-labelledby="hip-preview-dialog-title"
         style={{ width: "min(620px, calc(100vw - 24px))" }}
         onCancel={(e) => {
           e.preventDefault();
@@ -1996,7 +2051,9 @@ export function SettingsView({
         }}
       >
         <div className="dialog-header">
-          <h2 className="dialog-title">{dict.settings.hip.previewModalTitle}</h2>
+          <h2 id="hip-preview-dialog-title" className="dialog-title">
+            {dict.settings.hip.previewModalTitle}
+          </h2>
           <button
             type="button"
             className="btn btn-ghost btn-icon"

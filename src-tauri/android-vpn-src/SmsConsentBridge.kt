@@ -55,6 +55,7 @@ object SmsConsentBridge {
                     }
                     when (status?.statusCode) {
                         CommonStatusCodes.SUCCESS -> {
+                            stopListeningIfMatch(appCtx, this)
                             val consentIntent: Intent? =
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                                     extras.getParcelable(

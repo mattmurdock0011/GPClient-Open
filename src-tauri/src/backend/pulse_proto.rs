@@ -24,6 +24,9 @@ pub const IFT_TYPE_IP_PACKET: u32 = 0x0000_0004;
 pub const IFT_TYPE_KEEPALIVE: u32 = 0x0000_0007;
 pub const IFT_TYPE_CONFIG: u32 = 0x0000_0006;
 
+static FORM_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)<form\b[^>]*>.*?</form>"#).unwrap()
+});
 static FORM_ACTION_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?is)<form[^>]+action\s*=\s*["']([^"']+)["']"#).unwrap()
 });
@@ -76,6 +79,25 @@ pub fn extract_dsid_from_cookies(set_cookies: &[String]) -> Option<String> {
     None
 }
 
+fn decode_html_entities(raw: &str) -> String {
+    raw.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+fn is_cancel_submit(name: &str, value: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    let v = value.to_ascii_lowercase();
+    n.contains("cancel")
+        || n.contains("reset")
+        || n.contains("back")
+        || v.contains("cancel")
+        || v.contains("reset")
+}
+
 fn parse_tag_attrs(tag: &str) -> Vec<(String, String)> {
     ATTR_RE
         .captures_iter(tag)
@@ -85,7 +107,7 @@ fn parse_tag_attrs(tag: &str) -> Vec<(String, String)> {
                 .get(2)
                 .or_else(|| c.get(3))
                 .or_else(|| c.get(4))
-                .map(|m| m.as_str().to_string())
+                .map(|m| decode_html_entities(m.as_str()))
                 .unwrap_or_default();
             Some((k, v))
         })
@@ -117,6 +139,30 @@ pub fn parse_pulse_login_response(
         return PulseLoginOutcome::Authenticated { dsid };
     }
 
+    if let Some(cap) = ERR_MSG_RE.captures(body)
+        && let Some(msg) = cap.get(1)
+    {
+        let clean = msg.as_str().trim();
+        if !clean.is_empty() {
+            return PulseLoginOutcome::Error(format!("Pulse login failed: {clean}"));
+        }
+    }
+
+    let form_scope = FORM_BLOCK_RE
+        .find_iter(body)
+        .map(|m| m.as_str())
+        .find(|f| {
+            let fl = f.to_ascii_lowercase();
+            fl.contains("frmdefender")
+                || fl.contains("frmnexttoken")
+                || fl.contains("frmtotp")
+                || fl.contains("password#2")
+                || fl.contains("passcode")
+                || fl.contains("otp")
+                || fl.contains("sms")
+        })
+        .or_else(|| FORM_BLOCK_RE.find(body).map(|m| m.as_str()));
+
     let lower = body.to_ascii_lowercase();
     let looks_like_2fa = lower.contains("frmdefender")
         || lower.contains("frmnexttoken")
@@ -129,18 +175,18 @@ pub fn parse_pulse_login_response(
         || lower.contains("two-factor")
         || lower.contains("sms");
 
-    if looks_like_2fa {
+    if looks_like_2fa && let Some(scope) = form_scope {
         let form_action = FORM_ACTION_RE
-            .captures(body)
+            .captures(scope)
             .and_then(|c| c.get(1))
-            .map(|m| m.as_str().trim().to_string())
+            .map(|m| decode_html_entities(m.as_str().trim()))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "/dana-na/auth/url_default/login.cgi".to_string());
 
         let mut hidden_fields = Vec::new();
         let mut code_field = String::new();
 
-        for m in INPUT_TAG_RE.find_iter(body) {
+        for m in INPUT_TAG_RE.find_iter(scope) {
             let attrs = parse_tag_attrs(m.as_str());
             let itype = attrs
                 .iter()
@@ -158,10 +204,10 @@ pub fn parse_pulse_login_response(
                 .map(|(_, v)| v.clone())
                 .unwrap_or_default();
 
-            if name.is_empty() {
+            if name.is_empty() || itype == "reset" || itype == "button" {
                 continue;
             }
-            if itype == "hidden" || itype == "submit" {
+            if itype == "hidden" || (itype == "submit" && !is_cancel_submit(&name, &value)) {
                 hidden_fields.push((name, value));
             } else if (itype == "password" || itype == "text" || itype == "tel" || itype == "number")
                 && code_field.is_empty()
@@ -170,24 +216,22 @@ pub fn parse_pulse_login_response(
             }
         }
 
-        if code_field.is_empty() {
-            code_field = "password#2".to_string();
-        }
-        return PulseLoginOutcome::Challenge {
-            prompt: "Enter your Ivanti / Pulse verification code".to_string(),
-            form_action,
-            code_field,
-            hidden_fields,
-        };
-    }
-
-    if let Some(cap) = ERR_MSG_RE.captures(body)
-        && let Some(msg) = cap.get(1) {
-            let clean = msg.as_str().trim();
-            if !clean.is_empty() {
-                return PulseLoginOutcome::Error(format!("Pulse login failed: {clean}"));
+        if !code_field.is_empty()
+            || scope.to_ascii_lowercase().contains("frmdefender")
+            || scope.to_ascii_lowercase().contains("frmnexttoken")
+            || scope.to_ascii_lowercase().contains("frmtotp")
+        {
+            if code_field.is_empty() {
+                code_field = "password#2".to_string();
             }
+            return PulseLoginOutcome::Challenge {
+                prompt: "Enter your Ivanti / Pulse verification code".to_string(),
+                form_action,
+                code_field,
+                hidden_fields,
+            };
         }
+    }
 
     PulseLoginOutcome::Error("Pulse login did not return a DSID session cookie (check credentials or realm).".to_string())
 }

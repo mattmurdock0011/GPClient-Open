@@ -8,7 +8,9 @@ import { IconClose, IconDownload, IconEye, IconEyeOff } from "./Icons";
 interface BackupDialogProps {
   open: boolean;
   profiles: VpnProfile[];
+  isMobile?: boolean;
   biometricRequired: boolean;
+  withBiometricGuard?: <T>(fn: () => Promise<T>) => Promise<T>;
   dict: Dictionary;
   onClose: () => void;
   onRestoreProfiles: (inputs: SaveProfileInput[]) => Promise<number>;
@@ -17,7 +19,9 @@ interface BackupDialogProps {
 export function BackupDialog({
   open,
   profiles,
+  isMobile = false,
   biometricRequired,
+  withBiometricGuard,
   dict,
   onClose,
   onRestoreProfiles,
@@ -27,6 +31,7 @@ export function BackupDialog({
   const exportTabRef = useRef<HTMLButtonElement>(null);
   const importTabRef = useRef<HTMLButtonElement>(null);
   const fileReadGenRef = useRef<number>(0);
+  const opGenRef = useRef<number>(0);
 
   const [mode, setMode] = useState<"export" | "import">("export");
   const [passphrase, setPassphrase] = useState("");
@@ -42,6 +47,7 @@ export function BackupDialog({
     const dlg = dialogRef.current;
     if (!dlg) return;
     if (open && !dlg.open) {
+      opGenRef.current += 1;
       setMode("export");
       setPassphrase("");
       setShowPass(false);
@@ -54,11 +60,13 @@ export function BackupDialog({
       dlg.showModal();
     }
     if (!open && dlg.open) {
+      opGenRef.current += 1;
       fileReadGenRef.current += 1;
       setPassphrase("");
       setShowPass(false);
       setImportFileText("");
       setImportFileName("");
+      setBusy(false);
       dlg.close();
     }
   }, [open]);
@@ -78,6 +86,7 @@ export function BackupDialog({
       setError(t.errPassphraseShort);
       return;
     }
+    const opGen = ++opGenRef.current;
     setBusy(true);
     try {
       let passwordsById: Record<string, string | null> = {};
@@ -88,40 +97,46 @@ export function BackupDialog({
         if (idsWithPasswords.length > 0) {
           // Rust enforces biometric verification ONCE for the entire batch on Android.
           try {
-            passwordsById = await vpnApi.getProfilePasswordsForExport(idsWithPasswords);
+            const fetchPasswords = () => vpnApi.getProfilePasswordsForExport(idsWithPasswords);
+            passwordsById =
+              biometricRequired && withBiometricGuard
+                ? await withBiometricGuard(fetchPasswords)
+                : await fetchPasswords();
           } catch (bioErr) {
+            if (opGenRef.current !== opGen) return;
             const msg = String(bioErr);
             if (biometricRequired && msg.toLowerCase().includes("biometric")) {
               setError(t.errBiometricDenied);
-              setBusy(false);
               return;
             }
             throw bioErr;
           }
         }
       }
+      if (opGenRef.current !== opGen) return;
       const encryptedJson = await createEncryptedBackupFile(
         exportableProfiles,
         passwordsById,
         passphrase
       );
       passwordsById = {};
-      const blob = new Blob([encryptedJson], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
+      if (opGenRef.current !== opGen) return;
       const dateStamp = new Date().toISOString().slice(0, 10);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `gpclient-backup-${dateStamp}.gpclient`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
-      setPassphrase("");
-      setStatusMsg(t.exportDone.replace("{count}", String(exportableProfiles.length)));
+      const outcome = await vpnApi.saveExportedFile(
+        `gpclient-backup-${dateStamp}.gpclient`,
+        encryptedJson,
+        "application/octet-stream",
+        isMobile
+      );
+      if (opGenRef.current !== opGen) return;
+      if (outcome !== "cancelled") {
+        setPassphrase("");
+        setStatusMsg(t.exportDone.replace("{count}", String(exportableProfiles.length)));
+      }
     } catch (err) {
-      setError(String(err));
+      if (opGenRef.current === opGen) setError(String(err));
     } finally {
-      setBusy(false);
+      if (opGenRef.current === opGen) setBusy(false);
     }
   };
 
@@ -164,23 +179,27 @@ export function BackupDialog({
       setError(t.errPassphraseShort);
       return;
     }
+    const opGen = ++opGenRef.current;
     setBusy(true);
     try {
       let restored: SaveProfileInput[];
       try {
         restored = await decryptBackupFile(importFileText, passphrase);
       } catch (decErr) {
+        if (opGenRef.current !== opGen) return;
         const code = decErr instanceof Error ? decErr.message : String(decErr);
         setError(code === "WRONG_PASSPHRASE" ? t.errWrongPassphrase : t.errInvalidFile);
         return;
       }
+      if (opGenRef.current !== opGen) return;
       const count = await onRestoreProfiles(restored);
+      if (opGenRef.current !== opGen) return;
       setPassphrase("");
       setStatusMsg(t.importDone.replace("{count}", String(count)));
     } catch (err) {
-      setError(String(err));
+      if (opGenRef.current === opGen) setError(String(err));
     } finally {
-      setBusy(false);
+      if (opGenRef.current === opGen) setBusy(false);
     }
   };
 
@@ -188,6 +207,7 @@ export function BackupDialog({
     <dialog
       ref={dialogRef}
       className="app-dialog"
+      aria-labelledby="backup-dialog-title"
       onCancel={(e) => {
         e.preventDefault();
         onClose();
@@ -195,7 +215,7 @@ export function BackupDialog({
     >
       <form onSubmit={mode === "export" ? handleExport : handleImport} noValidate>
         <div className="dialog-header">
-          <h2 className="dialog-title">{t.title}</h2>
+          <h2 id="backup-dialog-title" className="dialog-title">{t.title}</h2>
           <button
             type="button"
             className="btn btn-ghost btn-icon"
@@ -274,7 +294,7 @@ export function BackupDialog({
             id="backup-tabpanel"
             role="tabpanel"
             aria-labelledby={mode === "export" ? "backup-tab-export" : "backup-tab-import"}
-            style={{ display: "contents" }}
+            className="backup-tabpanel"
           >
           <p className="setting-desc" style={{ margin: 0 }}>
             {mode === "export" ? t.exportDesc : t.importDesc}
@@ -303,7 +323,7 @@ export function BackupDialog({
               <input
                 ref={fileRef}
                 type="file"
-                accept=".gpclient,.json,application/json"
+                accept=".gpclient,.json,application/json,application/octet-stream,*/*"
                 style={{ display: "none" }}
                 onChange={handlePickFile}
               />

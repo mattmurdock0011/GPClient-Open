@@ -9,15 +9,22 @@ This guide documents every requirement for submitting **GPClient Open (`org.gpcl
 Run locally (or configure GitHub Actions secrets):
 
 ```bash
+# Direct GitHub Release APK (includes in-app SHA-256 + signing-cert APK updater):
 node scripts/sync-android-project.mjs
-npx tauri android build --apk --aab --target aarch64 --target armv7
+npx tauri android build --apk --target aarch64 --target armv7
+
+# Google Play Store Upload Bundle (.aab — strips REQUEST_INSTALL_PACKAGES and disables self-update):
+node scripts/sync-android-project.mjs --play-store
+npx tauri android build --aab --target aarch64 --target armv7
 ```
 
-- **Google Play Upload Bundle:** `src-tauri/gen/android/app/build/outputs/bundle/universalRelease/app-universal-release.aab`
-- **Direct Sideload / GitHub Release APK:** `src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk`
-- **Verify Signature Before Upload:**
+- **Google Play Upload Bundle:** `src-tauri/gen/android/app/build/outputs/bundle/universalRelease/app-universal-release.aab` (built with `--play-store`)
+- **Direct Sideload / GitHub Release APK:** `src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk` (built with default sync)
+- **Verify Signature & Play Store Permissions Before Upload:**
   ```bash
   apksigner verify --verbose --print-certs src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk
+  # Confirm Play Store build contains ZERO REQUEST_INSTALL_PACKAGES permission:
+  aapt2 dump permissions src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk | grep -i REQUEST_INSTALL_PACKAGES
   ```
 - **Target API Compliance:** `compileSdk = 36`, `targetSdk = 35`, `minSdk = 26` (Android 8.0+), Java 17 bytecode, R8 shrinking enabled (`isMinifyEnabled` / `optimization.enable = true`).
 
@@ -53,6 +60,7 @@ Under **App content → Foreground service permissions**:
 - **Short Demo Video Tip:** Record a 20-second screen recording showing: opening GPClient Open → tapping **Connect** → persistent VPN notification with **Disconnect** action → toggling Android Quick Settings Tile → disconnecting cleanly.
 
 ### E. Sensitive Permissions Audit (Zero Play Store Red Flags)
+- **NO `REQUEST_INSTALL_PACKAGES` on Google Play builds:** Always build Play Store `.aab` packages with `node scripts/sync-android-project.mjs --play-store` (or `GPCLIENT_PLAY_STORE=1`), which strips `REQUEST_INSTALL_PACKAGES` from `AndroidManifest.xml` and sets `BuildConfig.SELF_UPDATE_ENABLED = false` so Google Play handles updates exclusively. Direct GitHub Release APKs retain the SHA-256 + signing-certificate-verified in-app APK updater.
 - **NO `READ_SMS` / `RECEIVE_SMS`:** Uses Google Play Services **SMS User Consent API** (`play-services-auth-api-phone`), which requires zero SMS permissions and prompts the user per message.
 - **NO `QUERY_ALL_PACKAGES`:** Uses a scoped `<queries>` intent filter (`ACTION_MAIN` + `CATEGORY_LAUNCHER`) strictly for on-device Per-App Split Tunneling.
 - **NO Location Permission for Wi-Fi:** Reads SSID only from active `NetworkCapabilities.transportInfo` when permitted by the OS; gracefully falls back to manual SSID entry.

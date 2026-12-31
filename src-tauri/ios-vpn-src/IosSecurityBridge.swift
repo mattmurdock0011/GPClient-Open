@@ -164,7 +164,8 @@ public func gpclient_swift_authenticate_biometric(_ reasonPtr: UnsafePointer<CCh
         return 0
     }
     defer { IosSecurityBridge.releaseBiometricLock() }
-    let reason = reasonPtr.map { String(cString: $0) } ?? "Verify your identity."
+    let rawReason = reasonPtr.map { String(cString: $0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+    let reason = rawReason.isEmpty ? "Verify your identity." : rawReason
     let sem = DispatchSemaphore(value: 0)
     let lock = NSLock()
     var granted = false

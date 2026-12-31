@@ -7,8 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.9.11)"
+        description: "Release tag (e.g. v1.9.13)"
         required: true
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -334,9 +338,10 @@ jobs:
             echo "Signed release APK missing at $SRC" >&2
             exit 1
           fi
+          "$ANDROID_HOME/build-tools/36.1.0/apksigner" verify --verbose --print-certs "$SRC"
           OUT="GPClient-Open_${VER}_android-arm.apk"
           cp "$SRC" "$OUT"
-          EXISTING_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets" \
+          EXISTING_ID=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets" \
             --jq ".[] | select(.name == \"${OUT}\") | .id" | head -n 1 || true)
           if [ -n "$EXISTING_ID" ]; then
             gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${EXISTING_ID}" >/dev/null || true
@@ -370,7 +375,7 @@ jobs:
           TAG: ${{ needs.create-release.outputs.tag }}
         run: |
           set -euo pipefail
-          ASSETS_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets")
+          ASSETS_JSON=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets" | jq -s 'add // []')
           ASSETS=$(echo "$ASSETS_JSON" | jq 'length')
           echo "Uploaded assets count: ${ASSETS}"
           if [ "${ASSETS}" -eq 0 ]; then

@@ -73,15 +73,15 @@ class GpVpnService : VpnService() {
             val splitAppsCsv = intent.getStringExtra(EXTRA_SPLIT_APPS).orEmpty()
             val killSwitch = intent.getBooleanExtra(EXTRA_KILL_SWITCH, false)
 
-            ensureNotificationChannel()
-            val notif = buildNotification(server, ip)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-            } else {
-                startForeground(NOTIF_ID, notif)
-            }
-
             try {
+                ensureNotificationChannel()
+                val notif = buildNotification(server, ip)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                } else {
+                    startForeground(NOTIF_ID, notif)
+                }
+
                 val builder = Builder()
                     .setSession("GPClient Open")
                     .setMtu(mtu)
@@ -228,15 +228,18 @@ class GpVpnService : VpnService() {
                 registerNetworkMonitor()
                 val pfd = builder.establish()
                 if (pfd != null) {
+                    VpnBridge.setActiveVpnDns(dnsList.joinToString(","))
                     VpnBridge.deliverTunnelPfd(pfd)
                 } else {
                     Log.e(TAG, "VpnService.Builder.establish() returned null")
                     unregisterNetworkMonitor()
+                    VpnBridge.setActiveVpnDns("")
                     VpnBridge.deliverTunnelPfd(null)
                     stopVpnForeground()
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 Log.e(TAG, "Failed to establish Android VPN tunnel", e)
+                VpnBridge.setActiveVpnDns("")
                 VpnBridge.deliverTunnelFd(-1)
                 stopVpnForeground()
             }
@@ -289,7 +292,7 @@ class GpVpnService : VpnService() {
                     if (shouldRoam) {
                         val transport = when {
                             caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> "Wi-Fi"
-                            caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> "Mobil"
+                            caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> "Cellular"
                             caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> "Ethernet"
                             else -> "Network"
                         }
@@ -331,6 +334,7 @@ class GpVpnService : VpnService() {
     }
 
     private fun stopVpnForeground() {
+        VpnBridge.setActiveVpnDns("")
         unregisterNetworkMonitor()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)

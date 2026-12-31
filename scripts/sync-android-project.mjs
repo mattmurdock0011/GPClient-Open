@@ -7,6 +7,9 @@
 import fs from "node:fs";
 import path from "node:path";
 
+const isPlayStoreBuild =
+  process.argv.includes("--play-store") || process.env.GPCLIENT_PLAY_STORE === "1";
+
 const root = process.cwd();
 const srcDir = path.join(root, "src-tauri", "android-vpn-src");
 const genRoot = path.join(root, "src-tauri", "gen", "android");
@@ -27,10 +30,10 @@ for (const file of fs.readdirSync(srcDir)) {
 }
 
 for (const [from, to] of [
-  ["AndroidManifest.xml", path.join(appDir, "src", "main", "AndroidManifest.xml")],
   ["proguard-rules.pro", path.join(appDir, "proguard-rules.pro")],
   [path.join("res", "drawable", "ic_qs_vpn.xml"), path.join(resDest, "drawable", "ic_qs_vpn.xml")],
   [path.join("res", "xml", "data_extraction_rules.xml"), path.join(resDest, "xml", "data_extraction_rules.xml")],
+  [path.join("res", "xml", "file_paths.xml"), path.join(resDest, "xml", "file_paths.xml")],
   [path.join("res", "values", "themes.xml"), path.join(resDest, "values", "themes.xml")],
   [path.join("res", "values-night", "themes.xml"), path.join(resDest, "values-night", "themes.xml")],
 ]) {
@@ -39,6 +42,21 @@ for (const [from, to] of [
     fs.mkdirSync(path.dirname(to), { recursive: true });
     fs.copyFileSync(srcPath, to);
   }
+}
+
+// Sync AndroidManifest.xml (omitting REQUEST_INSTALL_PACKAGES for Google Play AAB builds)
+const manifestSrc = path.join(srcDir, "AndroidManifest.xml");
+const manifestDest = path.join(appDir, "src", "main", "AndroidManifest.xml");
+if (fs.existsSync(manifestSrc)) {
+  let manifestXml = fs.readFileSync(manifestSrc, "utf8");
+  if (isPlayStoreBuild) {
+    manifestXml = manifestXml.replace(
+      /^[ \t]*<uses-permission\s+android:name="android\.permission\.REQUEST_INSTALL_PACKAGES"\s*\/>\r?\n?/gm,
+      ""
+    );
+  }
+  fs.mkdirSync(path.dirname(manifestDest), { recursive: true });
+  fs.writeFileSync(manifestDest, manifestXml, "utf8");
 }
 
 // Sync custom Android launcher icons (mipmap-* and ic_launcher_background.xml) from src-tauri/icons/android
@@ -63,9 +81,12 @@ const tauriConfPath = path.join(root, "src-tauri", "tauri.conf.json");
 const tauriConf = fs.existsSync(tauriConfPath)
   ? JSON.parse(fs.readFileSync(tauriConfPath, "utf8"))
   : {};
-const fallbackVersionName = String(tauriConf.version || "1.9.12");
+const fallbackVersionName = String(tauriConf.version || "1.9.13");
 const verParts = fallbackVersionName.split(".").map((n) => Number.parseInt(n, 10) || 0);
-const fallbackVersionCode = String((verParts[0] || 0) * 10000 + (verParts[1] || 0) * 100 + (verParts[2] || 0));
+// Match Tauri v2 CLI Android versionCode formula: major * 1_000_000 + minor * 1_000 + patch
+const fallbackVersionCode = String(
+  (verParts[0] || 0) * 1_000_000 + (verParts[1] || 0) * 1_000 + (verParts[2] || 0)
+);
 
 const buildGradlePath = path.join(appDir, "build.gradle.kts");
 const buildGradle = `import com.android.build.api.dsl.ApplicationExtension
@@ -102,11 +123,12 @@ extensions.configure<ApplicationExtension> {
         targetSdk = 35
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "${fallbackVersionCode}").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "${fallbackVersionName}")
+        buildConfigField("boolean", "SELF_UPDATE_ENABLED", "${isPlayStoreBuild ? "false" : "true"}")
     }
     signingConfigs {
         if (keystoreProperties.getProperty("storeFile") != null) {
             create("release") {
-                storeFile = file(keystoreProperties.getProperty("storeFile"))
+                storeFile = rootProject.file(keystoreProperties.getProperty("storeFile"))
                 storePassword = keystoreProperties.getProperty("storePassword")
                 keyAlias = keystoreProperties.getProperty("keyAlias")
                 keyPassword = keystoreProperties.getProperty("keyPassword")
@@ -187,4 +209,6 @@ if (fs.existsSync(gradlePropsPath)) {
   }
 }
 
-console.log("Synced Android VPN sources, manifest, resources, ProGuard, and Gradle config.");
+console.log(
+  `Synced Android VPN sources, manifest (${isPlayStoreBuild ? "play-store" : "direct-apk"}), resources, ProGuard, and Gradle config.`
+);

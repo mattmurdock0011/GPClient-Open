@@ -469,6 +469,8 @@ pub struct EnvironmentInfo {
     pub backend_kind: String,
     #[serde(default)]
     pub locked_settings: Vec<String>,
+    #[serde(default)]
+    pub self_update_supported: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -911,14 +913,43 @@ fn is_sid_privileged_writer(sid: windows_sys::Win32::Security::PSID) -> bool {
 }
 
 #[cfg(windows)]
+fn is_sid_creator_owner(sid: windows_sys::Win32::Security::PSID) -> bool {
+    use windows_sys::Win32::Security::{CreateWellKnownSid, EqualSid, WinCreatorOwnerSid};
+    if sid.is_null() {
+        return false;
+    }
+    let mut buf = [0u8; 68];
+    let mut len = buf.len() as u32;
+    unsafe {
+        CreateWellKnownSid(
+            WinCreatorOwnerSid,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+        ) != 0
+            && EqualSid(sid, buf.as_mut_ptr().cast()) != 0
+    }
+}
+
+#[cfg(windows)]
 pub(crate) fn is_windows_local_fixed_path(path: &std::path::Path) -> bool {
     use std::path::{Component, Prefix};
     use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
     const DRIVE_FIXED: u32 = 3;
 
-    let Some(Component::Prefix(prefix)) = path.components().next() else {
+    if !path.is_absolute() {
+        return false;
+    }
+    let mut comps = path.components();
+    let Some(Component::Prefix(prefix)) = comps.next() else {
         return false;
     };
+    if !matches!(comps.next(), Some(Component::RootDir)) {
+        return false;
+    }
+    if comps.any(|c| matches!(c, Component::ParentDir)) {
+        return false;
+    }
     let drive = match prefix.kind() {
         Prefix::Disk(d) | Prefix::VerbatimDisk(d) => d,
         _ => return false,
@@ -1044,16 +1075,18 @@ fn check_windows_path_dacl_mask(path: &std::path::Path, disallowed_mask: u32) ->
                     break;
                 }
                 let header = unsafe { &*(ace_ptr as *const ACE_HEADER) };
-                if (header.AceFlags & INHERIT_ONLY_ACE) != 0 {
-                    continue;
-                }
+                let is_inherit_only = (header.AceFlags & INHERIT_ONLY_ACE) != 0;
                 match header.AceType {
                     ACCESS_ALLOWED_ACE_TYPE => {
                         let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
                         let sid_ptr: PSID = std::ptr::addr_of!(ace.SidStart) as PSID;
-                        if (ace.Mask & disallowed_mask) != 0 && !is_sid_privileged_writer(sid_ptr) {
-                            protected = false;
-                            break;
+                        if (ace.Mask & disallowed_mask) != 0 {
+                            let allowed_sid = is_sid_privileged_writer(sid_ptr)
+                                || (is_inherit_only && is_sid_creator_owner(sid_ptr));
+                            if !allowed_sid {
+                                protected = false;
+                                break;
+                            }
                         }
                     }
                     // Explicit deny ACEs only restrict access.
@@ -1628,17 +1661,25 @@ pub(crate) fn unix_is_trusted_exec_path(path: &std::path::Path) -> bool {
 
     // Verify every ancestor of the original (pre-canonicalization) path as well so a symlink
     // placed inside a world/group-writable directory (e.g. /tmp/link -> /usr/bin/openconnect)
-    // cannot be swapped between validation and execve().
+    // cannot be swapped between validation and execve(). Standard root-owned OS compatibility
+    // symlinks (macOS `/etc -> private/etc`, merged-usr Linux `/bin -> usr/bin`, `/sbin -> usr/sbin`)
+    // are permitted here and their canonical target ancestors are verified below.
     let mut orig_cur = path.parent();
     while let Some(dir) = orig_cur {
         let Ok(dm) = std::fs::symlink_metadata(dir) else {
             return false;
         };
-        if !dm.is_dir() || (dm.mode() & forbidden_bits) != 0 {
-            return false;
-        }
-        if is_root && dm.uid() != 0 {
-            return false;
+        if dm.file_type().is_symlink() {
+            if dm.uid() != 0 {
+                return false;
+            }
+        } else {
+            if !dm.is_dir() || (dm.mode() & forbidden_bits) != 0 {
+                return false;
+            }
+            if is_root && dm.uid() != 0 {
+                return false;
+            }
         }
         orig_cur = dir.parent();
     }

@@ -304,12 +304,16 @@ pub fn parse_ipcp_ip_option(body: &[u8]) -> Option<Ipv4Addr> {
             break;
         }
         if opt_type == 3 && opt_len == 6 {
-            return Some(Ipv4Addr::new(
+            let ip = Ipv4Addr::new(
                 body[idx + 2],
                 body[idx + 3],
                 body[idx + 4],
                 body[idx + 5],
-            ));
+            );
+            if crate::backend::gp_auth::is_usable_tunnel_ipv4(ip) {
+                return Some(ip);
+            }
+            return None;
         }
         idx += opt_len;
     }

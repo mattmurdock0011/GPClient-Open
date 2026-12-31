@@ -1,6 +1,6 @@
 [package]
 name = "gpclient-open"
-version = "1.9.12"
+version = "1.9.13"
 description = "Cross-platform OpenConnect & GlobalProtect VPN client built with Rust and Tauri"
 authors = ["GPClient Open Contributors"]
 license = "GPL-3.0-or-later"
@@ -43,6 +43,9 @@ tauri-plugin-notification = "2.8"
 keyring = "4.2"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "form", "query", "native-tls", "rustls-no-provider", "system-proxy", "socks"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+tauri = { version = "2.13", features = ["macos-proxy"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
@@ -68,7 +71,9 @@ windows-sys = { version = "0.101", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Console",
+    "Win32_System_DataExchange",
     "Win32_System_JobObjects",
+    "Win32_System_Memory",
     "Win32_System_Pipes",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

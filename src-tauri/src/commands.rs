@@ -1,14 +1,18 @@
 use std::path::Path;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::process::Command;
+#[cfg(not(target_os = "ios"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use tauri::{AppHandle, State};
+#[cfg(target_os = "android")]
+use tauri::Manager;
 
 use crate::backend::{gp_auth, PlatformBackend, VpnBackend};
 use crate::diagnostics;
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(not(target_os = "ios"))]
 use crate::models::UpdateProgressEvent;
 use crate::models::{
     AppSettings, EnvironmentInfo, GatewayLatencyResult, GatewayOption, HipPreviewReport,
@@ -17,6 +21,19 @@ use crate::models::{
 };
 use crate::storage::StorageManager;
 use tauri::Emitter;
+
+#[cfg(not(target_os = "ios"))]
+static UPDATE_DOWNLOAD_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+#[cfg(not(target_os = "ios"))]
+struct UpdateFlightGuard;
+
+#[cfg(not(target_os = "ios"))]
+impl Drop for UpdateFlightGuard {
+    fn drop(&mut self) {
+        UPDATE_DOWNLOAD_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
+}
 
 pub struct AppState {
     pub storage: Arc<StorageManager>,
@@ -28,7 +45,7 @@ pub struct AppState {
 #[tauri::command]
 pub fn get_initial_state(state: State<'_, AppState>) -> Result<(PersistedStore, VpnStatusSnapshot, EnvironmentInfo), String> {
     let env_info = sync_and_build_env_info(None, &state);
-    let store = state.store.lock().unwrap().clone();
+    let store = state.store.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let status = state.backend.status();
     Ok((store, status, env_info))
 }
@@ -39,7 +56,7 @@ pub fn save_profile(
     state: State<'_, AppState>,
     input: SaveProfileInput,
 ) -> Result<PersistedStore, String> {
-    let mut store = state.store.lock().unwrap();
+    let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
     state.storage.save_profile(&mut store, input)?;
     let cloned = store.clone();
     drop(store);
@@ -56,7 +73,7 @@ pub fn delete_profile(
     state: State<'_, AppState>,
     profile_id: String,
 ) -> Result<PersistedStore, String> {
-    let mut store = state.store.lock().unwrap();
+    let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
     state.storage.delete_profile(&mut store, &profile_id)?;
     let cloned = store.clone();
     drop(store);
@@ -73,7 +90,7 @@ pub fn set_active_profile(
     state: State<'_, AppState>,
     profile_id: String,
 ) -> Result<PersistedStore, String> {
-    let mut store = state.store.lock().unwrap();
+    let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
     if store.profiles.iter().any(|p| p.id == profile_id) {
         store.active_profile_id = Some(profile_id);
         state.storage.save_store(&store)?;
@@ -93,7 +110,7 @@ pub fn toggle_profile_pin(
     state: State<'_, AppState>,
     profile_id: String,
 ) -> Result<PersistedStore, String> {
-    let mut store = state.store.lock().unwrap();
+    let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
     state.storage.toggle_profile_pin(&mut store, &profile_id)?;
     let cloned = store.clone();
     drop(store);
@@ -111,7 +128,7 @@ pub fn duplicate_profile(
     profile_id: String,
     suffix: Option<String>,
 ) -> Result<PersistedStore, String> {
-    let mut store = state.store.lock().unwrap();
+    let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
     state
         .storage
         .duplicate_profile(&mut store, &profile_id, suffix.as_deref().unwrap_or("Copy"))?;
@@ -130,7 +147,7 @@ pub async fn inspect_server_certificate(
     server: String,
 ) -> Result<ServerCertInspection, String> {
     let proxy_url = {
-        let store = state.store.lock().unwrap();
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         let p = store.settings.proxy_url.trim().to_string();
         if p.is_empty() { None } else { Some(p) }
     };
@@ -194,7 +211,7 @@ pub async fn probe_gateways_latency(
     gateways: Vec<GatewayOption>,
 ) -> Result<Vec<GatewayLatencyResult>, String> {
     let proxy_url = {
-        let p = state.store.lock().unwrap().settings.proxy_url.trim().to_string();
+        let p = state.store.lock().unwrap_or_else(|e| e.into_inner()).settings.proxy_url.trim().to_string();
         if p.is_empty() { None } else { Some(p) }
     };
     tauri::async_runtime::spawn_blocking(move || {
@@ -295,7 +312,7 @@ pub fn update_settings(
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
-    let mut store = state.store.lock().unwrap();
+    let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
     store.settings = settings;
     if let Some(policy) = crate::managed_policy::load_managed_policy(state.storage.config_dir()) {
         crate::managed_policy::apply_managed_policy(&mut store, &policy);
@@ -321,7 +338,7 @@ pub fn update_settings(
 #[tauri::command]
 pub fn reset_settings(app: AppHandle, state: State<'_, AppState>) -> Result<AppSettings, String> {
     let fresh = {
-        let mut store = state.store.lock().unwrap();
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         state.storage.reset_settings_preserving_data(&mut store)?;
         if let Some(policy) = crate::managed_policy::load_managed_policy(state.storage.config_dir()) {
             crate::managed_policy::apply_managed_policy(&mut store, &policy);
@@ -406,8 +423,9 @@ pub async fn connect_vpn(
 
     let password = match one_time_password {
         Some(pw) if !pw.is_empty() => {
-            if settings.remember_passwords {
-                let _ = state.storage.set_password(&profile.id, &pw);
+            if settings.remember_passwords
+                && state.storage.set_password(&profile.id, &pw).is_ok()
+            {
                 let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(p) = store.profiles.iter_mut().find(|p| p.id == profile.id) {
                     p.has_saved_password = true;
@@ -497,7 +515,7 @@ pub fn respond_cert_approval(
         {
             let target_id = state.backend.status().active_profile_id;
             let updated_store = {
-                let mut store = state.store.lock().unwrap();
+                let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
                 let pid = target_id.or_else(|| store.active_profile_id.clone());
                 if let Some(active_id) = pid
                     && let Some(p) = store.profiles.iter_mut().find(|p| p.id == active_id)
@@ -528,7 +546,7 @@ pub fn clear_logs(state: State<'_, AppState>) {
 
 #[tauri::command]
 pub fn preview_hip_report(state: State<'_, AppState>) -> HipPreviewReport {
-    let settings = state.store.lock().unwrap().settings.clone();
+    let settings = state.store.lock().unwrap_or_else(|e| e.into_inner()).settings.clone();
     let identity = gp_auth::GpClientIdentity::from_settings(&settings);
     let (_, generated_at, xml_preview) =
         gp_auth::build_hip_report_xml(&identity, "user", "", "10.0.0.1", None);
@@ -550,7 +568,7 @@ pub fn refresh_environment(app: AppHandle, state: State<'_, AppState>) -> Enviro
 pub async fn check_for_updates(state: State<'_, AppState>) -> Result<UpdateCheckResult, String> {
     let current = env!("CARGO_PKG_VERSION").to_string();
     let proxy_url = {
-        let p = state.store.lock().unwrap().settings.proxy_url.trim().to_string();
+        let p = state.store.lock().unwrap_or_else(|e| e.into_inner()).settings.proxy_url.trim().to_string();
         if p.is_empty() { None } else { Some(p) }
     };
     tauri::async_runtime::spawn_blocking(move || {
@@ -769,7 +787,7 @@ pub async fn run_network_diagnostics(
 ) -> Result<NetworkDiagnosticsResult, String> {
     let status = state.backend.status();
     let (active_server, proxy_url) = {
-        let store = state.store.lock().unwrap();
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         let srv = if !status.active_server.trim().is_empty() {
             status.active_server.clone()
         } else {
@@ -798,13 +816,13 @@ pub async fn run_network_diagnostics(
     .await
     .map_err(|e| format!("Network diagnostics failed: {e}"))?;
 
-    *state.latest_diagnostics.lock().unwrap() = Some(result.clone());
+    *state.latest_diagnostics.lock().unwrap_or_else(|e| e.into_inner()) = Some(result.clone());
     Ok(result)
 }
 
 #[tauri::command]
 pub fn clear_session_history(state: State<'_, AppState>) -> Result<PersistedStore, String> {
-    let mut store = state.store.lock().unwrap();
+    let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
     store.session_history.clear();
     state.storage.save_store(&store)?;
     Ok(store.clone())
@@ -812,11 +830,11 @@ pub fn clear_session_history(state: State<'_, AppState>) -> Result<PersistedStor
 
 #[tauri::command]
 pub fn export_sanitized_diagnostics(state: State<'_, AppState>) -> Result<String, String> {
-    let store = state.store.lock().unwrap().clone();
+    let store = state.store.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let status = state.backend.status();
     let env_info = build_env_info(&state, &store.settings);
     let logs = state.backend.get_logs();
-    let latest_diag = state.latest_diagnostics.lock().unwrap().clone();
+    let latest_diag = state.latest_diagnostics.lock().unwrap_or_else(|e| e.into_inner()).clone();
     Ok(diagnostics::build_sanitized_diagnostics_report(
         &store,
         &status,
@@ -857,14 +875,50 @@ pub fn detect_current_wifi_ssid() -> Option<String> {
     }
     #[cfg(target_os = "macos")]
     {
+        // Resolve the active Wi-Fi BSD device dynamically (not all Macs bind Wi-Fi to en0).
+        let mut wifi_device = "en0".to_string();
+        if let Ok(ports_out) = Command::new("/usr/sbin/networksetup")
+            .args(["-listallhardwareports"])
+            .output()
+            && ports_out.status.success()
+        {
+            let ports_text = String::from_utf8_lossy(&ports_out.stdout);
+            let mut in_wifi_block = false;
+            for line in ports_text.lines() {
+                let t = line.trim();
+                if let Some(port_name) = t.strip_prefix("Hardware Port:") {
+                    let pn = port_name.trim().to_ascii_lowercase();
+                    in_wifi_block = pn == "wi-fi" || pn == "airport";
+                } else if in_wifi_block
+                    && let Some(dev) = t.strip_prefix("Device:")
+                {
+                    let d = dev.trim();
+                    if !d.is_empty()
+                        && d.bytes().all(|b| b.is_ascii_alphanumeric())
+                    {
+                        wifi_device = d.to_string();
+                        break;
+                    }
+                }
+            }
+        }
         let out = Command::new("/usr/sbin/networksetup")
-            .args(["-getairportnetwork", "en0"])
+            .args(["-getairportnetwork", &wifi_device])
             .output()
             .ok()?;
+        if !out.status.success() {
+            return None;
+        }
         let text = String::from_utf8_lossy(&out.stdout);
         text.split_once(':')
             .map(|(_, v)| v.trim().to_string())
-            .filter(|s| !s.is_empty() && !s.contains("not associated"))
+            .filter(|s| {
+                let low = s.to_ascii_lowercase();
+                !s.is_empty()
+                    && !low.contains("not associated")
+                    && !low.contains("redacted")
+                    && !low.contains("error")
+            })
     }
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios"))))]
     {
@@ -906,17 +960,41 @@ pub async fn download_and_launch_update(
     filename: String,
     expected_sha256: Option<String>,
 ) -> Result<String, String> {
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "ios")]
     {
         let _ = (&app, &state, &url, &filename, &expected_sha256);
         Err(
-            "In-app installer launch is only supported on Desktop. Please download the update from GitHub Releases."
+            "In-app installer launch is not supported on iOS. Please install updates from the App Store or TestFlight."
                 .to_string(),
         )
     }
 
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[cfg(not(target_os = "ios"))]
     {
+        #[cfg(target_os = "android")]
+        if !crate::backend::gpst_android::jni_is_self_update_supported() {
+            return Err(
+                "In-app APK updates are disabled for Google Play installations. Please update via Google Play."
+                    .to_string(),
+            );
+        }
+
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios"))))]
+        if unsafe { libc::geteuid() } == 0 {
+            return Err(
+                "Refusing to launch desktop update installer while running as root (euid=0)."
+                    .to_string(),
+            );
+        }
+
+        if UPDATE_DOWNLOAD_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err("An update download is already in progress.".to_string());
+        }
+        let flight_guard = UpdateFlightGuard;
+
         let parsed_url = tauri::Url::parse(url.trim())
             .map_err(|_| "Invalid update download URL.".to_string())?;
         let path_segments: Vec<&str> = parsed_url
@@ -925,6 +1003,9 @@ pub async fn download_and_launch_update(
             .unwrap_or_default();
         if parsed_url.scheme() != "https"
             || parsed_url.host_str() != Some("github.com")
+            || parsed_url.port().is_some()
+            || !parsed_url.username().is_empty()
+            || parsed_url.password().is_some()
             || parsed_url.query().is_some()
             || parsed_url.fragment().is_some()
             || !parsed_url
@@ -961,7 +1042,9 @@ pub async fn download_and_launch_update(
         let allowed_ext = lower_name.ends_with(".exe") || lower_name.ends_with(".msi");
         #[cfg(target_os = "macos")]
         let allowed_ext = lower_name.ends_with(".dmg");
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        #[cfg(target_os = "android")]
+        let allowed_ext = lower_name.ends_with(".apk");
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios"))))]
         let allowed_ext = lower_name.ends_with(".appimage")
             || lower_name.ends_with(".deb")
             || lower_name.ends_with(".rpm");
@@ -973,13 +1056,29 @@ pub async fn download_and_launch_update(
             return Err("Invalid or unsupported update installer filename.".to_string());
         }
 
+        #[cfg(target_os = "android")]
+        let updates_base_dir = app
+            .path()
+            .app_cache_dir()
+            .map_err(|e| format!("Failed to resolve Android cache directory: {e}"))?
+            .join("apk_updates");
+        #[cfg(not(target_os = "android"))]
         let updates_base_dir = state.storage.config_dir().join("updates");
+
         let proxy_url = {
-            let p = state.store.lock().unwrap().settings.proxy_url.trim().to_string();
+            let p = state
+                .store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .settings
+                .proxy_url
+                .trim()
+                .to_string();
             if p.is_empty() { None } else { Some(p) }
         };
 
         tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+            let _flight = flight_guard;
             use sha2::{Digest, Sha256};
             use std::io::{Read, Write};
 
@@ -992,6 +1091,7 @@ pub async fn download_and_launch_update(
                 let url = attempt.url();
                 let host = url.host_str().unwrap_or("");
                 let allowed_host = url.scheme() == "https"
+                    && url.port().is_none()
                     && (host == "github.com"
                         || host == "objects.githubusercontent.com"
                         || host == "release-assets.githubusercontent.com"
@@ -1007,6 +1107,11 @@ pub async fn download_and_launch_update(
                 .connect_timeout(std::time::Duration::from_secs(15))
                 .timeout(std::time::Duration::from_secs(300))
                 .redirect(redirect_policy);
+            #[cfg(target_os = "android")]
+            {
+                let tls_cfg = gp_auth::build_android_rustls_config_pinned(false, None)?;
+                client_builder = client_builder.tls_backend_preconfigured(tls_cfg);
+            }
             if let Some(raw_proxy) = proxy_url.as_deref()
                 && let Some(valid_proxy) = gp_auth::validate_proxy_url(raw_proxy)?
             {
@@ -1066,7 +1171,8 @@ pub async fn download_and_launch_update(
                 return Err("Update package exceeds the 256 MB maximum size limit.".to_string());
             }
             // Use an admin-only protected directory on elevated Windows (eliminates %LOCALAPPDATA%
-            // Medium->High TOCTOU installer hijacking), or a private 0700 UUID folder on Unix.
+            // Medium->High TOCTOU installer hijacking), app_cache_dir/apk_updates on Android,
+            // or a private 0700 UUID folder on Unix.
             #[cfg(windows)]
             let updates_root = if crate::models::windows_is_elevated() {
                 crate::models::windows_secure_admin_dir("updates")?
@@ -1113,7 +1219,7 @@ pub async fn download_and_launch_update(
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
-                open_opts.mode(0o600);
+                open_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
             }
             let mut file = open_opts.open(&dest).map_err(|e| e.to_string())?;
 
@@ -1194,6 +1300,34 @@ pub async fn download_and_launch_update(
                 },
             );
 
+            #[cfg(target_os = "android")]
+            {
+                let install_status =
+                    match crate::backend::gpst_android::jni_install_downloaded_apk(&dest) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&dest);
+                            let _ = std::fs::remove_dir(&run_dir);
+                            return Err(e);
+                        }
+                    };
+                let final_stage = if install_status == "permission_required" {
+                    "permission_required"
+                } else {
+                    "done"
+                };
+                let _ = app.emit(
+                    "vpn://update-progress",
+                    UpdateProgressEvent {
+                        downloaded_bytes: downloaded,
+                        total_bytes: total,
+                        percent: 100,
+                        stage: final_stage.to_string(),
+                    },
+                );
+                Ok(install_status)
+            }
+
             #[cfg(windows)]
             {
                 if safe_name.to_ascii_lowercase().ends_with(".msi") {
@@ -1228,21 +1362,156 @@ pub async fn download_and_launch_update(
                     .map_err(|e| format!("Failed to open update package via xdg-open: {e}"))?;
             }
 
-            let _ = app.emit(
-                "vpn://update-progress",
-                UpdateProgressEvent {
-                    downloaded_bytes: downloaded,
-                    total_bytes: total,
-                    percent: 100,
-                    stage: "done".to_string(),
-                },
-            );
+            #[cfg(not(target_os = "android"))]
+            {
+                let _ = app.emit(
+                    "vpn://update-progress",
+                    UpdateProgressEvent {
+                        downloaded_bytes: downloaded,
+                        total_bytes: total,
+                        percent: 100,
+                        stage: "done".to_string(),
+                    },
+                );
 
-            Ok(dest.to_string_lossy().to_string())
+                Ok(dest.to_string_lossy().to_string())
+            }
         })
         .await
         .map_err(|e| format!("Update task failed: {e}"))?
     }
+}
+
+#[tauri::command]
+pub async fn save_exported_file(
+    app: AppHandle,
+    filename: String,
+    content: String,
+    mime_type: String,
+    dest_path: Option<String>,
+) -> Result<String, String> {
+    const MAX_EXPORT_BYTES: usize = 32 * 1024 * 1024;
+    if content.len() > MAX_EXPORT_BYTES {
+        return Err("Export payload exceeds the 32 MB maximum size limit.".to_string());
+    }
+    let safe_name: String = filename
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .take(128)
+        .collect();
+    if safe_name.is_empty() || safe_name.contains("..") || safe_name.starts_with('.') {
+        return Err("Invalid export filename.".to_string());
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        let _ = dest_path;
+        let exports_dir = app
+            .path()
+            .app_cache_dir()
+            .map_err(|e| format!("Failed to resolve Android cache directory: {e}"))?
+            .join("exports");
+        let safe_mime = if mime_type.trim().is_empty() || mime_type.chars().any(char::is_control) {
+            "application/octet-stream".to_string()
+        } else {
+            mime_type.trim().to_string()
+        };
+        tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+            std::fs::create_dir_all(&exports_dir).map_err(|e| e.to_string())?;
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&exports_dir, std::fs::Permissions::from_mode(0o700));
+            // Prune prior export files so old backups/diagnostics don't linger in cache.
+            if let Ok(entries) = std::fs::read_dir(&exports_dir) {
+                for entry in entries.flatten() {
+                    if entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+            let dest = exports_dir.join(&safe_name);
+            crate::storage::atomic_write_private(&dest, content.as_bytes())?;
+            if !crate::backend::gpst_android::jni_share_exported_file(&dest, &safe_mime) {
+                let _ = std::fs::remove_file(&dest);
+                return Err("Failed to open Android share sheet for exported file.".to_string());
+            }
+            Ok("shared".to_string())
+        })
+        .await
+        .map_err(|e| format!("Export task failed: {e}"))?
+    }
+
+    #[cfg(desktop)]
+    {
+        let _ = (&app, &mime_type);
+        let raw_path = dest_path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "No destination path provided for export.".to_string())?;
+        if raw_path.chars().any(char::is_control) {
+            return Err("Invalid destination file path.".to_string());
+        }
+        let target = std::path::PathBuf::from(&raw_path);
+        #[cfg(windows)]
+        if !crate::models::is_windows_local_fixed_path(&target) {
+            return Err("Exports can only be saved to a local fixed drive.".to_string());
+        }
+        tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+            crate::storage::atomic_write_private(&target, content.as_bytes())?;
+            Ok(target.to_string_lossy().to_string())
+        })
+        .await
+        .map_err(|e| format!("Export task failed: {e}"))?
+    }
+
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (&app, &safe_name, &content, &mime_type, &dest_path);
+        Err("Native export sharing is not yet supported on iOS.".to_string())
+    }
+}
+
+#[tauri::command]
+pub fn copy_secret_to_clipboard(secret: String, ttl_seconds: u32) -> Result<(), String> {
+    let secret = zeroize::Zeroizing::new(secret);
+    if secret.is_empty() {
+        return Ok(());
+    }
+    #[cfg(desktop)]
+    {
+        crate::desktop_os::copy_secret_to_desktop_clipboard(
+            (*secret).clone(),
+            u64::from(ttl_seconds.clamp(5, 300)),
+        )
+    }
+    #[cfg(target_os = "android")]
+    {
+        if crate::backend::gpst_android::jni_copy_secret_to_clipboard(
+            &secret,
+            ttl_seconds.clamp(5, 300),
+        ) {
+            Ok(())
+        } else {
+            Err("Failed to copy secret to Android clipboard.".to_string())
+        }
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let _ = ttl_seconds;
+        Err("Native secret clipboard is not available on iOS.".to_string())
+    }
+}
+
+#[tauri::command]
+pub fn clear_secret_clipboard() -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        crate::desktop_os::clear_desktop_secret_clipboard();
+    }
+    #[cfg(target_os = "android")]
+    {
+        crate::backend::gpst_android::jni_clear_secret_clipboard();
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1346,8 +1615,26 @@ pub fn reveal_log_file(state: State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 pub fn quit_app(app: AppHandle, state: State<'_, AppState>) {
-    let _ = state.backend.disconnect();
-    app.exit(0);
+    let backend = Arc::clone(&state.backend);
+    std::thread::spawn(move || {
+        let _ = backend.disconnect();
+        app.exit(0);
+    });
+}
+
+fn is_self_update_supported_runtime() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        crate::backend::gpst_android::jni_is_self_update_supported()
+    }
+    #[cfg(target_os = "ios")]
+    {
+        false
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        true
+    }
 }
 
 fn sync_and_build_env_info(
@@ -1361,7 +1648,7 @@ fn sync_and_build_env_info(
         .and_then(|p| p.locked_settings.openconnect_path.as_ref())
         .is_some();
 
-    let configured = state.store.lock().unwrap().settings.openconnect_path.clone();
+    let configured = state.store.lock().unwrap_or_else(|e| e.into_inner()).settings.openconnect_path.clone();
     let discovered = if locked_oc {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
@@ -1378,7 +1665,7 @@ fn sync_and_build_env_info(
     let (oc_path, available, version) = match discovered {
         Some((resolved_path, ver)) => {
             let updated_store = if !locked_oc {
-                let mut store = state.store.lock().unwrap();
+                let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
                 if store.settings.openconnect_path != resolved_path {
                     store.settings.openconnect_path = resolved_path.clone();
                     let _ = state.storage.save_store(&store);
@@ -1408,6 +1695,7 @@ fn sync_and_build_env_info(
         config_file_path: state.storage.config_file_path().to_string_lossy().to_string(),
         backend_kind: state.backend.backend_kind().to_string(),
         locked_settings,
+        self_update_supported: is_self_update_supported_runtime(),
     }
 }
 
@@ -1450,5 +1738,6 @@ fn build_env_info(state: &State<'_, AppState>, settings: &AppSettings) -> Enviro
         config_file_path: state.storage.config_file_path().to_string_lossy().to_string(),
         backend_kind: state.backend.backend_kind().to_string(),
         locked_settings,
+        self_update_supported: is_self_update_supported_runtime(),
     }
 }

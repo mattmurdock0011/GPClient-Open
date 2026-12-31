@@ -39,13 +39,13 @@ interface ConnectViewProps {
   setupHint?: string | null;
   pauseTotpPolling?: boolean;
   dict: Dictionary;
-  onSelectProfile: (id: string) => void;
-  onTogglePin: (id: string) => void;
+  onSelectProfile: (id: string) => void | Promise<void>;
+  onTogglePin: (id: string) => void | Promise<void>;
   onAddProfile: () => void;
   onImportQr: () => void;
   onShareProfileQr: (profile: VpnProfile) => void;
   onEditProfile: (profile: VpnProfile) => void;
-  onDeleteProfile: (profile: VpnProfile) => void;
+  onDeleteProfile: (profile: VpnProfile) => void | Promise<void>;
   onConnect: (profileId: string, oneTimePassword?: string) => Promise<void>;
   onDisconnect: () => Promise<void>;
   onRefreshSession?: () => Promise<void>;
@@ -124,6 +124,7 @@ export function ConnectView({
   const [samlCookie, setSamlCookie] = useState("");
   const [selectedGateway, setSelectedGateway] = useState("");
   const [saveCertPin, setSaveCertPin] = useState(true);
+  const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(Date.now());
   const [ipCopied, setIpCopied] = useState(false);
@@ -134,6 +135,22 @@ export function ConnectView({
   const smsInputRef = useRef<HTMLInputElement>(null);
   const smsSubmitBtnRef = useRef<HTMLButtonElement>(null);
   const gwProbeGenRef = useRef<number>(0);
+  const actionBusyRef = useRef<boolean>(false);
+
+  const runAction = async (fn: () => Promise<void>) => {
+    if (actionBusyRef.current) return;
+    actionBusyRef.current = true;
+    setActionBusy(true);
+    setActionError(null);
+    try {
+      await fn();
+    } catch (err) {
+      setActionError(String(err));
+    } finally {
+      actionBusyRef.current = false;
+      setActionBusy(false);
+    }
+  };
 
   const selectedProfile = useMemo(
     () => profiles.find((p) => p.id === activeProfileId) ?? profiles[0] ?? null,
@@ -234,20 +251,27 @@ export function ConnectView({
   }, [bwHistory, status.rxBps, status.txBps]);
 
   useEffect(() => {
+    setLiveTotp(null);
     if (pauseTotpPolling || !activeStatusProfile?.hasTotpSecret) {
-      if (!activeStatusProfile?.hasTotpSecret) setLiveTotp(null);
       return;
     }
     let active = true;
     let fetching = false;
+    let remainingSec = 0;
     const fetchOnce = async () => {
       if (!active || fetching || document.visibilityState === "hidden") return;
       fetching = true;
       try {
         const snap = await vpnApi.getProfileTotpCode(activeStatusProfile.id);
-        if (active) setLiveTotp(snap);
+        if (active) {
+          remainingSec = snap.secondsRemaining;
+          setLiveTotp(snap);
+        }
       } catch {
-        if (active) setLiveTotp(null);
+        if (active) {
+          remainingSec = 0;
+          setLiveTotp(null);
+        }
       } finally {
         fetching = false;
       }
@@ -255,13 +279,13 @@ export function ConnectView({
     void fetchOnce();
     const id = window.setInterval(() => {
       if (document.visibilityState === "hidden") return;
-      setLiveTotp((prev) => {
-        if (!prev || prev.secondsRemaining <= 1) {
-          void fetchOnce();
-          return prev;
-        }
-        return { ...prev, secondsRemaining: prev.secondsRemaining - 1 };
-      });
+      if (remainingSec <= 1) {
+        void fetchOnce();
+        return;
+      }
+      remainingSec -= 1;
+      const nextRem = remainingSec;
+      setLiveTotp((prev) => (prev ? { ...prev, secondsRemaining: nextRem } : prev));
     }, 1000);
     const onVis = () => {
       if (document.visibilityState === "visible") void fetchOnce();
@@ -306,7 +330,7 @@ export function ConnectView({
   }, [envFilter, availableEnvs]);
 
   useEffect(() => {
-    if (status.state === "connected" || status.state === "error") {
+    if (status.state !== "disconnected") {
       setOneTimePassword("");
       setShowQuickPassword(false);
     }
@@ -364,38 +388,31 @@ export function ConnectView({
       : "status-bar";
 
   const handlePrimaryAction = async () => {
-    setActionError(null);
     setShowQuickPassword(false);
     if (isBusyOrConnected) {
-      try {
-        await onDisconnect();
-      } catch (err) {
-        setActionError(String(err));
-      }
+      await runAction(() => onDisconnect());
       return;
     }
     if (!selectedProfile) {
       onAddProfile();
       return;
     }
-    try {
-      await onConnect(selectedProfile.id, oneTimePassword || undefined);
+    const targetId = selectedProfile.id;
+    const otpPw = oneTimePassword || undefined;
+    await runAction(async () => {
+      await onConnect(targetId, otpPw);
       setOneTimePassword("");
-    } catch (err) {
-      setActionError(String(err));
-    }
+    });
   };
 
   const handleSmsSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!smsCode.trim()) return;
-    setActionError(null);
-    try {
-      await onSubmitSms(smsCode.trim());
+    const trimmed = smsCode.trim();
+    if (!trimmed) return;
+    await runAction(async () => {
+      await onSubmitSms(trimmed);
       setSmsCode("");
-    } catch (err) {
-      setActionError(String(err));
-    }
+    });
   };
 
   const primaryButtonLabel =
@@ -461,20 +478,22 @@ export function ConnectView({
 
       {/* Unified Live Status & Telemetry Card (hidden when no profiles exist to avoid duplicate empty CTAs) */}
       {profiles.length > 0 && (
-        <section className={statusBarClass} aria-live="polite">
+        <section className={statusBarClass}>
           <div className="status-top-row">
             <div className="status-lead">
               <span className={`status-glyph ${statusGlyphKind}`} aria-hidden="true">
                 <IconStatusGlyph state={statusGlyphKind} size={20} />
               </span>
               <div>
-                <h1 className="status-title">{dict.status[status.state]}</h1>
-                <p className="status-subtitle">
-                  {status.message ||
-                    (selectedProfile
-                      ? `${selectedProfile.name} (${selectedProfile.server})`
-                      : dict.connect.emptyTitle)}
-                </p>
+                <div aria-live="polite" aria-atomic="true">
+                  <h1 className="status-title">{dict.status[status.state]}</h1>
+                  <p className="status-subtitle">
+                    {status.message ||
+                      (selectedProfile
+                        ? `${selectedProfile.name} (${selectedProfile.server})`
+                        : dict.connect.emptyTitle)}
+                  </p>
+                </div>
                 {liveTotp && activeStatusProfile?.hasTotpSecret && (
                   <button
                     type="button"
@@ -483,17 +502,9 @@ export function ConnectView({
                     onClick={async () => {
                       const codeVal = liveTotp.code;
                       try {
-                        await navigator.clipboard.writeText(codeVal);
+                        await vpnApi.copySecretToClipboard(codeVal, 45);
                         setTotpCopied(true);
                         window.setTimeout(() => setTotpCopied(false), 1600);
-                        window.setTimeout(() => {
-                          void navigator.clipboard
-                            ?.readText?.()
-                            .then((cur) => {
-                              if (cur === codeVal) return navigator.clipboard.writeText("");
-                            })
-                            .catch(() => {});
-                        }, 45_000);
                       } catch {
                         // ignore clipboard failure
                       }
@@ -513,8 +524,8 @@ export function ConnectView({
             <button
               type="button"
               className={`${primaryButtonClass} status-primary-cta`}
-              disabled={status.state === "disconnecting" || (!selectedProfile && !isBusyOrConnected)}
-              onClick={handlePrimaryAction}
+              disabled={actionBusy || status.state === "disconnecting" || (!selectedProfile && !isBusyOrConnected)}
+              onClick={() => void handlePrimaryAction()}
             >
               {primaryButtonLabel}
             </button>
@@ -715,14 +726,12 @@ export function ConnectView({
             className="sms-form"
             onSubmit={async (e) => {
               e.preventDefault();
-              if (!samlCookie.trim()) return;
-              setActionError(null);
-              try {
-                await onSubmitSaml(samlCookie.trim());
+              const trimmed = samlCookie.trim();
+              if (!trimmed) return;
+              await runAction(async () => {
+                await onSubmitSaml(trimmed);
                 setSamlCookie("");
-              } catch (err) {
-                setActionError(String(err));
-              }
+              });
             }}
           >
             <input
@@ -737,7 +746,7 @@ export function ConnectView({
               placeholder={dict.connect.samlCookiePlaceholder}
               spellCheck={false}
             />
-            <button type="submit" className="btn btn-primary btn-lg" disabled={!samlCookie.trim()}>
+            <button type="submit" className="btn btn-primary btn-lg" disabled={actionBusy || !samlCookie.trim()}>
               {dict.connect.samlSubmitBtn}
             </button>
           </form>
@@ -789,7 +798,7 @@ export function ConnectView({
               ref={smsSubmitBtnRef}
               type="submit"
               className="btn btn-primary btn-lg"
-              disabled={!smsCode.trim()}
+              disabled={actionBusy || !smsCode.trim()}
             >
               {dict.connect.smsSubmit}
             </button>
@@ -808,12 +817,7 @@ export function ConnectView({
               e.preventDefault();
               const chosen = selectedGateway || status.pendingGateways[0]?.name;
               if (!chosen) return;
-              setActionError(null);
-              try {
-                await onSelectGateway(chosen);
-              } catch (err) {
-                setActionError(String(err));
-              }
+              await runAction(() => onSelectGateway(chosen));
             }}
           >
             <div style={{ flex: "1 1 240px", minWidth: 0 }}>
@@ -851,7 +855,7 @@ export function ConnectView({
                 {probingGateways ? dict.connect.gatewayProbing : dict.connect.gatewayProbeBtn}
               </span>
             </button>
-            <button type="submit" className="btn btn-primary btn-lg">
+            <button type="submit" className="btn btn-primary btn-lg" disabled={actionBusy}>
               {dict.connect.gatewaySubmit}
             </button>
           </form>
@@ -884,32 +888,24 @@ export function ConnectView({
             <button
               type="button"
               className="btn btn-primary"
-              onClick={async () => {
-                setActionError(null);
-                try {
-                  await onRespondCert(
+              disabled={actionBusy}
+              onClick={() =>
+                void runAction(() =>
+                  onRespondCert(
                     true,
                     !activeStatusProfile?.managed && saveCertPin,
                     status.pendingCertPin
-                  );
-                } catch (err) {
-                  setActionError(String(err));
-                }
-              }}
+                  )
+                )
+              }
             >
               {dict.common.confirm}
             </button>
             <button
               type="button"
               className="btn"
-              onClick={async () => {
-                setActionError(null);
-                try {
-                  await onRespondCert(false, false, null);
-                } catch (err) {
-                  setActionError(String(err));
-                }
-              }}
+              disabled={actionBusy}
+              onClick={() => void runAction(() => onRespondCert(false, false, null))}
             >
               {dict.common.reject}
             </button>
@@ -1059,7 +1055,12 @@ export function ConnectView({
                     className="profile-select-btn"
                     aria-pressed={isSelected}
                     disabled={isBusyOrConnected}
-                    onClick={() => onSelectProfile(prof.id)}
+                    onClick={() => {
+                      setActionError(null);
+                      void Promise.resolve(onSelectProfile(prof.id)).catch((err) =>
+                        setActionError(String(err))
+                      );
+                    }}
                   >
                     <span className="profile-name-line">
                       <span className="profile-name">{prof.name}</span>
@@ -1106,7 +1107,12 @@ export function ConnectView({
                       aria-label={`${prof.pinned ? dict.connect.unpinProfileLabel : dict.connect.pinProfileLabel} ${prof.name}`}
                       aria-pressed={Boolean(prof.pinned)}
                       title={prof.pinned ? dict.connect.unpinProfileLabel : dict.connect.pinProfileLabel}
-                      onClick={() => onTogglePin(prof.id)}
+                      onClick={() => {
+                        setActionError(null);
+                        void Promise.resolve(onTogglePin(prof.id)).catch((err) =>
+                          setActionError(String(err))
+                        );
+                      }}
                     >
                       <IconStar filled={Boolean(prof.pinned)} />
                     </button>
@@ -1136,7 +1142,12 @@ export function ConnectView({
                         aria-label={`${dict.common.delete} ${prof.name}`}
                         title={dict.common.delete}
                         disabled={isBusyOrConnected}
-                        onClick={() => onDeleteProfile(prof)}
+                        onClick={() => {
+                          setActionError(null);
+                          void Promise.resolve(onDeleteProfile(prof)).catch((err) =>
+                            setActionError(String(err))
+                          );
+                        }}
                       >
                         <IconTrash />
                       </button>

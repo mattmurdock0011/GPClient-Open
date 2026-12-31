@@ -21,21 +21,27 @@ export function SwitchRow({
   disabled,
   onChange,
 }: SwitchRowProps) {
+  const descId = `${id}-desc`;
   return (
     <div className="setting-row setting-row-inline">
       <div className="setting-copy">
         <label htmlFor={id} className="setting-title">
           {title}
         </label>
-        <span className="setting-desc">{description}</span>
+        <span id={descId} className="setting-desc">
+          {description}
+        </span>
       </div>
       <div className="setting-control setting-control-inline">
         <label className="switch-wrap" htmlFor={id}>
-          <span className="switch-state-label">{checked ? onLabel : offLabel}</span>
+          <span className="switch-state-label" aria-hidden="true">
+            {checked ? onLabel : offLabel}
+          </span>
           <input
             id={id}
             type="checkbox"
             role="switch"
+            aria-describedby={descId}
             className="switch-input"
             checked={checked}
             disabled={disabled}

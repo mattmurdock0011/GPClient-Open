@@ -19,6 +19,9 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.webkit.ProxyConfig
+import androidx.webkit.ProxyController
+import androidx.webkit.WebViewFeature
 import org.json.JSONTokener
 
 /**
@@ -34,6 +37,7 @@ class SamlAuthActivity : Activity() {
     companion object {
         const val EXTRA_LOGIN_URL = "extra_saml_login_url"
         const val EXTRA_EXPECTED_HOST = "extra_saml_expected_host"
+        const val EXTRA_PROXY_URL = "extra_saml_proxy_url"
         const val EXTRA_SAML_GEN = "extra_saml_gen"
     }
 
@@ -42,6 +46,7 @@ class SamlAuthActivity : Activity() {
     private var expectedHost: String = ""
     private var expectedPort: Int = 443
     private var samlGen: Long = 0L
+    private var proxyOverrideApplied = false
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -60,6 +65,7 @@ class SamlAuthActivity : Activity() {
         val expPair = normalizeHostPort(intent?.getStringExtra(EXTRA_EXPECTED_HOST).orEmpty())
         expectedHost = expPair.first
         expectedPort = expPair.second
+        val rawProxyUrl = intent?.getStringExtra(EXTRA_PROXY_URL)?.trim().orEmpty()
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -113,7 +119,12 @@ class SamlAuthActivity : Activity() {
                     view: WebView?,
                     detail: RenderProcessGoneDetail?
                 ): Boolean {
-                    // Safely tear down the SSO WebView without crashing the host app / active VPN service.
+                    // Safely detach and destroy the crashed WebView without terminating the host app.
+                    try {
+                        (view?.parent as? ViewGroup)?.removeView(view)
+                        view?.destroy()
+                    } catch (_: Throwable) {
+                    }
                     webView = null
                     finish()
                     return true
@@ -208,20 +219,63 @@ class SamlAuthActivity : Activity() {
         }
         ViewCompat.requestApplyInsets(root)
         // Purge any residual SSO cookies/storage from prior crashes before loading IdP login page.
-        try {
-            val cm = CookieManager.getInstance()
-            WebStorage.getInstance().deleteAllData()
-            cm.removeAllCookies {
-                try {
-                    cm.flush()
-                } catch (_: Throwable) {
-                }
-                if (!isFinishing && !isDestroyed && webView === wv) {
-                    wv.loadUrl(loginUrl)
-                }
+        val loadAfterClean: () -> Unit = {
+            if (!isFinishing && !isDestroyed && webView === wv) {
+                wv.loadUrl(loginUrl)
             }
-        } catch (_: Throwable) {
-            wv.loadUrl(loginUrl)
+        }
+        val startCookieCleanupAndLoad: () -> Unit = {
+            try {
+                val cm = CookieManager.getInstance()
+                WebStorage.getInstance().deleteAllData()
+                cm.removeAllCookies {
+                    try {
+                        cm.flush()
+                    } catch (_: Throwable) {
+                    }
+                    loadAfterClean()
+                }
+            } catch (_: Throwable) {
+                loadAfterClean()
+            }
+        }
+
+        // Enforce configured corporate HTTP/HTTPS proxy on the SAML WebView (fail closed if unsupported
+        // so corporate IdP traffic never silently bypasses proxy-only networks).
+        if (rawProxyUrl.isNotEmpty()) {
+            val parsedProxy = try {
+                android.net.Uri.parse(rawProxyUrl)
+            } catch (_: Throwable) {
+                null
+            }
+            val scheme = parsedProxy?.scheme?.lowercase().orEmpty()
+            val hasUserInfo = !parsedProxy?.userInfo.isNullOrEmpty()
+            if (parsedProxy == null
+                || (scheme != "http" && scheme != "https")
+                || hasUserInfo
+                || !WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)
+            ) {
+                finish()
+                return
+            }
+            try {
+                val proxyCfg = ProxyConfig.Builder()
+                    .addProxyRule(rawProxyUrl)
+                    .build()
+                ProxyController.getInstance().setProxyOverride(
+                    proxyCfg,
+                    { r -> runOnUiThread(r) },
+                    {
+                        proxyOverrideApplied = true
+                        startCookieCleanupAndLoad()
+                    }
+                )
+            } catch (_: Throwable) {
+                finish()
+                return
+            }
+        } else {
+            startCookieCleanupAndLoad()
         }
     }
 
@@ -320,6 +374,13 @@ class SamlAuthActivity : Activity() {
             // Only purge shared CookieManager / WebStorage when no newer SAML challenge (e.g.
             // Portal -> Gateway handoff) is actively open, preventing mid-login session wipes.
             if (isLatestChallenge) {
+                if (proxyOverrideApplied && WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+                    try {
+                        ProxyController.getInstance().clearProxyOverride({ r -> r.run() }, {})
+                    } catch (_: Throwable) {
+                    }
+                    proxyOverrideApplied = false
+                }
                 val cm = CookieManager.getInstance()
                 cm.removeAllCookies {
                     try {

@@ -298,7 +298,7 @@ pub fn is_embedded_openconnect_path(path: &str) -> bool {
         }
         let candidate_raw = trimmed.replace('/', "\\").to_ascii_lowercase();
         let candidate_canon = normalize_win_path(candidate_path);
-        candidate_runtime_dirs().into_iter().any(|dir| {
+        expected_runtime_dirs_readonly().into_iter().any(|dir| {
             let expected = dir.join("openconnect.exe");
             let exp_raw = expected
                 .to_string_lossy()
@@ -321,6 +321,45 @@ fn is_cargo_target_dir(dir: &Path) -> bool {
     lower.contains(r"\target\debug")
         || lower.contains(r"\target\release")
         || lower.ends_with(r"\deps")
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn expected_runtime_dirs_readonly() -> Vec<PathBuf> {
+    let mut dirs_out = Vec::new();
+    let elevated = crate::models::windows_is_elevated();
+    if elevated {
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(parent) = exe.parent()
+            && !is_cargo_target_dir(parent)
+            && crate::models::windows_is_admin_protected_path(parent)
+        {
+            dirs_out.push(parent.join("runtime").join(BUNDLE_DIR_NAME));
+        }
+        let prog_rt = crate::models::windows_program_data_dir()
+            .join("GPClientOpen")
+            .join("runtime")
+            .join(BUNDLE_DIR_NAME);
+        if !dirs_out.contains(&prog_rt) {
+            dirs_out.push(prog_rt);
+        }
+    } else {
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(parent) = exe.parent()
+            && !is_cargo_target_dir(parent)
+        {
+            dirs_out.push(parent.join("runtime").join(BUNDLE_DIR_NAME));
+        }
+        if let Some(base) = dirs::data_local_dir().or_else(dirs::config_dir) {
+            let p = base
+                .join("GPClientOpen")
+                .join("runtime")
+                .join(BUNDLE_DIR_NAME);
+            if !dirs_out.contains(&p) {
+                dirs_out.push(p);
+            }
+        }
+    }
+    dirs_out
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]

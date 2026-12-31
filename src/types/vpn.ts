@@ -240,6 +240,7 @@ export interface EnvironmentInfo {
   configFilePath: string;
   backendKind: string;
   lockedSettings?: string[];
+  selfUpdateSupported?: boolean;
 }
 
 export interface HipPreviewReport {
@@ -272,7 +273,7 @@ export interface UpdateProgressEvent {
   downloadedBytes: number;
   totalBytes: number;
   percent: number;
-  stage: "downloading" | "verifying" | "launching" | "done";
+  stage: "downloading" | "verifying" | "launching" | "permission_required" | "done";
 }
 
 export type RouteId =
