@@ -188,7 +188,7 @@ npm run tauri build
 # Typecheck & bundle frontend
 npm run build
 
-# Run Rust checks & unit tests (59 tests on Windows x64)
+# Run Rust checks & unit tests (60 tests on Windows x64)
 cd src-tauri
 cargo clippy --all-targets -- -D warnings
 cargo test --lib

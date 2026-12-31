@@ -63,7 +63,7 @@ const tauriConfPath = path.join(root, "src-tauri", "tauri.conf.json");
 const tauriConf = fs.existsSync(tauriConfPath)
   ? JSON.parse(fs.readFileSync(tauriConfPath, "utf8"))
   : {};
-const fallbackVersionName = String(tauriConf.version || "1.9.11");
+const fallbackVersionName = String(tauriConf.version || "1.9.12");
 const verParts = fallbackVersionName.split(".").map((n) => Number.parseInt(n, 10) || 0);
 const fallbackVersionCode = String((verParts[0] || 0) * 10000 + (verParts[1] || 0) * 100 + (verParts[2] || 0));
 
