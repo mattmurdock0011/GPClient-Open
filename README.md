@@ -188,7 +188,7 @@ npm run tauri build
 # Typecheck & bundle frontend
 npm run build
 
-# Run Rust checks & unit tests (60 tests on Windows x64)
+# Run Rust checks & unit tests (63 tests on Windows x64)
 cd src-tauri
 cargo clippy --all-targets -- -D warnings
 cargo test --lib
@@ -198,8 +198,14 @@ cargo test --lib
 ```bash
 rustup target add aarch64-linux-android armv7-linux-androideabi
 npx tauri android init --ci
+
+# Direct GitHub Release APK (enables SHA-256 + signing-cert in-app APK updates)
 node scripts/sync-android-project.mjs
-npx tauri android build --apk --aab --target aarch64 --target armv7
+npx tauri android build --apk --target aarch64 --target armv7
+
+# Google Play Store Upload Bundle (.aab — strips REQUEST_INSTALL_PACKAGES and disables self-update)
+node scripts/sync-android-project.mjs --play-store
+npx tauri android build --aab --target aarch64 --target armv7
 ```
 
 Create a gitignored `src-tauri/gen/android/keystore.properties` for local signing, or configure `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` in GitHub Repository Secrets for automated signed Android CI releases.

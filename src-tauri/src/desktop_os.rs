@@ -1,18 +1,24 @@
 #![cfg(desktop)]
 
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
 use zeroize::Zeroizing;
 
-type SecretClipEntry = (u64, Zeroizing<String>);
+struct SecretClipSlot {
+    gen_id: u64,
+    deadline: Instant,
+    secret: Zeroizing<String>,
+}
 
-static SECRET_CLIP_GEN: AtomicU64 = AtomicU64::new(0);
-static SECRET_CLIP_STATE: LazyLock<Mutex<Option<SecretClipEntry>>> =
-    LazyLock::new(|| Mutex::new(None));
+static SECRET_CLIP_OP_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+static SECRET_CLIP_CTRL: LazyLock<(Mutex<Option<SecretClipSlot>>, Condvar)> =
+    LazyLock::new(|| (Mutex::new(None), Condvar::new()));
+static SECRET_CLIP_GEN_SEQ: LazyLock<Mutex<u64>> = LazyLock::new(|| Mutex::new(0));
+static SECRET_CLIP_WORKER_STARTED: OnceLock<()> = OnceLock::new();
 
 /// Registers or removes GPClient Open from the current OS login startup items.
 /// Supports `"dont_start"`, `"start_minimized"`, and `"start_and_show"`.
@@ -274,10 +280,12 @@ fn write_windows_secret_clipboard(text: &str) -> Result<(), String> {
     };
     const CF_UNICODETEXT: u32 = 13;
 
-    let wide: Vec<u16> = OsStr::new(text)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide = Zeroizing::new(
+        OsStr::new(text)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>(),
+    );
     let byte_len = wide.len().saturating_mul(2);
 
     unsafe {
@@ -349,7 +357,7 @@ fn clear_windows_clipboard_if_matches(expected: &str) {
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard,
     };
-    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     const CF_UNICODETEXT: u32 = 13;
 
     unsafe {
@@ -367,10 +375,11 @@ fn clear_windows_clipboard_if_matches(expected: &str) {
         let mut matches = false;
         let handle = GetClipboardData(CF_UNICODETEXT);
         if !handle.is_null() {
+            let max_u16 = (GlobalSize(handle) / 2).min(65536);
             let ptr = GlobalLock(handle) as *const u16;
             if !ptr.is_null() {
                 let mut len = 0usize;
-                while len < 65536 && *ptr.add(len) != 0 {
+                while len < max_u16 && *ptr.add(len) != 0 {
                     len += 1;
                 }
                 let slice = std::slice::from_raw_parts(ptr, len);
@@ -399,9 +408,10 @@ fn read_unix_desktop_clipboard() -> Option<Zeroizing<String>> {
             .stderr(Stdio::null())
             .output()
             .ok()?;
+        let stdout = Zeroizing::new(out.stdout);
         if out.status.success() {
             return Some(Zeroizing::new(
-                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&stdout).into_owned(),
             ));
         }
         None
@@ -422,11 +432,13 @@ fn read_unix_desktop_clipboard() -> Option<Zeroizing<String>> {
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
                 .output()
-                && out.status.success()
             {
-                return Some(Zeroizing::new(
-                    String::from_utf8_lossy(&out.stdout).into_owned(),
-                ));
+                let stdout = Zeroizing::new(out.stdout);
+                if out.status.success() {
+                    return Some(Zeroizing::new(
+                        String::from_utf8_lossy(&stdout).into_owned(),
+                    ));
+                }
             }
         }
         None
@@ -448,46 +460,86 @@ fn clear_desktop_clipboard_if_matches(expected: &str) {
     }
 }
 
+fn ensure_secret_clipboard_worker() {
+    SECRET_CLIP_WORKER_STARTED.get_or_init(|| {
+        std::thread::spawn(|| {
+            let (lock, cvar) = &*SECRET_CLIP_CTRL;
+            loop {
+                let expired_entry = {
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        match guard.as_ref() {
+                            None => {
+                                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                            Some(slot) => {
+                                let now = Instant::now();
+                                if now >= slot.deadline {
+                                    break guard.take();
+                                }
+                                let rem = slot.deadline.saturating_duration_since(now);
+                                let (next_guard, _) = cvar
+                                    .wait_timeout(guard, rem)
+                                    .unwrap_or_else(|e| e.into_inner());
+                                guard = next_guard;
+                            }
+                        }
+                    }
+                };
+                if let Some(slot) = expired_entry {
+                    let _op = SECRET_CLIP_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    // Re-verify no newer copy superseded this generation while acquiring OP_LOCK.
+                    let cur_gen = *SECRET_CLIP_GEN_SEQ.lock().unwrap_or_else(|e| e.into_inner());
+                    if cur_gen == slot.gen_id {
+                        clear_desktop_clipboard_if_matches(&slot.secret);
+                    }
+                }
+            }
+        });
+    });
+}
+
 /// Copies a sensitive secret (TOTP code, QR URI, etc.) to the desktop OS clipboard and schedules
 /// a reliable native background clear after `ttl_secs`, even if the WebView loses focus.
-pub fn copy_secret_to_desktop_clipboard(secret: String, ttl_secs: u64) -> Result<(), String> {
-    let secret = Zeroizing::new(secret);
+pub fn copy_secret_to_desktop_clipboard(
+    secret: Zeroizing<String>,
+    ttl_secs: u64,
+) -> Result<(), String> {
+    let wait_secs = ttl_secs.clamp(5, 300);
+    let _op = SECRET_CLIP_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(windows)]
     write_windows_secret_clipboard(&secret)?;
     #[cfg(not(windows))]
     copy_to_desktop_clipboard(&secret)?;
 
-    let gen_id = SECRET_CLIP_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-    *SECRET_CLIP_STATE.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some((gen_id, Zeroizing::new((*secret).clone())));
-
-    let wait_secs = ttl_secs.clamp(5, 300);
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(wait_secs));
-        let to_clear = {
-            let mut guard = SECRET_CLIP_STATE.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.as_ref().is_some_and(|(g, _)| *g == gen_id) {
-                guard.take().map(|(_, s)| s)
-            } else {
-                None
-            }
-        };
-        if let Some(expected) = to_clear {
-            clear_desktop_clipboard_if_matches(&expected);
-        }
+    let gen_id = {
+        let mut seq = SECRET_CLIP_GEN_SEQ.lock().unwrap_or_else(|e| e.into_inner());
+        *seq = seq.wrapping_add(1);
+        *seq
+    };
+    let (lock, cvar) = &*SECRET_CLIP_CTRL;
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(SecretClipSlot {
+        gen_id,
+        deadline: Instant::now() + Duration::from_secs(wait_secs),
+        secret,
     });
+    ensure_secret_clipboard_worker();
+    cvar.notify_all();
     Ok(())
 }
 
 /// Immediately clears the desktop OS clipboard if it still holds the last copied secret.
 pub fn clear_desktop_secret_clipboard() {
-    let to_clear = {
-        let mut guard = SECRET_CLIP_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        SECRET_CLIP_GEN.fetch_add(1, Ordering::SeqCst);
-        guard.take().map(|(_, s)| s)
-    };
-    if let Some(expected) = to_clear {
-        clear_desktop_clipboard_if_matches(&expected);
+    let _op = SECRET_CLIP_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let mut seq = SECRET_CLIP_GEN_SEQ.lock().unwrap_or_else(|e| e.into_inner());
+        *seq = seq.wrapping_add(1);
+    }
+    let (lock, cvar) = &*SECRET_CLIP_CTRL;
+    let to_clear = lock.lock().unwrap_or_else(|e| e.into_inner()).take();
+    cvar.notify_all();
+    if let Some(slot) = to_clear {
+        clear_desktop_clipboard_if_matches(&slot.secret);
     }
 }
 
@@ -496,6 +548,20 @@ fn write_unix_private_atomic(path: &std::path::Path, data: &[u8]) -> Result<(), 
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
+    if !crate::storage::unix_ancestors_safe_for_private_write(path) {
+        return Err(format!(
+            "Refusing to write autostart file inside untrusted or symlinked parent directory: {}",
+            path.display()
+        ));
+    }
+    if let Ok(sm) = std::fs::symlink_metadata(path)
+        && sm.file_type().is_symlink()
+    {
+        return Err(format!(
+            "Refusing to overwrite symlink autostart file: {}",
+            path.display()
+        ));
+    }
     let parent = path
         .parent()
         .ok_or_else(|| "Target autostart path has no parent directory.".to_string())?;
@@ -510,6 +576,7 @@ fn write_unix_private_atomic(path: &std::path::Path, data: &[u8]) -> Result<(), 
             .write(true)
             .create_new(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&tmp_path)?;
         file.write_all(data)?;
         file.sync_all()?;

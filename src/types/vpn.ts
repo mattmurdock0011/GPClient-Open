@@ -273,7 +273,14 @@ export interface UpdateProgressEvent {
   downloadedBytes: number;
   totalBytes: number;
   percent: number;
-  stage: "downloading" | "verifying" | "launching" | "permission_required" | "done";
+  stage:
+    | "downloading"
+    | "verifying"
+    | "launching"
+    | "permission_required"
+    | "done"
+    | "idle"
+    | "error";
 }
 
 export type RouteId =

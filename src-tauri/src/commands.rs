@@ -465,9 +465,24 @@ pub fn disconnect_vpn(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn submit_sms_code(state: State<'_, AppState>, code: String) -> Result<(), String> {
+pub async fn submit_sms_code(state: State<'_, AppState>, code: String) -> Result<(), String> {
     let code = zeroize::Zeroizing::new(code);
-    state.backend.submit_sms(&code)
+    let backend = Arc::clone(&state.backend);
+    tauri::async_runtime::spawn_blocking(move || backend.submit_sms(&code))
+        .await
+        .map_err(|e| format!("OTP submission task failed: {e}"))?
+}
+
+#[tauri::command]
+pub fn consume_pending_quick_connect() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        crate::backend::gpst_android::take_pending_quick_connect()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        false
+    }
 }
 
 #[tauri::command]
@@ -979,7 +994,7 @@ pub async fn download_and_launch_update(
             );
         }
 
-        #[cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios"))))]
+        #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
         if unsafe { libc::geteuid() } == 0 {
             return Err(
                 "Refusing to launch desktop update installer while running as root (euid=0)."
@@ -1186,7 +1201,16 @@ pub async fn download_and_launch_update(
                 updates_base_dir.clone()
             };
             #[cfg(not(windows))]
-            let updates_root = updates_base_dir.clone();
+            let updates_root = {
+                #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+                if !crate::storage::unix_ancestors_safe_for_private_write(&updates_base_dir) {
+                    return Err(
+                        "Refusing to stage update inside an untrusted or symlinked directory."
+                            .to_string(),
+                    );
+                }
+                updates_base_dir.clone()
+            };
             // Prune stale prior UUID update directories to avoid leaving old installers on disk.
             if let Ok(entries) = std::fs::read_dir(&updates_root) {
                 for entry in entries.flatten() {
@@ -1388,8 +1412,8 @@ pub async fn save_exported_file(
     filename: String,
     content: String,
     mime_type: String,
-    dest_path: Option<String>,
 ) -> Result<String, String> {
+    let content = zeroize::Zeroizing::new(content);
     const MAX_EXPORT_BYTES: usize = 32 * 1024 * 1024;
     if content.len() > MAX_EXPORT_BYTES {
         return Err("Export payload exceeds the 32 MB maximum size limit.".to_string());
@@ -1399,13 +1423,21 @@ pub async fn save_exported_file(
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         .take(128)
         .collect();
-    if safe_name.is_empty() || safe_name.contains("..") || safe_name.starts_with('.') {
-        return Err("Invalid export filename.".to_string());
+    let lower_name = safe_name.to_ascii_lowercase();
+    let allowed_ext = lower_name.ends_with(".gpclient")
+        || lower_name.ends_with(".txt")
+        || lower_name.ends_with(".log")
+        || lower_name.ends_with(".json");
+    if safe_name.is_empty()
+        || safe_name.contains("..")
+        || safe_name.starts_with('.')
+        || !allowed_ext
+    {
+        return Err("Invalid or unsupported export filename.".to_string());
     }
 
     #[cfg(target_os = "android")]
     {
-        let _ = dest_path;
         let exports_dir = app
             .path()
             .app_cache_dir()
@@ -1442,22 +1474,32 @@ pub async fn save_exported_file(
 
     #[cfg(desktop)]
     {
-        let _ = (&app, &mime_type);
-        let raw_path = dest_path
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "No destination path provided for export.".to_string())?;
-        if raw_path.chars().any(char::is_control) {
-            return Err("Invalid destination file path.".to_string());
-        }
-        let target = std::path::PathBuf::from(&raw_path);
-        #[cfg(windows)]
-        if !crate::models::is_windows_local_fixed_path(&target) {
-            return Err("Exports can only be saved to a local fixed drive.".to_string());
-        }
+        let _ = &mime_type;
+        let default_ext = std::path::Path::new(&safe_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("txt")
+            .to_ascii_lowercase();
         tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+            use tauri_plugin_dialog::DialogExt;
+
+            // Open the OS Save File dialog directly from Rust so the WebView IPC surface
+            // can never specify an arbitrary destination path (critical on elevated Windows).
+            let Some(chosen) = app
+                .dialog()
+                .file()
+                .set_file_name(&safe_name)
+                .add_filter(default_ext.to_ascii_uppercase(), &[default_ext.as_str()])
+                .blocking_save_file()
+            else {
+                return Ok("cancelled".to_string());
+            };
+            let target = chosen
+                .into_path()
+                .map_err(|_| "Selected destination is not a local filesystem path.".to_string())?;
+            validate_desktop_export_target(&target)?;
             crate::storage::atomic_write_private(&target, content.as_bytes())?;
-            Ok(target.to_string_lossy().to_string())
+            Ok("saved".to_string())
         })
         .await
         .map_err(|e| format!("Export task failed: {e}"))?
@@ -1465,21 +1507,104 @@ pub async fn save_exported_file(
 
     #[cfg(target_os = "ios")]
     {
-        let _ = (&app, &safe_name, &content, &mime_type, &dest_path);
+        let _ = (&app, &safe_name, &content, &mime_type);
         Err("Native export sharing is not yet supported on iOS.".to_string())
     }
 }
 
+#[cfg(desktop)]
+fn validate_desktop_export_target(target: &std::path::Path) -> Result<(), String> {
+    if !target.is_absolute()
+        || target
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Export destination must be a clean absolute path.".to_string());
+    }
+    let ext = target
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "gpclient" | "txt" | "log" | "json") {
+        return Err(
+            "Exports can only be saved with .gpclient, .txt, .log, or .json extensions."
+                .to_string(),
+        );
+    }
+    #[cfg(windows)]
+    {
+        if !crate::models::is_windows_local_fixed_path(target) {
+            return Err("Exports can only be saved to a local fixed drive.".to_string());
+        }
+        let lower = target.to_string_lossy().to_ascii_lowercase();
+        let win_dir = crate::models::windows_root_exe("")
+            .parent()
+            .map(|p| p.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_else(|| r"c:\windows".to_string());
+        let prog_data = crate::models::windows_program_data_dir()
+            .join("GPClientOpen")
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        for blocked in [
+            win_dir.as_str(),
+            prog_data.as_str(),
+            r"c:\program files",
+            r"c:\program files (x86)",
+        ] {
+            let prefix = blocked.trim_end_matches('\\');
+            if !prefix.is_empty()
+                && (lower == prefix || lower.starts_with(&format!(r"{prefix}\")))
+            {
+                return Err(
+                    "Refusing to write export into a protected system or policy directory."
+                        .to_string(),
+                );
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        let s = target.to_string_lossy();
+        for blocked in [
+            "/etc",
+            "/private/etc",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/System",
+            "/Library",
+            "/var/db",
+            "/private/var/db",
+        ] {
+            if s == blocked || s.starts_with(&format!("{blocked}/")) {
+                return Err(
+                    "Refusing to write export into a protected system or policy directory."
+                        .to_string(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn copy_secret_to_clipboard(secret: String, ttl_seconds: u32) -> Result<(), String> {
+    const MAX_SECRET_CLIPBOARD_BYTES: usize = 64 * 1024;
     let secret = zeroize::Zeroizing::new(secret);
     if secret.is_empty() {
         return Ok(());
     }
+    if secret.len() > MAX_SECRET_CLIPBOARD_BYTES {
+        return Err("Secret exceeds clipboard size limit.".to_string());
+    }
+    if secret.contains('\0') {
+        return Err("Secret contains invalid NUL character.".to_string());
+    }
     #[cfg(desktop)]
     {
         crate::desktop_os::copy_secret_to_desktop_clipboard(
-            (*secret).clone(),
+            secret,
             u64::from(ttl_seconds.clamp(5, 300)),
         )
     }
@@ -1615,6 +1740,8 @@ pub fn reveal_log_file(state: State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 pub fn quit_app(app: AppHandle, state: State<'_, AppState>) {
+    #[cfg(desktop)]
+    crate::desktop_os::clear_desktop_secret_clipboard();
     let backend = Arc::clone(&state.backend);
     std::thread::spawn(move || {
         let _ = backend.disconnect();
@@ -1739,5 +1866,27 @@ fn build_env_info(state: &State<'_, AppState>, settings: &AppSettings) -> Enviro
         backend_kind: state.backend.backend_kind().to_string(),
         locked_settings,
         self_update_supported: is_self_update_supported_runtime(),
+    }
+}
+
+#[cfg(all(test, desktop))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_export_target_blocks_protected_dirs_and_bad_extensions() {
+        assert!(validate_desktop_export_target(Path::new("relative.gpclient")).is_err());
+        #[cfg(windows)]
+        {
+            assert!(validate_desktop_export_target(Path::new(r"C:\Windows\System32\out.txt")).is_err());
+            assert!(validate_desktop_export_target(Path::new(r"C:\ProgramData\GPClientOpen\managed-profiles.json")).is_err());
+            assert!(validate_desktop_export_target(Path::new(r"C:\Users\Public\evil.exe")).is_err());
+            assert!(validate_desktop_export_target(Path::new(r"\\server\share\out.gpclient")).is_err());
+        }
+        #[cfg(unix)]
+        {
+            assert!(validate_desktop_export_target(Path::new("/etc/gpclient-open/out.json")).is_err());
+            assert!(validate_desktop_export_target(Path::new("/tmp/evil.sh")).is_err());
+        }
     }
 }

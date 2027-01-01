@@ -102,12 +102,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             settings.mtu = NSNumber(value: max(576, min(1500, mtu)))
 
             let ipv4 = NEIPv4Settings(addresses: ["10.250.0.2"], subnetMasks: ["255.255.255.255"])
-            let parsedIncludes = killSwitch ? [NEIPv4Route.default()] : includeCidrs.compactMap(Self.parseIpv4Route)
-            let effectiveIncludes = parsedIncludes.isEmpty ? [NEIPv4Route.default()] : parsedIncludes
+            let baseIncludeCidrs = (killSwitch || includeCidrs.isEmpty) ? ["0.0.0.0/0"] : includeCidrs
+            let parsedIncludes = killSwitch ? [NEIPv4Route.default()] : baseIncludeCidrs.compactMap(Self.parseIpv4Route)
+            let effectiveBaseIncludes = parsedIncludes.isEmpty ? [NEIPv4Route.default()] : parsedIncludes
             let parsedExcludes = killSwitch ? [] : excludeCidrs.compactMap(Self.parseIpv4Route)
-            // Reject exclude sets that cover all traffic (e.g. 0.0.0.0/0), preventing a zero-route bypass TUN.
-            let excludeCoversAll = parsedExcludes.contains { $0.destinationAddress == "0.0.0.0" && $0.destinationSubnetMask == "0.0.0.0" }
-            if !killSwitch && excludeCoversAll {
+
+            // Perform exact IPv4 range subtraction to reject composite exclude sets that cover all
+            // includes (e.g. 0.0.0.0/1 + 128.0.0.0/1) and to detect normalized full-tunnel coverage.
+            if !killSwitch && Self.subtractIpv4Cidrs(includes: baseIncludeCidrs, excludes: excludeCidrs).isEmpty {
                 completionHandler(NSError(
                     domain: "org.gpclientopen.ios",
                     code: 1006,
@@ -115,55 +117,54 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 ))
                 return
             }
+
+            let isFullIpv4Tunnel = killSwitch
+                || Self.subtractIpv4Cidrs(includes: ["0.0.0.0/0"], excludes: baseIncludeCidrs).isEmpty
+
+            let validCustomDns = customDns
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { Self.isRoutableDnsIp($0) }
+
+            // Pin /32 host routes for IPv4 VPN DNS servers so split-tunnel and Allow LAN exclusions
+            // never bypass corporate RFC1918 DNS servers.
+            var effectiveIncludes = effectiveBaseIncludes
+            for dnsIp in validCustomDns where Self.isValidIpv4(dnsIp) {
+                if let dnsRoute = Self.parseIpv4Route("\(dnsIp)/32") {
+                    effectiveIncludes.append(dnsRoute)
+                }
+            }
             ipv4.includedRoutes = effectiveIncludes
             ipv4.excludedRoutes = parsedExcludes
             settings.ipv4Settings = ipv4
 
-            let hasSplitDefaultPair = includeCidrs.contains("0.0.0.0/1") && includeCidrs.contains("128.0.0.0/1")
-            let isFullIpv4Tunnel = killSwitch
-                || parsedIncludes.isEmpty
-                || effectiveIncludes.contains { $0.destinationAddress == "0.0.0.0" && $0.destinationSubnetMask == "0.0.0.0" }
-                || hasSplitDefaultPair
             if isFullIpv4Tunnel {
                 let ipv6 = NEIPv6Settings(addresses: ["fd00:4750::2"], networkPrefixLengths: [128])
                 ipv6.includedRoutes = [NEIPv6Route.default()]
                 settings.ipv6Settings = ipv6
             }
 
-            let validCustomDns = customDns
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { Self.isValidIpv4($0) || Self.isValidIpv6($0) }
             if !validCustomDns.isEmpty {
                 let dns = NEDNSSettings(servers: validCustomDns)
                 if isFullIpv4Tunnel {
                     dns.matchDomains = [""]
                 }
                 settings.dnsSettings = dns
-            } else if killSwitch {
-                // Prevent default interface DNS leaks when Kill Switch is active without custom DNS.
+            } else if killSwitch || isFullIpv4Tunnel {
+                // Prevent default interface DNS leaks on full-tunnel / Kill Switch sessions.
                 let sinkDns = NEDNSSettings(servers: ["10.250.0.1"])
                 sinkDns.matchDomains = [""]
                 settings.dnsSettings = sinkDns
             }
 
-            os_log("Applying NEPacketTunnelNetworkSettings for %{private}@ (MTU=%d)", log: self.logger, type: .info, server, mtu)
-            self.setTunnelNetworkSettings(settings) { [weak self] error in
-                guard let self else {
-                    completionHandler(error ?? NSError(domain: "org.gpclientopen.ios", code: 1004))
-                    return
-                }
-                if let error = error {
-                    os_log("Failed to apply iOS tunnel settings: %{public}@", log: self.logger, type: .error, error.localizedDescription)
-                    completionHandler(error)
-                    return
-                }
-                self.stateLock.lock()
-                self.isRunning = true
-                self.assignedIpv4 = "10.250.0.2"
-                self.stateLock.unlock()
-                self.startPacketReadLoop()
-                completionHandler(nil)
-            }
+            // Refuse to apply network routes without a live Rust TLS/ESP transport loop attached,
+            // preventing accidental device traffic blackholing in this preview extension build.
+            _ = settings
+            os_log("Validated iOS NEPacketTunnelNetworkSettings for %{private}@ (MTU=%d); native Rust data plane not yet attached", log: self.logger, type: .info, server, mtu)
+            completionHandler(NSError(
+                domain: "org.gpclientopen.ios",
+                code: 1099,
+                userInfo: [NSLocalizedDescriptionKey: "iOS packet tunnel transport is currently a developer preview; full Rust TLS/ESP data-plane bridging is not yet active."]
+            ))
         }
     }
 
@@ -197,8 +198,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             stateLock.unlock()
             completionHandler?(try? JSONSerialization.data(withJSONObject: payload))
         case "submitOtp":
-            let ok = ["ok": true]
-            completionHandler?(try? JSONSerialization.data(withJSONObject: ok))
+            let errPayload: [String: Any] = [
+                "ok": false,
+                "error": "Interactive OTP submission is not yet implemented on iOS."
+            ]
+            completionHandler?(try? JSONSerialization.data(withJSONObject: errPayload))
         default:
             completionHandler?(nil)
         }
@@ -237,6 +241,99 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return ip.withCString { inet_pton(AF_INET6, $0, &addr) } == 1
     }
 
+    private static func isUsableIpv4(_ ip: String, allowLinkLocal: Bool) -> Bool {
+        var addr = in_addr()
+        guard ip.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 else { return false }
+        let v = UInt32(bigEndian: addr.s_addr)
+        let o0 = (v >> 24) & 0xFF
+        let o1 = (v >> 16) & 0xFF
+        if v == 0 || v == 0xFFFF_FFFF || o0 == 127 || (o0 >= 224 && o0 <= 239) {
+            return false
+        }
+        if !allowLinkLocal && o0 == 169 && o1 == 254 {
+            return false
+        }
+        return true
+    }
+
+    private static func isRoutableRemoteIp(_ ip: String) -> Bool {
+        if isValidIpv4(ip) {
+            return isUsableIpv4(ip, allowLinkLocal: false)
+        }
+        var addr6 = in6_addr()
+        guard ip.withCString({ inet_pton(AF_INET6, $0, &addr6) }) == 1 else { return false }
+        let bytes = withUnsafeBytes(of: &addr6) { Array($0) }
+        guard bytes.count == 16 else { return false }
+        // Unspecified :: or loopback ::1
+        let prefix15Zero = bytes[0..<15].allSatisfy { $0 == 0 }
+        if prefix15Zero && (bytes[15] == 0 || bytes[15] == 1) { return false }
+        // Multicast ff00::/8 or link-local fe80::/10
+        if bytes[0] == 0xFF || (bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80) { return false }
+        // IPv4-mapped ::ffff:a.b.c.d or deprecated IPv4-compatible ::a.b.c.d
+        let first10Zero = bytes[0..<10].allSatisfy { $0 == 0 }
+        if first10Zero && ((bytes[10] == 0xFF && bytes[11] == 0xFF) || (bytes[10] == 0 && bytes[11] == 0)) {
+            let v4Str = "\(bytes[12]).\(bytes[13]).\(bytes[14]).\(bytes[15])"
+            return isUsableIpv4(v4Str, allowLinkLocal: false)
+        }
+        return true
+    }
+
+    private static func isRoutableDnsIp(_ ip: String) -> Bool {
+        if isValidIpv4(ip) {
+            return isUsableIpv4(ip, allowLinkLocal: true)
+        }
+        return isRoutableRemoteIp(ip)
+    }
+
+    private static func cidrToRange(_ cidr: String) -> (UInt64, UInt64)? {
+        let trimmed = cidr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let parts = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count <= 2 else { return nil }
+        let ip = String(parts[0]).trimmingCharacters(in: .whitespaces)
+        var addr = in_addr()
+        guard ip.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 else { return nil }
+        let prefix: Int
+        if parts.count == 2 {
+            guard let p = Int(parts[1].trimmingCharacters(in: .whitespaces)), (0...32).contains(p) else {
+                return nil
+            }
+            prefix = p
+        } else {
+            prefix = 32
+        }
+        let ipVal = UInt64(UInt32(bigEndian: addr.s_addr))
+        let mask: UInt64 = prefix == 0 ? 0 : ((0xFFFF_FFFF << (32 - prefix)) & 0xFFFF_FFFF)
+        let start = ipVal & mask
+        let size: UInt64 = 1 << (32 - prefix)
+        return (start, min(start + size - 1, 0xFFFF_FFFF))
+    }
+
+    private static func subtractIpv4Cidrs(includes: [String], excludes: [String]) -> [(UInt64, UInt64)] {
+        let rawRanges = includes.compactMap(cidrToRange).sorted { $0.0 < $1.0 }
+        var ranges: [(UInt64, UInt64)] = []
+        for (s, e) in rawRanges {
+            if let last = ranges.last, s <= last.1 + 1 {
+                ranges[ranges.count - 1] = (last.0, max(last.1, e))
+            } else {
+                ranges.append((s, e))
+            }
+        }
+        for (exStart, exEnd) in excludes.compactMap(cidrToRange) {
+            var next: [(UInt64, UInt64)] = []
+            for (s, e) in ranges {
+                if exEnd < s || exStart > e {
+                    next.append((s, e))
+                } else {
+                    if s < exStart { next.append((s, exStart - 1)) }
+                    if exEnd < e { next.append((exEnd + 1, e)) }
+                }
+            }
+            ranges = next
+        }
+        return ranges
+    }
+
     private static func resolveNumericAddress(_ server: String) -> String? {
         let trimmed = server.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -262,7 +359,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             host = bare.split(separator: ":").first.map(String.init) ?? bare
         }
         guard !host.isEmpty else { return nil }
-        if isValidIpv4(host) || isValidIpv6(host) { return host }
+        if isValidIpv4(host) || isValidIpv6(host) {
+            return isRoutableRemoteIp(host) ? host : nil
+        }
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
         hints.ai_socktype = SOCK_STREAM
@@ -271,6 +370,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         defer { freeaddrinfo(head) }
         var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
         var cursor: UnsafeMutablePointer<addrinfo>? = head
+        var fallbackV6: String?
         while let current = cursor {
             let ai = current.pointee
             if ai.ai_family == AF_INET,
@@ -278,19 +378,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             {
                 var addr = sin.pointee.sin_addr
                 if inet_ntop(AF_INET, &addr, &buf, socklen_t(buf.count)) != nil {
-                    return String(cString: buf)
+                    let ip = String(cString: buf)
+                    if isRoutableRemoteIp(ip) { return ip }
                 }
             } else if ai.ai_family == AF_INET6,
                       let sin6 = UnsafeRawPointer(ai.ai_addr)?.assumingMemoryBound(to: sockaddr_in6.self)
             {
                 var addr = sin6.pointee.sin6_addr
                 if inet_ntop(AF_INET6, &addr, &buf, socklen_t(buf.count)) != nil {
-                    return String(cString: buf)
+                    let ip = String(cString: buf)
+                    if fallbackV6 == nil && isRoutableRemoteIp(ip) {
+                        fallbackV6 = ip
+                    }
                 }
             }
             cursor = ai.ai_next
         }
-        return nil
+        return fallbackV6
     }
 
     private static func parseIpv4Route(_ cidr: String) -> NEIPv4Route? {

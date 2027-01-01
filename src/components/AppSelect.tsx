@@ -74,14 +74,14 @@ export function AppSelect<T extends string>({
           left,
           width,
           bottom: window.innerHeight - rect.top + gap,
-          maxHeight: Math.max(140, Math.min(280, spaceAbove - gap)),
+          maxHeight: Math.max(88, Math.min(280, spaceAbove - gap)),
         });
       } else {
         setGeometry({
           left,
           width,
           top: rect.bottom + gap,
-          maxHeight: Math.max(140, Math.min(280, spaceBelow - gap)),
+          maxHeight: Math.max(88, Math.min(280, spaceBelow - gap)),
         });
       }
     };
@@ -120,6 +120,15 @@ export function AppSelect<T extends string>({
       document.removeEventListener("keydown", onKeyDown, true);
     };
   }, [open]);
+
+  // Clamp highlightedIdx if options array shrinks dynamically
+  useEffect(() => {
+    if (options.length === 0) {
+      setHighlightedIdx(0);
+    } else if (highlightedIdx >= options.length) {
+      setHighlightedIdx(options.length - 1);
+    }
+  }, [highlightedIdx, options.length]);
 
   // Keep highlighted item scrolled into view
   useEffect(() => {

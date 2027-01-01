@@ -149,10 +149,17 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x src-tauri/gen/android/gradlew
+          MERGED_MANIFEST="src-tauri/gen/android/app/build/intermediates/merged_manifest/universalRelease/processUniversalReleaseMainManifest/AndroidManifest.xml"
           (cd src-tauri/gen/android && ./gradlew :app:compileUniversalReleaseKotlin :app:processUniversalReleaseMainManifest --console=plain)
+          test -f "$MERGED_MANIFEST"
+          if ! grep -q "REQUEST_INSTALL_PACKAGES" "$MERGED_MANIFEST"; then
+            echo "Direct APK manifest is missing expected REQUEST_INSTALL_PACKAGES permission" >&2
+            exit 1
+          fi
           node scripts/sync-android-project.mjs --play-store
           (cd src-tauri/gen/android && ./gradlew :app:compileUniversalReleaseKotlin :app:processUniversalReleaseMainManifest --console=plain)
-          if grep -q "REQUEST_INSTALL_PACKAGES" src-tauri/gen/android/app/build/intermediates/merged_manifests/universalRelease/processUniversalReleaseMainManifest/AndroidManifest.xml; then
+          test -f "$MERGED_MANIFEST"
+          if grep -q "REQUEST_INSTALL_PACKAGES" "$MERGED_MANIFEST"; then
             echo "Play Store manifest unexpectedly contains REQUEST_INSTALL_PACKAGES" >&2
             exit 1
           fi

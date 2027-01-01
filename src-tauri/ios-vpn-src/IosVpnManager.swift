@@ -53,6 +53,7 @@ public final class IosVpnManager {
     public func startTunnel(
         configJson: String,
         isCancelled: @escaping () -> Bool = { false },
+        withStartGate: ((() throws -> Void) -> Error?)? = nil,
         completion: @escaping (Error?) -> Void
     ) {
         startQueue.async { [weak self] in
@@ -131,11 +132,19 @@ public final class IosVpnManager {
                         self.lock.lock()
                         self.activeManager = manager
                         self.lock.unlock()
-                        do {
-                            try manager.connection.startVPNTunnel()
-                            finalErr = nil
-                        } catch {
-                            finalErr = error
+                        if let gate = withStartGate {
+                            finalErr = gate {
+                                try manager.connection.startVPNTunnel()
+                            }
+                        } else if isCancelled() {
+                            finalErr = NSError(domain: "org.gpclientopen.ios", code: -3)
+                        } else {
+                            do {
+                                try manager.connection.startVPNTunnel()
+                                finalErr = nil
+                            } catch {
+                                finalErr = error
+                            }
                         }
                         opSem.signal()
                     }
@@ -200,6 +209,19 @@ public func gpclient_swift_start_tunnel(_ configJson: UnsafePointer<CChar>?) -> 
             let cancelled = timedOut
             stateLock.unlock()
             return cancelled
+        },
+        withStartGate: { startAction in
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            if timedOut {
+                return NSError(domain: "org.gpclientopen.ios", code: -3)
+            }
+            do {
+                try startAction()
+                return nil
+            } catch {
+                return error
+            }
         }
     ) { err in
         stateLock.lock()
@@ -245,12 +267,10 @@ public func gpclient_swift_stop_tunnel() -> Int32 {
 
 @_cdecl("gpclient_swift_submit_otp")
 public func gpclient_swift_submit_otp(_ code: UnsafePointer<CChar>?) -> Int32 {
+    // Prevent main-thread deadlock; Rust invokes submit_sms_code on spawn_blocking.
+    guard !Thread.isMainThread else { return -4 }
     guard let ptr = code else { return -1 }
     let otp = String(cString: ptr)
-    if Thread.isMainThread {
-        IosVpnManager.shared.sendOtp(otp)
-        return 0
-    }
     let sem = DispatchSemaphore(value: 0)
     let stateLock = NSLock()
     var ok = false

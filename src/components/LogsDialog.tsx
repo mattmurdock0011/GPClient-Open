@@ -13,7 +13,14 @@ interface LogsDialogProps {
 
 export function LogsDialog({ open, logs, dict, onClose, onClear }: LogsDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const copyTimerRef = useRef<number | null>(null);
   const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     const dlg = dialogRef.current;
@@ -34,7 +41,11 @@ export function LogsDialog({ open, logs, dict, onClose, onClear }: LogsDialogPro
     try {
       await navigator.clipboard.writeText(formatted);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1600);
     } catch {
       // Clipboard may be unavailable in restricted contexts
     }
@@ -43,9 +54,8 @@ export function LogsDialog({ open, logs, dict, onClose, onClear }: LogsDialogPro
   return (
     <dialog
       ref={dialogRef}
-      className="app-dialog"
+      className="app-dialog app-dialog-wide"
       aria-labelledby="logs-dialog-title"
-      style={{ width: "min(680px, calc(100vw - 24px))" }}
       onCancel={(e) => {
         e.preventDefault();
         onClose();
@@ -66,7 +76,7 @@ export function LogsDialog({ open, logs, dict, onClose, onClear }: LogsDialogPro
       </div>
 
       <div className="dialog-body">
-        <pre className="log-viewer">{formatted}</pre>
+        <pre className="log-viewer" tabIndex={0}>{formatted}</pre>
       </div>
 
       <div className="dialog-footer">

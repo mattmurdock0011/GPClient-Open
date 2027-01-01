@@ -124,25 +124,6 @@ class GpVpnService : VpnService() {
                     }
                 }
 
-                val dnsList = dnsCsv.split(",")
-                    .map { it.trim() }
-                    .filter { it.isNotEmpty() && !it.contains(":") }
-                var addedDnsCount = 0
-                for (dns in dnsList) {
-                    try {
-                        builder.addDnsServer(dns)
-                        addedDnsCount++
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Skipped DNS $dns: ${e.message}")
-                    }
-                }
-                if (killSwitch && addedDnsCount == 0 && ip.isNotEmpty()) {
-                    try {
-                        builder.addDnsServer(ip)
-                    } catch (_: Exception) {
-                    }
-                }
-
                 val includes = includeCsv.split(",")
                     .map { it.trim() }
                     .filter { it.isNotEmpty() && !it.contains(":") }
@@ -151,6 +132,28 @@ class GpVpnService : VpnService() {
                 val isFullIpv4Tunnel = killSwitch ||
                     subtractIpv4Cidrs(listOf("0.0.0.0/0"), baseIncludes).isEmpty()
 
+                val dnsList = dnsCsv.split(",")
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() && !it.contains(":") }
+                val addedDnsServers = ArrayList<String>(dnsList.size)
+                for (dns in dnsList) {
+                    try {
+                        builder.addDnsServer(dns)
+                        addedDnsServers.add(dns)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Skipped DNS $dns: ${e.message}")
+                    }
+                }
+                // On full-tunnel or Kill Switch sessions with no usable VPN DNS, bind a sink DNS
+                // inside the tunnel so Android does not leak queries to the physical ISP DNS.
+                if ((killSwitch || isFullIpv4Tunnel) && addedDnsServers.isEmpty() && ip.isNotEmpty()) {
+                    try {
+                        builder.addDnsServer(ip)
+                        addedDnsServers.add(ip)
+                    } catch (_: Exception) {
+                    }
+                }
+
                 if (killSwitch) {
                     // Strict leak protection: route all IPv4 and sink all IPv6 inside TUN (no bypass/excludes)
                     builder.addRoute("0.0.0.0", 0)
@@ -158,14 +161,13 @@ class GpVpnService : VpnService() {
                     val excludes = excludeCsv.split(",")
                         .map { it.trim() }
                         .filter { it.isNotEmpty() && !it.contains(":") }
-                    val effectiveIncludes = if (!isFullIpv4Tunnel && dnsList.isNotEmpty()) {
-                        (baseIncludes + dnsList.map { "$it/32" }).distinct()
-                    } else {
-                        baseIncludes
-                    }
+                    val dnsHostCidrs = addedDnsServers.map { "$it/32" }
 
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        if (subtractIpv4Cidrs(effectiveIncludes, excludes).isEmpty()) {
+                        // Always pin VPN DNS /32 host routes (even on full tunnel) so RFC1918 corporate
+                        // DNS servers (e.g. 192.168.x.x / 172.16.x.x) stay inside TUN when Allow LAN is on.
+                        val effectiveIncludes = (baseIncludes + dnsHostCidrs).distinct()
+                        if (subtractIpv4Cidrs(baseIncludes, excludes).isEmpty() && dnsHostCidrs.isEmpty()) {
                             throw IllegalStateException(
                                 "Exclude routes cover all include routes; refusing to create a zero-route bypass TUN."
                             )
@@ -197,12 +199,18 @@ class GpVpnService : VpnService() {
                         }
                     } else {
                         // Android 8-12 (API 26-32) lacks VpnService.Builder.excludeRoute:
-                        // perform exact IPv4 CIDR subtraction so split-exclude and Allow LAN work.
-                        val effectiveRoutes = subtractIpv4Cidrs(effectiveIncludes, excludes)
-                        if (effectiveRoutes.isEmpty()) {
+                        // subtract excludes from base includes, then re-pin VPN DNS /32 host routes
+                        // so Allow LAN excludes never route corporate RFC1918 DNS outside TUN.
+                        val subtracted = subtractIpv4Cidrs(baseIncludes, excludes)
+                        if (subtracted.isEmpty()) {
                             throw IllegalStateException(
                                 "Exclude routes cover all include routes; refusing to create a zero-route bypass TUN."
                             )
+                        }
+                        val effectiveRoutes = LinkedHashSet<Pair<String, Int>>(subtracted.size + addedDnsServers.size)
+                        effectiveRoutes.addAll(subtracted)
+                        for (dns in addedDnsServers) {
+                            parseCidr("$dns/32")?.let { effectiveRoutes.add(it) }
                         }
                         for ((addr, prefix) in effectiveRoutes) {
                             try {
@@ -228,7 +236,7 @@ class GpVpnService : VpnService() {
                 registerNetworkMonitor()
                 val pfd = builder.establish()
                 if (pfd != null) {
-                    VpnBridge.setActiveVpnDns(dnsList.joinToString(","))
+                    VpnBridge.setActiveVpnDns(addedDnsServers.joinToString(","))
                     VpnBridge.deliverTunnelPfd(pfd)
                 } else {
                     Log.e(TAG, "VpnService.Builder.establish() returned null")

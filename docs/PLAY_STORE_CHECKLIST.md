@@ -23,8 +23,8 @@ npx tauri android build --aab --target aarch64 --target armv7
 - **Verify Signature & Play Store Permissions Before Upload:**
   ```bash
   apksigner verify --verbose --print-certs src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk
-  # Confirm Play Store build contains ZERO REQUEST_INSTALL_PACKAGES permission:
-  aapt2 dump permissions src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk | grep -i REQUEST_INSTALL_PACKAGES
+  # Confirm Play Store AAB bundle contains ZERO REQUEST_INSTALL_PACKAGES permission:
+  bundletool dump manifest --bundle=src-tauri/gen/android/app/build/outputs/bundle/universalRelease/app-universal-release.aab | grep -i REQUEST_INSTALL_PACKAGES
   ```
 - **Target API Compliance:** `compileSdk = 36`, `targetSdk = 35`, `minSdk = 26` (Android 8.0+), Java 17 bytecode, R8 shrinking enabled (`isMinifyEnabled` / `optimization.enable = true`).
 
@@ -98,7 +98,7 @@ Under **App content → Foreground service permissions**:
 
 - [ ] `npm run build` passes with 0 TypeScript/Vite errors and no chunk > 500 kB warnings.
 - [ ] `cd src-tauri && cargo clippy --all-targets -- -D warnings && cargo test --lib` passes with 0 warnings and all tests green.
-- [ ] `node scripts/sync-android-project.mjs` synced and `npx tauri android build --apk --aab --target aarch64 --target armv7` passes with 0 warnings.
+- [ ] `node scripts/sync-android-project.mjs` + `npx tauri android build --apk --target aarch64 --target armv7` (direct APK) and `node scripts/sync-android-project.mjs --play-store` + `npx tauri android build --aab --target aarch64 --target armv7` (Play Store AAB) both pass with 0 warnings.
 - [ ] `apksigner verify --print-certs` confirms valid release signature on APK/AAB.
 - [ ] Secret & personal data leak scan returns `0` matches across tracked files.
 - [ ] `PRIVACY.md`, `CHANGELOG.md`, `README.md`, and `docs/screenshots/` are up to date.

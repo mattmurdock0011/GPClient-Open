@@ -568,7 +568,7 @@
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  color: var(--accent);
+  color: var(--focus-ring);
 }
 
 .app-select-option-label {
@@ -930,6 +930,10 @@ dialog.app-dialog {
   box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
 }
 
+dialog.app-dialog.app-dialog-wide {
+  width: min(680px, calc(100vw - 24px));
+}
+
 dialog.app-dialog::backdrop {
   background-color: rgba(0, 0, 0, 0.56);
 }
@@ -1270,6 +1274,11 @@ dialog.app-dialog::backdrop {
   border-radius: 10px;
   background-color: #ffffff;
   padding: 8px;
+}
+
+.qr-image-placeholder {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
 }
 
 .qr-meta-caption {
@@ -1636,7 +1645,7 @@ dialog.app-dialog.cmd-palette-dialog {
 .totp-live-ttl {
   font-size: 11px;
   font-weight: 500;
-  opacity: 0.78;
+  opacity: 0.9;
 }
 
 /* Telemetry Copy VPN IP Button */
@@ -1687,6 +1696,7 @@ dialog.app-dialog.cmd-palette-dialog {
 /* Session Expiry Warning Strip */
 .expiry-warn-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
@@ -2017,7 +2027,7 @@ dialog.app-dialog.cmd-palette-dialog {
 
   .mobile-nav-tab.active .mobile-nav-pill {
     background-color: var(--bg-surface-active);
-    color: var(--accent);
+    color: var(--focus-ring);
   }
 
   .mobile-nav-label {
@@ -2055,6 +2065,11 @@ dialog.app-dialog.cmd-palette-dialog {
     flex-shrink: 0;
     justify-content: flex-end;
     flex-wrap: nowrap;
+  }
+
+  .profiles-header .setting-control.setting-control-inline {
+    flex-wrap: wrap;
+    justify-content: flex-start;
   }
 
   .switch-wrap {
@@ -2188,6 +2203,7 @@ dialog.app-dialog.cmd-palette-dialog {
 
   /* Bottom-anchored Material sheet dialogs on mobile */
   dialog.app-dialog,
+  dialog.app-dialog.app-dialog-wide,
   dialog.app-dialog.cmd-palette-dialog {
     width: 100%;
     max-width: 100%;

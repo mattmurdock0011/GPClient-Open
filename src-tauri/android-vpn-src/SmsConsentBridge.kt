@@ -37,6 +37,13 @@ object SmsConsentBridge {
         activityRef = WeakReference(activity)
     }
 
+    fun onActivityDestroyed(activity: Activity) {
+        if (activityRef?.get() === activity) {
+            activityRef = null
+            stopListening(activity)
+        }
+    }
+
     @JvmStatic
     fun startListening(context: Context): Boolean {
         return try {
@@ -99,7 +106,7 @@ object SmsConsentBridge {
                         }
                         CommonStatusCodes.TIMEOUT -> {
                             Log.d(TAG, "SMS User Consent timed out waiting for message")
-                            stopListening(appCtx)
+                            stopListeningIfMatch(appCtx, this)
                         }
                     }
                 }
@@ -180,7 +187,7 @@ object SmsConsentBridge {
 
     fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (requestCode != REQ_SMS_USER_CONSENT) return
-        stopListening(registeredAppContext)
+        stopListening(null)
         if (resultCode != Activity.RESULT_OK || data == null) return
         val message = data.getStringExtra(SmsRetriever.EXTRA_SMS_MESSAGE) ?: return
         if (message.isBlank()) return

@@ -27,6 +27,7 @@ export function QrShareDialog({
   onClose,
 }: QrShareDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const copyTimerRef = useRef<number | null>(null);
   const [includePassword, setIncludePassword] = useState(false);
   const [transferPin, setTransferPin] = useState("");
   const [qrDataUrl, setQrDataUrl] = useState("");
@@ -34,6 +35,12 @@ export function QrShareDialog({
   const [generating, setGenerating] = useState(false);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     const dlg = dialogRef.current;
@@ -135,7 +142,11 @@ export function QrShareDialog({
     try {
       await vpnApi.copySecretToClipboard(copiedVal, 45);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1600);
     } catch {
       // Clipboard may be restricted
     }
@@ -176,7 +187,7 @@ export function QrShareDialog({
           )}
 
           <div className="qr-preview-box">
-            {qrDataUrl && (
+            {qrDataUrl ? (
               <img
                 src={qrDataUrl}
                 alt={profile.name}
@@ -184,6 +195,8 @@ export function QrShareDialog({
                 height={220}
                 className="qr-image"
               />
+            ) : (
+              <div className="qr-image qr-image-placeholder" aria-busy="true" />
             )}
             <div className="qr-meta-caption">
               <span className="setting-title">{profile.name}</span>
@@ -196,6 +209,7 @@ export function QrShareDialog({
               <input
                 type="checkbox"
                 checked={includePassword}
+                disabled={generating}
                 onChange={(e) => {
                   const checked = e.target.checked;
                   setError(null);
@@ -212,12 +226,17 @@ export function QrShareDialog({
             </label>
           )}
 
-          {includePassword && profile.hasSavedPassword && !profile.managed && (
-            <div className="qr-pin-banner" role="status">
-              <span className="setting-desc">{t.transferPinLabel}</span>
-              <span className="qr-pin-code">{transferPin}</span>
-            </div>
-          )}
+          {includePassword &&
+            !generating &&
+            Boolean(qrDataUrl) &&
+            Boolean(transferPin) &&
+            profile.hasSavedPassword &&
+            !profile.managed && (
+              <div className="qr-pin-banner" role="status">
+                <span className="setting-desc">{t.transferPinLabel}</span>
+                <span className="qr-pin-code">{transferPin}</span>
+              </div>
+            )}
         </div>
       )}
 
@@ -337,16 +356,19 @@ export function QrImportDialog({
 
   const t = dict.qrTransfer;
 
-  const tryDecodeRaw = (raw: string): boolean => {
+  const tryDecodeRaw = (raw: string, silentOnError = false): boolean => {
     try {
       const res = parseProfileFromQrUri(raw);
       setParsed(res);
+      setPin("");
       setError(null);
       stopCamera();
       return true;
     } catch {
-      setParsed(null);
-      setError(t.errInvalidQr);
+      if (!silentOnError) {
+        setParsed(null);
+        setError(t.errInvalidQr);
+      }
       return false;
     }
   };
@@ -376,7 +398,7 @@ export function QrImportDialog({
               const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
               const hit = jsQR(imgData.data, imgData.width, imgData.height);
               if (hit?.data) {
-                if (tryDecodeRaw(hit.data)) {
+                if (tryDecodeRaw(hit.data, true)) {
                   setPasteValue(hit.data);
                   return;
                 }
@@ -442,6 +464,7 @@ export function QrImportDialog({
       setError(t.errInvalidQr);
       return;
     }
+    stopCamera();
     setError(null);
     const reader = new FileReader();
     reader.onload = () => {
@@ -453,7 +476,7 @@ export function QrImportDialog({
         const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
         const w = Math.max(1, Math.round((img.naturalWidth || 1) * scale));
         const h = Math.max(1, Math.round((img.naturalHeight || 1) * scale));
-        const canvas = canvasRef.current ?? document.createElement("canvas");
+        const canvas = document.createElement("canvas");
         canvas.width = w;
         canvas.height = h;
         const ctx = canvas.getContext("2d", { willReadFrequently: true });
@@ -614,6 +637,7 @@ export function QrImportDialog({
               onChange={(e) => {
                 const v = e.target.value;
                 setPasteValue(v);
+                setPin("");
                 if (v.trim().toLowerCase().startsWith("gpclient://") || v.trim().startsWith("{")) {
                   tryDecodeRaw(v);
                 } else {

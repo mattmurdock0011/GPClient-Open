@@ -1036,7 +1036,13 @@ impl StorageManager {
         let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let log_path = self.log_file_path();
         #[cfg(windows)]
-        if crate::models::has_reparse_point_in_existing_ancestors(&log_path) {
+        if crate::models::has_reparse_point_in_existing_ancestors(&log_path)
+            || crate::models::is_windows_reparse_point(&log_path)
+        {
+            return;
+        }
+        #[cfg(unix)]
+        if !unix_ancestors_safe_for_private_write(&log_path) {
             return;
         }
         if let Some(parent) = log_path.parent() {
@@ -1070,7 +1076,6 @@ impl StorageManager {
                     let _ = fs::remove_file(&rotated);
                     let _ = fs::rename(&log_path, &rotated);
                 }
-                harden_file_permissions(&rotated);
             }
         }
         let clean = crate::diagnostics::scrub_sensitive_line(message);
@@ -1081,7 +1086,17 @@ impl StorageManager {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
         if let Ok(mut file) = opts.open(&log_path) {
+            #[cfg(windows)]
+            if crate::models::is_windows_reparse_point(&log_path) {
+                return;
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -1093,9 +1108,32 @@ impl StorageManager {
     }
 }
 
+#[cfg(unix)]
+pub(crate) fn unix_ancestors_safe_for_private_write(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let is_root = unsafe { libc::geteuid() } == 0;
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if let Ok(dm) = fs::symlink_metadata(dir) {
+            if dm.file_type().is_symlink() {
+                if dm.uid() != 0 {
+                    return false;
+                }
+            } else if is_root && dm.uid() != 0 {
+                // Refuse writing private state/logs as root inside a non-root user's directory.
+                return false;
+            }
+        }
+        cur = dir.parent();
+    }
+    true
+}
+
 pub(crate) fn atomic_write_private(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
     #[cfg(windows)]
-    if crate::models::has_reparse_point_in_existing_ancestors(path) {
+    if crate::models::has_reparse_point_in_existing_ancestors(path)
+        || crate::models::is_windows_reparse_point(path)
+    {
         return Err(format!(
             "Refusing to write through a symlink/junction path: {}",
             path.display()
@@ -1111,22 +1149,11 @@ pub(crate) fn atomic_write_private(path: &std::path::Path, data: &[u8]) -> Resul
                 path.display()
             ));
         }
-        let mut cur = path.parent();
-        while let Some(dir) = cur {
-            if let Ok(dm) = fs::symlink_metadata(dir)
-                && dm.file_type().is_symlink()
-            {
-                // Allow standard OS symlinks owned by root (e.g. /var -> private/var on macOS),
-                // but block user-owned symlink redirections inside home/config dirs.
-                use std::os::unix::fs::MetadataExt;
-                if dm.uid() != 0 {
-                    return Err(format!(
-                        "Refusing to write through non-root symlink directory: {}",
-                        dir.display()
-                    ));
-                }
-            }
-            cur = dir.parent();
+        if !unix_ancestors_safe_for_private_write(path) {
+            return Err(format!(
+                "Refusing to write through an untrusted or symlinked parent directory: {}",
+                path.display()
+            ));
         }
     }
     let parent = path

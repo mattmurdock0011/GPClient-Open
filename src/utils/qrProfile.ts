@@ -50,6 +50,9 @@ function bytesToBase64Url(bytes: Uint8Array): string {
 }
 
 function base64UrlToBytes(str: string): Uint8Array<ArrayBuffer> {
+  if (!str || !/^[A-Za-z0-9_-]+$/.test(str)) {
+    throw new Error("INVALID_QR");
+  }
   const padded = str.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (str.length % 4)) % 4);
   const binary = atob(padded);
   const out = new Uint8Array(new ArrayBuffer(binary.length));
@@ -245,7 +248,10 @@ export function parseProfileFromQrUri(rawInput: string): ParsedQrProfile {
   if (trimmed.toLowerCase().startsWith("gpclient://")) {
     const queryIdx = trimmed.indexOf("?");
     if (queryIdx === -1) throw new Error("INVALID_QR");
-    const params = new URLSearchParams(trimmed.slice(queryIdx + 1));
+    const afterQuery = trimmed.slice(queryIdx + 1);
+    const hashIdx = afterQuery.indexOf("#");
+    const queryOnly = hashIdx === -1 ? afterQuery : afterQuery.slice(0, hashIdx);
+    const params = new URLSearchParams(queryOnly);
     const d = params.get("d");
     if (!d) throw new Error("INVALID_QR");
     try {

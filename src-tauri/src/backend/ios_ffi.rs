@@ -71,6 +71,112 @@ pub fn parse_ios_telemetry(json: &str) -> Result<IosTunnelTelemetry, String> {
     serde_json::from_str(json).map_err(|e| format!("Failed to parse iOS telemetry: {e}"))
 }
 
+fn is_valid_ios_route_cidr(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let (addr_part, prefix_opt) = match trimmed.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (trimmed, None),
+    };
+    if let Ok(_v4) = addr_part.parse::<std::net::Ipv4Addr>() {
+        return prefix_opt.is_none_or(|p| p.parse::<u8>().is_ok_and(|n| n <= 32));
+    }
+    if let Ok(_v6) = addr_part.parse::<std::net::Ipv6Addr>() {
+        return prefix_opt.is_none_or(|p| p.parse::<u8>().is_ok_and(|n| n <= 128));
+    }
+    false
+}
+
+fn is_valid_ios_dns_ip(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    match trimmed.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => crate::backend::gp_auth::is_usable_tunnel_ipv4(v4),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                crate::backend::gp_auth::is_usable_tunnel_ipv4(v4)
+            } else {
+                !v6.is_unspecified()
+                    && !v6.is_loopback()
+                    && !v6.is_multicast()
+                    && (v6.segments()[0] & 0xffc0) != 0xfe80
+            }
+        }
+        Err(_) => false,
+    }
+}
+
+/// Validates and normalizes an iOS proxy URL, failing closed on invalid syntax or embedded
+/// credentials (refusing both plaintext credential storage in `providerConfiguration` and
+/// silent direct-connection bypass).
+pub fn normalize_ios_proxy_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let valid = crate::backend::gp_auth::validate_proxy_url(trimmed)?
+        .ok_or_else(|| "Invalid proxy URL.".to_string())?;
+    let parsed = tauri::Url::parse(&valid)
+        .map_err(|_| "Invalid proxy URL syntax.".to_string())?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(
+            "Authenticated proxy URLs are not supported on iOS; refusing credential storage or direct bypass."
+                .to_string(),
+        );
+    }
+    Ok(parsed.to_string().trim_end_matches('/').to_string())
+}
+
+/// Cross-platform validator for `IosTunnelStartRequest` (shared by Swift FFI and unit tests).
+pub fn validate_ios_start_request(req: &IosTunnelStartRequest) -> Result<(), String> {
+    if !crate::storage::StorageManager::is_valid_profile_id(&req.profile_id) {
+        return Err("Invalid iOS profile ID.".to_string());
+    }
+    if !crate::models::is_safe_server_endpoint(&req.server) {
+        return Err("Invalid iOS server endpoint.".to_string());
+    }
+    if !matches!(
+        req.protocol.as_str(),
+        "gp" | "anyconnect" | "fortinet" | "pulse" | "nc" | "f5" | "array"
+    ) {
+        return Err("Unsupported VPN protocol.".to_string());
+    }
+    if req.profile_name.len() > 256
+        || req.username.len() > 256
+        || req.auth_group.len() > 256
+        || req.server_cert_pin.len() > 256
+        || req.profile_name.chars().any(char::is_control)
+        || req.username.chars().any(char::is_control)
+        || req.auth_group.chars().any(char::is_control)
+        || req.server_cert_pin.chars().any(char::is_control)
+    {
+        return Err("Invalid control characters or field length in iOS start request.".to_string());
+    }
+    if !req.mtu.is_none_or(|m| (576..=1500).contains(&m)) {
+        return Err("Invalid MTU value.".to_string());
+    }
+    if req.custom_include_routes.len() > 512
+        || req.custom_exclude_routes.len() > 512
+        || req.custom_dns.len() > 8
+    {
+        return Err("Too many custom routes or DNS entries.".to_string());
+    }
+    if !req.custom_include_routes.iter().all(|r| is_valid_ios_route_cidr(r))
+        || !req.custom_exclude_routes.iter().all(|r| is_valid_ios_route_cidr(r))
+    {
+        return Err("Invalid custom route CIDR syntax.".to_string());
+    }
+    if !req.custom_dns.iter().all(|d| is_valid_ios_dns_ip(d)) {
+        return Err("Invalid custom DNS IP address.".to_string());
+    }
+    let _ = normalize_ios_proxy_url(&req.proxy_url)?;
+    Ok(())
+}
+
 #[cfg(target_os = "ios")]
 mod ios_runtime {
     use super::*;
@@ -149,18 +255,6 @@ mod ios_runtime {
         } else {
             Err(format!("iOS Keychain delete failed (code {rc})."))
         }
-    }
-
-    fn strip_proxy_credentials(raw: &str) -> String {
-        let Ok(Some(valid)) = crate::backend::gp_auth::validate_proxy_url(raw) else {
-            return String::new();
-        };
-        let Ok(mut parsed) = tauri::Url::parse(&valid) else {
-            return String::new();
-        };
-        let _ = parsed.set_username("");
-        let _ = parsed.set_password(None);
-        parsed.to_string().trim_end_matches('/').to_string()
     }
 
     pub struct IosVpnBackend {
@@ -248,6 +342,7 @@ mod ios_runtime {
             // Zeroize ephemeral password immediately; iOS Network Extension loads secrets from App Group Keychain.
             password.zeroize();
 
+            let proxy_url = normalize_ios_proxy_url(&settings.proxy_url)?;
             let req = IosTunnelStartRequest {
                 profile_id: profile.id.clone(),
                 profile_name: profile.name.clone(),
@@ -258,8 +353,7 @@ mod ios_runtime {
                 use_direct_gateway: profile.use_direct_gateway,
                 server_cert_pin: profile.server_cert_pin.clone(),
                 ignore_cert_errors: settings.ignore_cert_errors,
-                // Never persist proxy user:pass credentials in NETunnelProviderProtocol.providerConfiguration.
-                proxy_url: strip_proxy_credentials(&settings.proxy_url),
+                proxy_url,
                 mtu: settings.mtu,
                 allow_lan: settings.allow_lan,
                 kill_switch: settings.android_kill_switch,
@@ -267,6 +361,7 @@ mod ios_runtime {
                 custom_exclude_routes: profile.custom_exclude_routes.clone(),
                 custom_dns: profile.custom_dns.clone(),
             };
+            validate_ios_start_request(&req)?;
             let mut json = serialize_ios_start_request(&req)?;
             let c_json = CString::new(json.as_str())
                 .map_err(|_| "Invalid NUL byte in tunnel request".to_string())?;
@@ -368,26 +463,7 @@ mod ios_runtime {
                 return -3;
             }
             match serde_json::from_str::<IosTunnelStartRequest>(raw) {
-                Ok(req)
-                    if StorageManager::is_valid_profile_id(&req.profile_id)
-                        && crate::models::is_safe_server_endpoint(&req.server)
-                        && matches!(
-                            req.protocol.as_str(),
-                            "gp" | "anyconnect" | "fortinet" | "pulse" | "nc" | "f5" | "array"
-                        )
-                        && req.mtu.is_none_or(|m| (576..=1500).contains(&m))
-                        && req.custom_include_routes.len() <= 512
-                        && req.custom_exclude_routes.len() <= 512
-                        && req.custom_dns.len() <= 8
-                        && (req.proxy_url.trim().is_empty()
-                            || crate::backend::gp_auth::validate_proxy_url(&req.proxy_url)
-                                .ok()
-                                .flatten()
-                                .and_then(|u| tauri::Url::parse(&u).ok())
-                                .is_some_and(|p| p.username().is_empty() && p.password().is_none())) =>
-                {
-                    0
-                }
+                Ok(req) if validate_ios_start_request(&req).is_ok() => 0,
                 _ => -3,
             }
         }))
@@ -442,5 +518,16 @@ mod tests {
         let net = parse_ios_network_config(net_json).unwrap();
         assert_eq!(net.assigned_ipv4, "10.44.0.15");
         assert_eq!(net.mtu, 1360);
+
+        // Fail-closed checks for proxy credentials, bad CIDR, and loopback DNS
+        assert!(validate_ios_start_request(&req).is_ok());
+        assert!(normalize_ios_proxy_url("http://user:pass@proxy.corp.local:8080").is_err());
+        assert!(normalize_ios_proxy_url("not a proxy").is_err());
+        let mut bad_route = req.clone();
+        bad_route.custom_include_routes = vec!["invalid-cidr/99".to_string()];
+        assert!(validate_ios_start_request(&bad_route).is_err());
+        let mut bad_dns = req;
+        bad_dns.custom_dns = vec!["127.0.0.1".to_string()];
+        assert!(validate_ios_start_request(&bad_dns).is_err());
     }
 }

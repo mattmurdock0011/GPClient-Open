@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.9.13)"
+        description: "Release tag (e.g. v1.9.14)"
         required: true
 
 concurrency:
@@ -266,6 +266,7 @@ jobs:
       - name: Ensure Android SDK 36 and NDK 27
         run: |
           SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDK="${SDK:-/usr/local/lib/android/sdk}"
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
           "$SDK/cmdline-tools/latest/bin/sdkmanager" \

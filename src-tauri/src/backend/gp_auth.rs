@@ -1155,7 +1155,9 @@ pub fn sanitize_http_header_token(raw: &str) -> String {
 
 pub(crate) fn read_response_text_limited(resp: reqwest::blocking::Response, max_bytes: usize) -> String {
     let mut buf = zeroize::Zeroizing::new(Vec::new());
-    let _ = resp.take(max_bytes as u64).read_to_end(&mut buf);
+    if resp.take(max_bytes as u64).read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
     String::from_utf8_lossy(&buf).into_owned()
 }
 
@@ -2267,16 +2269,20 @@ fn parse_ipsec_block(doc: &Document<'_>) -> Option<EspParams> {
     let enc_key = (*enc_key_guard).clone();
     let hmac_key = (*hmac_key_guard).clone();
     // Accept `<gw-address>` strictly as a routable numeric IP literal (no hostnames, loopback,
-    // link-local, multicast, broadcast, or unspecified addresses).
+    // link-local, multicast, broadcast, unspecified, or IPv4-mapped IPv6 bypass addresses).
     let gw_address = find_descendant_text_ci(doc, "gw-address").and_then(|raw| {
         let ip = raw.trim().parse::<IpAddr>().ok()?;
         let usable = match ip {
             IpAddr::V4(v4) => is_usable_tunnel_ipv4(v4) && !v4.is_link_local(),
             IpAddr::V6(v6) => {
-                !v6.is_unspecified()
-                    && !v6.is_loopback()
-                    && !v6.is_multicast()
-                    && (v6.segments()[0] & 0xffc0) != 0xfe80
+                if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                    is_usable_tunnel_ipv4(v4) && !v4.is_link_local()
+                } else {
+                    !v6.is_unspecified()
+                        && !v6.is_loopback()
+                        && !v6.is_multicast()
+                        && (v6.segments()[0] & 0xffc0) != 0xfe80
+                }
             }
         };
         usable.then(|| ip.to_string())
@@ -3675,6 +3681,16 @@ thisForm.inputStr.value = "5ef64e83000119ed";"#;
         assert!(parse_gateway_config_xml(
             r#"<response><ip-address>10.1.2.3</ip-address><gw-address>127.0.0.1</gw-address><ipsec><udp-port>4501</udp-port><ipsec-mode>esp-tunnel</ipsec-mode><enc-algo>aes-256-cbc</enc-algo><hmac-algo>sha256</hmac-algo><c2s-spi>0x11223344</c2s-spi><s2c-spi>0x55667788</s2c-spi><ekey>00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff</ekey><akey>00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff</akey></ipsec></response>"#
         ).unwrap().ipsec.unwrap().gw_address.is_none());
+        // v1.9.14 regression: IPv4-mapped IPv6 loopback / link-local must also be rejected
+        for mapped in ["::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:0.0.0.0"] {
+            let xml = format!(
+                r#"<response><ip-address>10.1.2.3</ip-address><gw-address>{mapped}</gw-address><ipsec><udp-port>4501</udp-port><ipsec-mode>esp-tunnel</ipsec-mode><enc-algo>aes-256-cbc</enc-algo><hmac-algo>sha256</hmac-algo><c2s-spi>0x11223344</c2s-spi><s2c-spi>0x55667788</s2c-spi><ekey>00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff</ekey><akey>00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff</akey></ipsec></response>"#
+            );
+            assert!(
+                parse_gateway_config_xml(&xml).unwrap().ipsec.unwrap().gw_address.is_none(),
+                "Expected {mapped} to be rejected"
+            );
+        }
         assert_eq!(
             parse_saml_callback_url_for_host(
                 "globalprotectcallback:prelogin-cookie=tok\r\n&saml-username=alice",

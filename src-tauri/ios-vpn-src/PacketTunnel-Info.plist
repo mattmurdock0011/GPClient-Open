@@ -4,8 +4,8 @@
 <dict>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
-	<key>AppIdentifierPrefix</key>
-	<string>$(AppIdentifierPrefix)</string>
+	<key>TeamIdentifierPrefix</key>
+	<string>$(DEVELOPMENT_TEAM).</string>
 	<key>CFBundleDisplayName</key>
 	<string>GPClient Open Packet Tunnel</string>
 	<key>CFBundleExecutable</key>
@@ -19,9 +19,9 @@
 	<key>CFBundlePackageType</key>
 	<string>XPC!</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.9.13</string>
+	<string>1.9.14</string>
 	<key>CFBundleVersion</key>
-	<string>1.9.13</string>
+	<string>1.9.14</string>
 	<key>NSExtension</key>
 	<dict>
 		<key>NSExtensionPointIdentifier</key>

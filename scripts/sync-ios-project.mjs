@@ -43,7 +43,7 @@ const tauriConfPath = path.join(root, "src-tauri", "tauri.conf.json");
 const plistDest = path.join(extDest, "Info.plist");
 if (fs.existsSync(tauriConfPath) && fs.existsSync(plistDest)) {
   const conf = JSON.parse(fs.readFileSync(tauriConfPath, "utf8"));
-  const ver = String(conf.version || "1.9.13");
+  const ver = String(conf.version || "1.9.14");
   const buildVer = String(conf.bundle?.iOS?.bundleVersion || ver);
   let plist = fs.readFileSync(plistDest, "utf8");
   plist = plist.replace(
@@ -57,15 +57,23 @@ if (fs.existsSync(tauriConfPath) && fs.existsSync(plistDest)) {
   fs.writeFileSync(plistDest, plist, "utf8");
 }
 
-// Inject AppIdentifierPrefix, Face ID, and Camera usage strings into the main iOS app Info.plist
+// Inject TeamIdentifierPrefix, Face ID, and Camera usage strings into the main iOS app Info.plist
 // so IosSecurityBridge.resolvedAccessGroup(), Face ID unlock, and QR camera scanning work reliably.
+const SKIP_PLIST_DIRS = new Set(["PacketTunnelExtension", "build", "DerivedData", "Pods"]);
 const findMainAppPlists = (dir) => {
   const results = [];
   if (!fs.existsSync(dir)) return results;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      if (entry.name === "PacketTunnelExtension" || entry.name.endsWith(".xcodeproj")) continue;
+      if (
+        SKIP_PLIST_DIRS.has(entry.name) ||
+        entry.name.endsWith(".xcodeproj") ||
+        entry.name.endsWith(".xcworkspace") ||
+        entry.name.endsWith(".xcarchive")
+      ) {
+        continue;
+      }
       results.push(...findMainAppPlists(full));
     } else if (entry.name === "Info.plist") {
       results.push(full);
@@ -75,7 +83,7 @@ const findMainAppPlists = (dir) => {
 };
 
 const requiredMainPlistEntries = [
-  ["AppIdentifierPrefix", "$(AppIdentifierPrefix)"],
+  ["TeamIdentifierPrefix", "$(DEVELOPMENT_TEAM)."],
   ["NSFaceIDUsageDescription", "Unlock GPClient Open and protect exported VPN credentials."],
   ["NSCameraUsageDescription", "Scan VPN profile and TOTP authenticator QR codes."],
 ];

@@ -1,26 +1,18 @@
 package org.gpclientopen.desktop
 
-import android.Manifest
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
-import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.view.WindowManager
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
-import androidx.core.app.ActivityCompat
-import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 
 class MainActivity : TauriActivity() {
-  companion object {
-    private const val REQ_POST_NOTIFICATIONS = 4105
-  }
 
   private fun applySystemBarTheme() {
     val isNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
@@ -68,23 +60,10 @@ class MainActivity : TauriActivity() {
     }
     ViewCompat.requestApplyInsets(contentView)
 
-    // Request POST_NOTIFICATIONS on Android 13+ so the foreground VPN notification
-    // (with one-tap Disconnect) is visible to the user.
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-      ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
-      PackageManager.PERMISSION_GRANTED
-    ) {
-      ActivityCompat.requestPermissions(
-        this,
-        arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-        REQ_POST_NOTIFICATIONS
-      )
-    }
-
     VpnBridge.attachActivity(this)
     SmsConsentBridge.attachActivity(this)
     SecurityBridge.attachActivity(this)
-    VpnBridge.cleanupApkUpdatesCache(this)
+    VpnBridge.cleanupApkUpdatesCache(this, savedInstanceState != null)
     maybeHandleQuickSettingsConnect(intent)
   }
 
@@ -115,6 +94,14 @@ class MainActivity : TauriActivity() {
     VpnBridge.attachActivity(this)
     SmsConsentBridge.attachActivity(this)
     SecurityBridge.attachActivity(this)
+    VpnBridge.resumePendingApkInstall(this)
+  }
+
+  override fun onWindowFocusChanged(hasFocus: Boolean) {
+    super.onWindowFocusChanged(hasFocus)
+    if (hasFocus) {
+      VpnBridge.onWindowFocusGained(this)
+    }
   }
 
   override fun onDestroy() {
@@ -123,7 +110,7 @@ class MainActivity : TauriActivity() {
     SecurityBridge.onActivityDestroyed(this)
     if (!isChangingConfigurations) {
       VpnBridge.onActivityDestroyed(this)
-      SmsConsentBridge.stopListening(this)
+      SmsConsentBridge.onActivityDestroyed(this)
     }
     super.onDestroy()
   }

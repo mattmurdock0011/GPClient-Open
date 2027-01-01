@@ -134,10 +134,25 @@ export function parseOpenConnectCliCommand(input: string): ImportedProfileDraft 
     const tok = tokens[i];
     const next = tokens[i + 1];
 
-    if (tok.startsWith("--protocol=")) {
-      const val = tok.slice("--protocol=".length).toLowerCase();
+    // Stop scanning at shell pipelines / redirects / command chains so downstream args
+    // (e.g. `| tee vpn.log` or `> out.txt`) never overwrite the VPN server hostname.
+    if (
+      tok === "|" ||
+      tok === "||" ||
+      tok === "&&" ||
+      tok === ";" ||
+      tok === "&" ||
+      tok.startsWith(">") ||
+      tok.startsWith("<") ||
+      /^\d+[<>]/.test(tok)
+    ) {
+      break;
+    }
+
+    if (tok.startsWith("--protocol=") || tok.startsWith("--prot=")) {
+      const val = tok.slice(tok.indexOf("=") + 1).toLowerCase();
       if (Object.hasOwn(PROTOCOL_MAP, val)) protocol = PROTOCOL_MAP[val];
-    } else if (tok === "--protocol" && next) {
+    } else if ((tok === "--protocol" || tok === "--prot") && next) {
       const val = next.toLowerCase();
       if (Object.hasOwn(PROTOCOL_MAP, val)) protocol = PROTOCOL_MAP[val];
       i++;
@@ -220,6 +235,11 @@ export function parseOpenConnectCliCommand(input: string): ImportedProfileDraft 
           "--dtls-ciphers",
           "--ciphers",
           "--gnutls-priority",
+          "-H",
+          "--header",
+          "--http-auth",
+          "--compression",
+          "--setuid",
         ].includes(tok) &&
         next &&
         !next.startsWith("-")

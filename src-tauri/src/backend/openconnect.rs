@@ -434,12 +434,12 @@ impl OpenConnectDesktopBackend {
         Ok(args)
     }
 
-    fn maybe_prepare_custom_vpnc_script(
+    fn stage_custom_vpnc_script(
         &self,
         openconnect_path: &str,
         profile: &VpnProfile,
         settings: &AppSettings,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<StagedVpncScript, String> {
         let has_custom_rules = settings.allow_lan
             || !profile.custom_include_routes.is_empty()
             || !profile.custom_exclude_routes.is_empty()
@@ -451,16 +451,17 @@ impl OpenConnectDesktopBackend {
             // on a fresh PC, always pass the sibling vpnc-script-win.js explicitly.
             #[cfg(windows)]
             {
-                self.runtime
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .used_windows_split_hostnames = false;
-                return Ok(resolve_default_vpnc_script(openconnect_path));
+                return Ok(StagedVpncScript {
+                    script_override: resolve_default_vpnc_script(openconnect_path),
+                    wrapper_path: None,
+                    split_dns_nonce: None,
+                    used_windows_split_hostnames: false,
+                });
             }
             #[cfg(not(windows))]
             {
                 let _ = openconnect_path;
-                return Ok(None);
+                return Ok(StagedVpncScript::default());
             }
         }
 
@@ -487,9 +488,14 @@ impl OpenConnectDesktopBackend {
             Some(&session_nonce),
         ) else {
             #[cfg(windows)]
-            return Ok(Some(base_script));
+            return Ok(StagedVpncScript {
+                script_override: Some(base_script),
+                wrapper_path: None,
+                split_dns_nonce: None,
+                used_windows_split_hostnames: false,
+            });
             #[cfg(not(windows))]
-            return Ok(None);
+            return Ok(StagedVpncScript::default());
         };
         #[cfg(windows)]
         let scripts_dir = if crate::models::windows_is_elevated() {
@@ -523,16 +529,6 @@ impl OpenConnectDesktopBackend {
         #[cfg(windows)]
         std::fs::create_dir_all(&scripts_dir)
             .map_err(|e| format!("Failed to create scripts directory: {e}"))?;
-        // Remove any prior session's temporary wrapper script before creating a fresh unique file.
-        if let Some(old_wrapper) = self
-            .runtime
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .active_vpnc_wrapper_path
-            .take()
-        {
-            let _ = std::fs::remove_file(old_wrapper);
-        }
         let ext = if cfg!(windows) { "js" } else { "sh" };
         let filename = format!("gpclient_vpnc_wrapper_{}.{ext}", uuid::Uuid::new_v4());
         let dest = scripts_dir.join(filename);
@@ -559,38 +555,26 @@ impl OpenConnectDesktopBackend {
             let _ = std::fs::remove_file(&dest);
             return Err(format!("Failed to write custom vpnc-script wrapper: {e}"));
         }
-        {
-            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            rt.active_vpnc_wrapper_path = Some(dest.clone());
-            rt.split_dns_nonce = Some(session_nonce);
-        }
         #[cfg(windows)]
-        {
+        let used_win_hosts = {
             let _ = std::fs::remove_file(scripts_dir.join("gpclient_vpnc_wrapper.cmd"));
             let _ = std::fs::remove_file(scripts_dir.join("gpclient_vpnc_wrapper.js"));
-            let has_inc_hosts = profile
+            profile
                 .custom_include_routes
                 .iter()
-                .any(|raw| parse_valid_ipv4_cidr(raw).is_none() && normalize_route_hostname(raw).is_some());
-            self.runtime
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .used_windows_split_hostnames = has_inc_hosts;
-        }
-        #[cfg(unix)]
-        {
+                .any(|raw| parse_valid_ipv4_cidr(raw).is_none() && normalize_route_hostname(raw).is_some())
+        };
+        #[cfg(not(windows))]
+        let used_win_hosts = {
             let _ = std::fs::remove_file(scripts_dir.join("gpclient_vpnc_wrapper.sh"));
-        }
-        self.emit_log(
-            "INFO",
-            format!(
-                "[GPClient Open] Custom profile network rules active (include: {}, exclude: {}, DNS: {}).",
-                profile.custom_include_routes.len(),
-                profile.custom_exclude_routes.len(),
-                profile.custom_dns.len()
-            ),
-        );
-        Ok(Some(dest.to_string_lossy().to_string()))
+            false
+        };
+        Ok(StagedVpncScript {
+            script_override: Some(dest.to_string_lossy().to_string()),
+            wrapper_path: Some(dest),
+            split_dns_nonce: Some(session_nonce),
+            used_windows_split_hostnames: used_win_hosts,
+        })
     }
 
     fn emit_log(&self, level: &str, message: String) {
@@ -813,22 +797,8 @@ impl OpenConnectDesktopBackend {
             None => Vec::new(),
         };
 
-        if let Some(exp) = expected_gen {
+        {
             let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            if rt.session_generation != exp || rt.user_requested_disconnect {
-                return Ok(());
-            }
-        }
-
-        let script_override = self.maybe_prepare_custom_vpnc_script(&oc_path, profile, settings)?;
-        let args = OpenConnectDesktopBackend::build_cli_args_with_script(
-            profile,
-            settings,
-            script_override.as_deref(),
-        )?;
-
-        let session_gen = {
-            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(exp) = expected_gen {
                 if rt.session_generation != exp || rt.user_requested_disconnect {
                     return Ok(());
@@ -852,6 +822,64 @@ impl OpenConnectDesktopBackend {
             {
                 return Err("A VPN connection is already active.".to_string());
             }
+        }
+
+        let effective_settings = sanitize_settings_for_elevated_csd(self.storage.config_dir(), settings);
+        let staged = self.stage_custom_vpnc_script(&oc_path, profile, &effective_settings)?;
+        let args = match OpenConnectDesktopBackend::build_cli_args_with_script(
+            profile,
+            &effective_settings,
+            staged.script_override.as_deref(),
+        ) {
+            Ok(a) => a,
+            Err(e) => {
+                if let Some(w) = staged.wrapper_path {
+                    let _ = std::fs::remove_file(w);
+                }
+                return Err(e);
+            }
+        };
+
+        let (session_gen, old_wrapper, has_custom_wrapper) = {
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(exp) = expected_gen {
+                if rt.session_generation != exp || rt.user_requested_disconnect {
+                    if let Some(w) = staged.wrapper_path {
+                        let _ = std::fs::remove_file(w);
+                    }
+                    return Ok(());
+                }
+                if rt.process.as_ref().is_some_and(|p| p.is_running()) {
+                    if let Some(w) = staged.wrapper_path {
+                        let _ = std::fs::remove_file(w);
+                    }
+                    return Err("A VPN connection is already active.".to_string());
+                }
+            } else if rt.process.as_ref().is_some_and(|p| p.is_running())
+                || (!is_portal_fallback
+                    && (rt.native_auth_active
+                        || matches!(
+                            rt.status.state,
+                            VpnState::Connecting
+                                | VpnState::Disconnecting
+                                | VpnState::WaitingForCertApproval
+                                | VpnState::WaitingForSms
+                                | VpnState::VerifyingSms
+                                | VpnState::WaitingForGatewaySelection
+                                | VpnState::WaitingForSaml
+                        )))
+            {
+                if let Some(w) = staged.wrapper_path {
+                    let _ = std::fs::remove_file(w);
+                }
+                return Err("A VPN connection is already active.".to_string());
+            }
+
+            let has_custom = staged.wrapper_path.is_some();
+            let old_w = rt.active_vpnc_wrapper_path.take();
+            rt.active_vpnc_wrapper_path = staged.wrapper_path;
+            rt.split_dns_nonce = staged.split_dns_nonce;
+            rt.used_windows_split_hostnames = staged.used_windows_split_hostnames;
 
             rt.native_auth_active = false;
             rt.native_sms_tx = None;
@@ -917,8 +945,22 @@ impl OpenConnectDesktopBackend {
                 active_server: profile.server.clone(),
                 ..VpnStatusSnapshot::default()
             };
-            cur_gen
+            (cur_gen, old_w, has_custom)
         };
+        if let Some(old_w) = old_wrapper {
+            let _ = std::fs::remove_file(old_w);
+        }
+        if has_custom_wrapper {
+            self.emit_log(
+                "INFO",
+                format!(
+                    "[GPClient Open] Custom profile network rules active (include: {}, exclude: {}, DNS: {}).",
+                    profile.custom_include_routes.len(),
+                    profile.custom_exclude_routes.len(),
+                    profile.custom_dns.len()
+                ),
+            );
+        }
 
         let snap = self.status();
         self.emit_state(snap);
@@ -1732,8 +1774,8 @@ impl OpenConnectDesktopBackend {
             return;
         }
 
-        let wake_recovery = {
-            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        let wake_candidate = {
+            let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             let auto_wake = rt
                 .active_settings
                 .as_ref()
@@ -1747,61 +1789,69 @@ impl OpenConnectDesktopBackend {
                 .last_wake_reconnect_at
                 .map(|t| t.elapsed() > Duration::from_secs(60))
                 .unwrap_or(true);
-
-            if !rt.user_requested_disconnect
+            if rt.session_generation == session_gen
+                && !rt.user_requested_disconnect
                 && rt.status.state == VpnState::Connected
                 && auto_wake
                 && recent_wake
                 && cooldown_ok
             {
-                let prof = rt
-                    .original_portal_profile
+                rt.original_portal_profile
                     .clone()
-                    .or_else(|| rt.active_profile.clone());
-                let sets = rt.active_settings.clone().unwrap_or_default();
-                if let Some(p) = prof {
-                    let pw_opt = self
-                        .storage
-                        .get_password(&p.id)
-                        .or_else(|| (p.protocol == VpnProtocol::Gp).then(String::new));
-                    if let Some(pw) = pw_opt {
-                        rt.last_wake_reconnect_at = Some(Instant::now());
-                        rt.session_generation = rt.session_generation.wrapping_add(1);
-                        let wake_gen = rt.session_generation;
-                        rt.process = None;
-                        rt.telemetry_running = false;
-                        rt.native_auth_active = false;
-                        if let Some((_, ref mut cookie, _, _)) = rt.active_gp_hip_ctx {
-                            cookie.zeroize();
-                        }
-                        rt.active_gp_hip_ctx = None;
-                        let wake_cleanup_nrpt = rt.used_windows_split_hostnames;
-                        rt.used_windows_split_hostnames = false;
-                        rt.split_dns_nonce = None;
-                        let wake_wrapper = rt.active_vpnc_wrapper_path.take();
-                        // Keep state Disconnected during the 1.5s backoff so backend.connect()
-                        // does not reject non-portal profiles with "already active".
-                        rt.status.state = VpnState::Disconnected;
-                        rt.status.message = "Recovering VPN connection after sleep...".to_string();
-                        rt.status.latency_ms = None;
-                        Some((
-                            wake_gen,
-                            p,
-                            zeroize::Zeroizing::new(pw),
-                            sets,
-                            rt.status.clone(),
-                            wake_cleanup_nrpt,
-                            wake_wrapper,
-                        ))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
+                    .or_else(|| rt.active_profile.clone())
+                    .map(|p| (p, rt.active_settings.clone().unwrap_or_default()))
             } else {
                 None
             }
+        };
+
+        // Read OS keyring OUTSIDE `self.runtime.lock()` so macOS Keychain / Linux D-Bus never stall UI/status locks.
+        let wake_pw = wake_candidate.as_ref().and_then(|(p, _)| {
+            self.storage
+                .get_password(&p.id)
+                .or_else(|| (p.protocol == VpnProtocol::Gp).then(String::new))
+                .map(zeroize::Zeroizing::new)
+        });
+
+        let wake_recovery = if let (Some((p, sets)), Some(pw)) = (wake_candidate, wake_pw) {
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if rt.session_generation == session_gen
+                && !rt.user_requested_disconnect
+                && rt.status.state == VpnState::Connected
+            {
+                rt.last_wake_reconnect_at = Some(Instant::now());
+                rt.session_generation = rt.session_generation.wrapping_add(1);
+                let wake_gen = rt.session_generation;
+                rt.process = None;
+                rt.telemetry_running = false;
+                rt.native_auth_active = false;
+                if let Some((_, ref mut cookie, _, _)) = rt.active_gp_hip_ctx {
+                    cookie.zeroize();
+                }
+                rt.active_gp_hip_ctx = None;
+                let wake_cleanup_nrpt = rt.used_windows_split_hostnames;
+                rt.used_windows_split_hostnames = false;
+                rt.split_dns_nonce = None;
+                let wake_wrapper = rt.active_vpnc_wrapper_path.take();
+                // Keep state Disconnected during the 1.5s backoff so backend.connect()
+                // does not reject non-portal profiles with "already active".
+                rt.status.state = VpnState::Disconnected;
+                rt.status.message = "Recovering VPN connection after sleep...".to_string();
+                rt.status.latency_ms = None;
+                Some((
+                    wake_gen,
+                    p,
+                    pw,
+                    sets,
+                    rt.status.clone(),
+                    wake_cleanup_nrpt,
+                    wake_wrapper,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
         };
 
         if let Some((wake_gen, prof, pw, sets, snap, wake_cleanup_nrpt, wake_wrapper)) = wake_recovery {
@@ -2871,28 +2921,43 @@ impl OpenConnectDesktopBackend {
                                     .unwrap_or(true)
                         };
                         if should_recover {
-                            let rec_opt = {
-                                let mut rt = backend.runtime.lock().unwrap_or_else(|e| e.into_inner());
-                                let prof = rt
-                                    .original_portal_profile
-                                    .clone()
-                                    .or_else(|| rt.active_profile.clone());
-                                let sets = rt.active_settings.clone().unwrap_or_default();
-                                if let Some(p) = prof {
-                                    let pw_opt = backend
-                                        .storage
-                                        .get_password(&p.id)
-                                        .or_else(|| (p.protocol == VpnProtocol::Gp).then(String::new));
-                                    pw_opt.map(|pw| {
-                                        rt.last_wake_reconnect_at = Some(Instant::now());
-                                        (p, pw, sets)
-                                    })
+                            let cand = {
+                                let rt = backend.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                                if rt.session_generation == session_gen
+                                    && rt.status.state == VpnState::Connected
+                                {
+                                    rt.original_portal_profile
+                                        .clone()
+                                        .or_else(|| rt.active_profile.clone())
+                                        .map(|p| (p, rt.active_settings.clone().unwrap_or_default()))
                                 } else {
                                     None
                                 }
                             };
+                            let rec_opt = if let Some((p, sets)) = cand {
+                                // Query OS keyring outside `runtime.lock()` to prevent stalling UI/disconnects.
+                                let pw_opt = backend
+                                    .storage
+                                    .get_password(&p.id)
+                                    .or_else(|| (p.protocol == VpnProtocol::Gp).then(String::new))
+                                    .map(zeroize::Zeroizing::new);
+                                if let Some(pw) = pw_opt {
+                                    let mut rt = backend.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                                    if rt.session_generation == session_gen
+                                        && rt.status.state == VpnState::Connected
+                                    {
+                                        rt.last_wake_reconnect_at = Some(Instant::now());
+                                        Some((p, pw, sets))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
                             if let Some((prof, pw, sets)) = rec_opt {
-                                let pw = zeroize::Zeroizing::new(pw);
                                 backend.emit_log(
                                     "INFO",
                                     "[GPClient Open] Automatically reconnecting VPN session after sleep..."
@@ -3016,14 +3081,24 @@ impl OpenConnectDesktopBackend {
                 return Ok(());
             }
         }
-        let script_override = self.maybe_prepare_custom_vpnc_script(&oc_path, portal_profile, settings)?;
-        let args = OpenConnectDesktopBackend::build_cookie_tunnel_args_with_script(
+        let effective_settings =
+            sanitize_settings_for_elevated_csd(self.storage.config_dir(), settings);
+        let staged = self.stage_custom_vpnc_script(&oc_path, portal_profile, &effective_settings)?;
+        let args = match OpenConnectDesktopBackend::build_cookie_tunnel_args_with_script(
             &gateway.host,
             portal_profile,
-            settings,
+            &effective_settings,
             identity,
-            script_override.as_deref(),
-        )?;
+            staged.script_override.as_deref(),
+        ) {
+            Ok(a) => a,
+            Err(e) => {
+                if let Some(w) = staged.wrapper_path {
+                    let _ = std::fs::remove_file(w);
+                }
+                return Err(e);
+            }
+        };
 
         let cert_pass = if !portal_profile.client_cert_path.trim().is_empty() {
             self.storage
@@ -3033,14 +3108,23 @@ impl OpenConnectDesktopBackend {
             String::new()
         };
 
-        let session_gen = {
+        let (session_gen, old_wrapper, has_custom_wrapper) = {
             let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if rt.user_requested_disconnect
                 || expected_gen.is_some_and(|exp| rt.session_generation != exp)
                 || rt.process.as_ref().is_some_and(|p| p.is_running())
             {
+                if let Some(w) = staged.wrapper_path {
+                    let _ = std::fs::remove_file(w);
+                }
                 return Ok(());
             }
+            let has_custom = staged.wrapper_path.is_some();
+            let old_w = rt.active_vpnc_wrapper_path.take();
+            rt.active_vpnc_wrapper_path = staged.wrapper_path;
+            rt.split_dns_nonce = staged.split_dns_nonce;
+            rt.used_windows_split_hostnames = staged.used_windows_split_hostnames;
+
             rt.native_auth_active = false;
             rt.native_sms_tx = None;
             rt.native_gw_tx = None;
@@ -3082,8 +3166,22 @@ impl OpenConnectDesktopBackend {
                 active_server: gateway.host.clone(),
                 ..VpnStatusSnapshot::default()
             };
-            cur_gen
+            (cur_gen, old_w, has_custom)
         };
+        if let Some(old_w) = old_wrapper {
+            let _ = std::fs::remove_file(old_w);
+        }
+        if has_custom_wrapper {
+            self.emit_log(
+                "INFO",
+                format!(
+                    "[GPClient Open] Custom profile network rules active (include: {}, exclude: {}, DNS: {}).",
+                    portal_profile.custom_include_routes.len(),
+                    portal_profile.custom_exclude_routes.len(),
+                    portal_profile.custom_dns.len()
+                ),
+            );
+        }
 
         self.emit_state(self.status());
         self.emit_log(
@@ -3144,8 +3242,7 @@ impl OpenConnectDesktopBackend {
                     (
                         rt.session_generation == session_gen,
                         rt.cert_prompt_active
-                            || rt.status.state == VpnState::WaitingForCertApproval
-                            || !rt.pending_cert_password.is_empty(),
+                            || rt.status.state == VpnState::WaitingForCertApproval,
                         rt.user_requested_disconnect,
                     )
                 };
@@ -3388,8 +3485,11 @@ impl OpenConnectDesktopBackend {
                 pick_fastest_gateway(&cached, !settings.proxy_url.trim().is_empty())
             };
 
-            if self.runtime.lock().unwrap_or_else(|e| e.into_inner()).user_requested_disconnect {
-                return;
+            {
+                let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                if rt.session_generation != auth_gen || rt.user_requested_disconnect {
+                    return;
+                }
             }
 
             self.emit_log(
@@ -3633,8 +3733,11 @@ impl OpenConnectDesktopBackend {
             }
         };
 
-        if self.runtime.lock().unwrap_or_else(|e| e.into_inner()).user_requested_disconnect {
-            return;
+        {
+            let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if rt.session_generation != auth_gen || rt.user_requested_disconnect {
+                return;
+            }
         }
 
         let mut effective_user = username.clone();
@@ -3757,6 +3860,13 @@ impl OpenConnectDesktopBackend {
             ),
         );
 
+        {
+            let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if rt.session_generation != auth_gen || rt.user_requested_disconnect {
+                return;
+            }
+        }
+
         if settings.remember_session_cookies
             && let Some(cookie_val) = policy.user_auth_cookie.as_deref() {
                 let _ = self.storage.set_portal_cookie(&portal_profile.id, cookie_val);
@@ -3812,16 +3922,19 @@ impl OpenConnectDesktopBackend {
             }
         };
 
+        {
+            let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if rt.session_generation != auth_gen || rt.user_requested_disconnect {
+                return;
+            }
+        }
+
         // Persist discovered gateways right away so future connections always skip Portal
         self.emit_gateways_cached(
             portal_profile.id.clone(),
             policy.gateways.clone(),
             Some(chosen.name.clone()),
         );
-
-        if self.runtime.lock().unwrap_or_else(|e| e.into_inner()).user_requested_disconnect {
-            return;
-        }
 
         // Gateway prelogin (propagate TLS/network errors and handle gateway-side SAML cleanly)
         let mut gw_saml_required: Option<gp_auth::SamlChallenge> = None;
@@ -4385,10 +4498,19 @@ impl VpnBackend for Arc<OpenConnectDesktopBackend> {
             );
 
             // Wait briefly for the PTY waiter thread's `handle_exit(disconnect_gen, code)` callback
-            // to finalize state transition & cleanup; fall back safely if it never arrives.
+            // to finalize state transition & cleanup; allow up to 8s when PowerShell NRPT teardown
+            // is running on Windows so session history and post-disconnect hooks are never dropped.
             if let Some(expected_gen) = disconnect_gen {
+                let wait_limit = {
+                    let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                    if cfg!(windows) && rt.used_windows_split_hostnames {
+                        Duration::from_secs(8)
+                    } else {
+                        Duration::from_millis(1500)
+                    }
+                };
                 let wait_start = Instant::now();
-                while wait_start.elapsed() < Duration::from_millis(1500) {
+                while wait_start.elapsed() < wait_limit {
                     let done = {
                         let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                         rt.session_generation != expected_gen
@@ -4661,9 +4783,10 @@ pub fn is_safe_file_arg(raw: &str) -> bool {
 }
 
 /// Validates a custom OpenConnect `--csd-wrapper` HIP script path before execution.
-/// On Windows, unconditionally requires a local fixed drive (blocking SMB/WebDAV UNC scripts)
-/// and admin-protected ACLs when elevated; on Unix canonicalizes symlinks and rejects
-/// world-writable (or non-root when euid==0) paths.
+/// On Windows, unconditionally requires a local fixed drive (blocking SMB/WebDAV UNC scripts),
+/// blocks OS system directories (preventing signed script-host abuse like `mshta.exe`), and
+/// enforces admin-protected ACLs when elevated; on Unix canonicalizes symlinks, blocks standard
+/// shell/script interpreters, and rejects world-writable (or non-root when euid==0) paths.
 fn is_trusted_csd_wrapper(raw: &str) -> bool {
     if !is_safe_file_arg(raw) {
         return false;
@@ -4672,6 +4795,17 @@ fn is_trusted_csd_wrapper(raw: &str) -> bool {
     #[cfg(windows)]
     {
         if !crate::models::is_windows_local_fixed_path(p) {
+            return false;
+        }
+        let lower = p.to_string_lossy().to_ascii_lowercase();
+        let win_dir = crate::models::windows_root_exe("")
+            .parent()
+            .map(|d| d.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_else(|| r"c:\windows".to_string());
+        let win_prefix = win_dir.trim_end_matches('\\');
+        if !win_prefix.is_empty()
+            && (lower == win_prefix || lower.starts_with(&format!(r"{win_prefix}\")))
+        {
             return false;
         }
         if crate::models::windows_is_elevated()
@@ -4683,14 +4817,65 @@ fn is_trusted_csd_wrapper(raw: &str) -> bool {
     }
     #[cfg(not(windows))]
     {
-        crate::models::unix_is_trusted_exec_path(p)
+        let Some(canon) = crate::models::unix_resolve_trusted_exec_path(p) else {
+            return false;
+        };
+        let fname = canon
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(
+            fname.as_str(),
+            "sh" | "bash" | "dash" | "zsh" | "ksh" | "csh" | "tcsh" | "env" | "perl" | "ruby" | "osascript" | "awk" | "node"
+        ) || fname.starts_with("python")
+        {
+            return false;
+        }
+        true
     }
+}
+
+/// Prevents Medium->High (Windows Admin) or User->Root (Unix `euid == 0`) privilege escalation via
+/// user-writable `config.json` `hip_script_path` (`--csd-wrapper`). When elevated/root, custom CSD
+/// wrappers are permitted ONLY when explicitly locked by an admin-verified `managed-profiles.json`.
+fn sanitize_settings_for_elevated_csd(config_dir: &Path, settings: &AppSettings) -> AppSettings {
+    let mut eff = settings.clone();
+    if eff.hip_script_path.trim().is_empty() {
+        return eff;
+    }
+    #[cfg(windows)]
+    let is_priv = crate::models::windows_is_elevated();
+    #[cfg(not(windows))]
+    let is_priv = unsafe { libc::geteuid() } == 0;
+    if !is_priv {
+        return eff;
+    }
+    let allowed_by_policy = crate::managed_policy::load_managed_policy(config_dir)
+        .is_some_and(|pol| {
+            pol.locked_settings.hip_generation_mode.as_deref() == Some("custom_script")
+                && pol.locked_settings.allow_desktop_hooks != Some(false)
+        });
+    if !allowed_by_policy {
+        eff.hip_script_path.clear();
+    }
+    eff
+}
+
+#[derive(Default)]
+struct StagedVpncScript {
+    script_override: Option<String>,
+    wrapper_path: Option<std::path::PathBuf>,
+    split_dns_nonce: Option<String>,
+    used_windows_split_hostnames: bool,
 }
 
 #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
 fn ensure_unix_root_scripts_dir() -> Result<std::path::PathBuf, String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    for base in ["/run", "/var/run"] {
+    // On macOS `/var/run` -> `/private/var/run` is 0775 (`root:daemon`), so include root-only
+    // 0755/0700 fallbacks (`/private/var/root`, `/var/db`) after `/run` and `/var/run`.
+    for base in ["/run", "/var/run", "/private/var/root", "/var/db"] {
         let base_path = Path::new(base);
         let Ok(base_canon) = std::fs::canonicalize(base_path) else {
             continue;
@@ -4730,7 +4915,7 @@ fn ensure_unix_root_scripts_dir() -> Result<std::path::PathBuf, String> {
         }
         return Ok(scripts_dir);
     }
-    Err("Could not prepare a root-owned 0700 directory under /run or /var/run for custom vpnc-script.".to_string())
+    Err("Could not prepare a root-owned 0700 directory for custom vpnc-script.".to_string())
 }
 
 fn is_cookie_echo_line(lower: &str) -> bool {
@@ -4745,18 +4930,20 @@ fn is_wrapped_cookie_continuation(line: &str) -> bool {
     if t.is_empty() {
         return false;
     }
-    // ConPTY wraps long stdin lines (such as 512+ char JNLP cookies) across terminal rows without spaces.
+    // ConPTY wraps long stdin lines (such as 512+ char JNLP cookies) across terminal rows without spaces,
+    // including short (1–15 char) trailing tail fragments on the final wrapped row.
     !t.contains(' ')
+        && !t.contains(':')
         && (t.starts_with('&')
             || t.contains("&portal=")
             || t.contains("&computer=")
             || t.contains("&preferred-ip=")
             || t.contains("&domain=")
             || t.contains("&user=")
-            || (t.len() >= 16
-                && t.bytes().all(|b| {
-                    b.is_ascii_alphanumeric() || matches!(b, b'&' | b'=' | b'%' | b'+' | b'/' | b'-' | b'_' | b'.')
-                })))
+            || t.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(b, b'&' | b'=' | b'%' | b'+' | b'/' | b'-' | b'_' | b'.')
+            }))
 }
 
 fn proxy_has_credentials(valid_proxy_url: &str) -> bool {
@@ -4787,14 +4974,16 @@ fn resolve_verified_openconnect_path(configured_raw: &str) -> Result<String, Str
     if !configured.is_empty() && crate::models::is_valid_openconnect_filename(configured) {
         let p = Path::new(configured);
         #[cfg(windows)]
-        let path_trusted = crate::models::is_windows_local_fixed_path(p)
+        if crate::models::is_windows_local_fixed_path(p)
             && (!crate::models::windows_is_elevated()
                 || crate::models::windows_is_admin_protected_path(p))
-            && p.is_file();
-        #[cfg(not(windows))]
-        let path_trusted = crate::models::unix_is_trusted_exec_path(p);
-        if path_trusted {
+            && p.is_file()
+        {
             return Ok(configured.to_string());
+        }
+        #[cfg(not(windows))]
+        if let Some(canon) = crate::models::unix_resolve_trusted_exec_path(p) {
+            return Ok(canon.to_string_lossy().to_string());
         }
     }
     if let Some(found) = crate::models::discover_openconnect_binary(Some(configured)) {
@@ -6951,5 +7140,20 @@ mod tests {
         backend.cancel_saml();
         backend.fail_native_auth("SAML sign-in cancelled.".to_string());
         assert_eq!(backend.status().state, VpnState::Disconnected);
+    }
+
+    #[test]
+    fn v1_9_14_wrapped_cookie_tails_and_csd_wrapper_guards() {
+        // Short 1-15 char wrapped cookie tail lines must also be suppressed after cookie line
+        assert!(is_wrapped_cookie_continuation("AbCd123"));
+        assert!(is_wrapped_cookie_continuation("a9+b/="));
+        assert!(!is_wrapped_cookie_continuation("Connected to 10.0.0.1"));
+        assert!(!is_wrapped_cookie_continuation("POST https://vpn.example.com/"));
+
+        // Windows C:\Windows system binaries (or Unix shells) must never be trusted as CSD wrappers
+        #[cfg(windows)]
+        assert!(!is_trusted_csd_wrapper(r"C:\Windows\System32\cmd.exe"));
+        #[cfg(unix)]
+        assert!(!is_trusted_csd_wrapper("/bin/sh"));
     }
 }

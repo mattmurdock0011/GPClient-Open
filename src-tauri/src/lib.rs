@@ -208,7 +208,7 @@ pub fn run() {
                             if !saml_activity_launched.swap(true, std::sync::atomic::Ordering::SeqCst)
                                 && let Some(url_str) = snapshot.pending_saml_url.as_deref()
                             {
-                                let proxy_url = handle_state
+                                let raw_proxy = handle_state
                                     .try_state::<AppState>()
                                     .map(|st| {
                                         st.store
@@ -220,11 +220,61 @@ pub fn run() {
                                             .to_string()
                                     })
                                     .unwrap_or_default();
-                                let launched = backend::gpst_android::jni_launch_saml_auth(
-                                    url_str,
-                                    &snapshot.active_server,
-                                    &proxy_url,
-                                );
+                                // Validate & normalize proxy upfront in Rust so plaintext credentials
+                                // are NEVER placed into an Android Binder Intent and unsupported
+                                // proxies fail closed with a clear diagnostic log.
+                                let android_proxy_res: Result<String, String> = if raw_proxy.is_empty() {
+                                    Ok(String::new())
+                                } else {
+                                    match backend::gp_auth::validate_proxy_url(&raw_proxy) {
+                                        Ok(Some(valid)) => match tauri::Url::parse(&valid) {
+                                            Ok(parsed) => {
+                                                if !parsed.username().is_empty() || parsed.password().is_some() {
+                                                    Err("Android embedded SAML WebView does not support authenticated proxies; refusing to bypass corporate proxy.".to_string())
+                                                } else if parsed.scheme() != "http" {
+                                                    Err(format!("Android embedded SAML WebView only supports HTTP proxies (got '{}'); refusing to bypass corporate proxy.", parsed.scheme()))
+                                                } else if let Some(host) = parsed.host_str() {
+                                                    let port = parsed.port().unwrap_or(8080);
+                                                    let h = if host.contains(':') && !host.starts_with('[') {
+                                                        format!("[{host}]")
+                                                    } else {
+                                                        host.to_string()
+                                                    };
+                                                    Ok(format!("http://{h}:{port}"))
+                                                } else {
+                                                    Err("Corporate proxy URL is missing a host.".to_string())
+                                                }
+                                            }
+                                            Err(_) => Err("Invalid corporate proxy URL for Android SAML WebView.".to_string()),
+                                        },
+                                        Ok(None) => Ok(String::new()),
+                                        Err(e) => Err(e),
+                                    }
+                                };
+                                let launched = match android_proxy_res {
+                                    Ok(norm_proxy) => backend::gpst_android::jni_launch_saml_auth(
+                                        url_str,
+                                        &snapshot.active_server,
+                                        &norm_proxy,
+                                    ),
+                                    Err(reason) => {
+                                        if let Some(st) = handle_state.try_state::<AppState>() {
+                                            st.storage.append_log_line(
+                                                "ERROR",
+                                                &format!("[GPClient Open] {reason}"),
+                                            );
+                                            let _ = handle_state.emit(
+                                                "vpn://log",
+                                                models::LogEntry {
+                                                    timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
+                                                    level: "ERROR".to_string(),
+                                                    message: format!("[GPClient Open] {reason}"),
+                                                },
+                                            );
+                                        }
+                                        false
+                                    }
+                                };
                                 if !launched {
                                     saml_activity_launched.store(false, std::sync::atomic::Ordering::SeqCst);
                                     if let Some(st) = handle_state.try_state::<AppState>() {
@@ -452,6 +502,7 @@ pub fn run() {
                                 });
                             }
                             "quit" => {
+                                desktop_os::clear_desktop_secret_clipboard();
                                 let st = app_handle.state::<AppState>();
                                 let b = Arc::clone(&st.backend);
                                 let app_exit = app_handle.clone();
@@ -591,6 +642,7 @@ pub fn run() {
                 api.prevent_close();
                 let _ = window.hide();
             } else {
+                desktop_os::clear_desktop_secret_clipboard();
                 let b = Arc::clone(&st.backend);
                 std::thread::spawn(move || {
                     let _ = b.disconnect();
@@ -619,6 +671,7 @@ pub fn run() {
             commands::connect_vpn,
             commands::disconnect_vpn,
             commands::submit_sms_code,
+            commands::consume_pending_quick_connect,
             commands::submit_saml_cookie,
             commands::select_gateway,
             commands::respond_cert_approval,
@@ -1039,14 +1092,24 @@ fn close_all_desktop_saml_windows(app: &tauri::AppHandle) {
         .unwrap_or_else(|e| e.into_inner())
         .take()
         .is_some();
+    let app_close = app.clone();
     if active_gen == 0 && !had_url {
-        return;
-    }
-    for (label, win) in app.webview_windows() {
-        if label.starts_with("gp-saml-login") {
-            let _ = win.close();
+        // Still check if any orphaned SAML popup exists (e.g., disarmed right before submit_saml).
+        let has_saml_win = app
+            .webview_windows()
+            .keys()
+            .any(|k| k.starts_with("gp-saml-login"));
+        if !has_saml_win {
+            return;
         }
     }
+    let _ = app.run_on_main_thread(move || {
+        for (label, win) in app_close.webview_windows() {
+            if label.starts_with("gp-saml-login") {
+                let _ = win.close();
+            }
+        }
+    });
 }
 
 #[cfg(desktop)]
@@ -1074,7 +1137,7 @@ fn normalize_webview_proxy_url(raw_proxy: &str) -> Result<tauri::Url, String> {
             return Err(format!("Unsupported proxy scheme '{other}' for SAML WebView."));
         }
     };
-    let port = parsed.port_or_known_default().unwrap_or(match normalized_scheme {
+    let port = parsed.port().unwrap_or(match normalized_scheme {
         "socks5" => 1080,
         _ => 8080,
     });
@@ -1203,26 +1266,22 @@ fn open_desktop_saml_window(
                     std::sync::atomic::Ordering::SeqCst,
                 );
                 *ACTIVE_SAML_URL.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                let mut submitted = false;
                 if let Some(st) = app_for_nav.try_state::<AppState>() {
                     let _ = st.backend.submit_saml(&cookie, user.as_deref());
-                    submitted = true;
                 }
                 cookie.zeroize();
                 if let Some(ref mut u) = user {
                     u.zeroize();
                 }
-                // `submit_saml` transitions state and triggers `close_all_desktop_saml_windows`;
-                // defer direct close outside the synchronous `on_navigation` callback if state was unavailable.
-                if !submitted {
-                    let app_close = app_for_nav.clone();
-                    let label_close = label_for_nav.clone();
-                    let _ = app_for_nav.run_on_main_thread(move || {
-                        if let Some(w) = app_close.get_webview_window(&label_close) {
-                            let _ = w.close();
-                        }
-                    });
-                }
+                // Always schedule closing the SSO popup window on the main thread outside the
+                // synchronous `on_navigation` callback so WebView2/WKWebView tears down cleanly.
+                let app_close = app_for_nav.clone();
+                let label_close = label_for_nav.clone();
+                let _ = app_for_nav.run_on_main_thread(move || {
+                    if let Some(w) = app_close.get_webview_window(&label_close) {
+                        let _ = w.close();
+                    }
+                });
                 return false;
             }
             // Strictly restrict SSO WebView navigation to HTTPS URLs (block http://, file://, javascript:, etc.)

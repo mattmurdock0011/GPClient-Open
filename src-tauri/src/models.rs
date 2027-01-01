@@ -1650,69 +1650,94 @@ pub fn collect_openconnect_candidates(configured: Option<&str>) -> Vec<String> {
 /// target ancestors are checked (preventing symlink-into-`/tmp` bypasses), rejects world-writable
 /// files/ancestors, and when running as `root` (`euid == 0`) strictly enforces `uid == 0` and
 /// non-group/world-writable (`0o022`) on the target and every ancestor up to `/`.
+/// Returns the verified canonical `PathBuf` so callers can execute the resolved path directly.
 #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
-pub(crate) fn unix_is_trusted_exec_path(path: &std::path::Path) -> bool {
+pub(crate) fn unix_resolve_trusted_exec_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
     use std::os::unix::fs::MetadataExt;
     if !path.is_absolute() {
-        return false;
+        return None;
     }
     let is_root = unsafe { libc::geteuid() } == 0;
     let forbidden_bits = if is_root { 0o022 } else { 0o002 };
 
-    // Verify every ancestor of the original (pre-canonicalization) path as well so a symlink
-    // placed inside a world/group-writable directory (e.g. /tmp/link -> /usr/bin/openconnect)
-    // cannot be swapped between validation and execve(). Standard root-owned OS compatibility
-    // symlinks (macOS `/etc -> private/etc`, merged-usr Linux `/bin -> usr/bin`, `/sbin -> usr/sbin`)
-    // are permitted here and their canonical target ancestors are verified below.
-    let mut orig_cur = path.parent();
-    while let Some(dir) = orig_cur {
-        let Ok(dm) = std::fs::symlink_metadata(dir) else {
-            return false;
-        };
-        if dm.file_type().is_symlink() {
-            if dm.uid() != 0 {
+    let verify_canonical_dir_chain = |start_dir: &std::path::Path| -> bool {
+        let mut cur = Some(start_dir);
+        while let Some(d) = cur {
+            let Ok(dm) = std::fs::symlink_metadata(d) else {
                 return false;
-            }
-        } else {
-            if !dm.is_dir() || (dm.mode() & forbidden_bits) != 0 {
+            };
+            if !dm.is_dir() || dm.file_type().is_symlink() || (dm.mode() & forbidden_bits) != 0 {
                 return false;
             }
             if is_root && dm.uid() != 0 {
                 return false;
             }
+            cur = d.parent();
+        }
+        true
+    };
+
+    // Check the original leaf metadata before canonicalization so an unprivileged symlink
+    // (e.g., `/tmp/openconnect -> /usr/local/bin/openconnect` on macOS) cannot bypass root checks.
+    let orig_leaf_meta = std::fs::symlink_metadata(path).ok()?;
+    if orig_leaf_meta.file_type().is_symlink() && is_root && orig_leaf_meta.uid() != 0 {
+        return None;
+    }
+
+    // Verify every ancestor of the original (pre-canonicalization) path as well so a symlink
+    // placed inside a world/group-writable directory (e.g. macOS `/tmp -> /private/tmp` 01777)
+    // cannot be swapped between validation and execve(). Standard root-owned OS compatibility
+    // symlinks (macOS `/etc -> private/etc`, merged-usr Linux `/bin -> usr/bin`, `/sbin -> usr/sbin`)
+    // are permitted ONLY when their canonicalized target directory and all of its ancestors also
+    // pass the exact same ownership and mode restrictions.
+    let mut orig_cur = path.parent();
+    while let Some(dir) = orig_cur {
+        let Ok(dm) = std::fs::symlink_metadata(dir) else {
+            return None;
+        };
+        if dm.file_type().is_symlink() {
+            if dm.uid() != 0 {
+                return None;
+            }
+            let Ok(canon_dir) = std::fs::canonicalize(dir) else {
+                return None;
+            };
+            if !verify_canonical_dir_chain(&canon_dir) {
+                return None;
+            }
+        } else {
+            if !dm.is_dir() || (dm.mode() & forbidden_bits) != 0 {
+                return None;
+            }
+            if is_root && dm.uid() != 0 {
+                return None;
+            }
         }
         orig_cur = dir.parent();
     }
 
-    let Ok(canonical) = std::fs::canonicalize(path) else {
-        return false;
-    };
-    let Ok(meta) = std::fs::symlink_metadata(&canonical) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
+    let canonical = std::fs::canonicalize(path).ok()?;
+    let meta = std::fs::symlink_metadata(&canonical).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return None;
     }
     if (meta.mode() & forbidden_bits) != 0 {
-        return false;
+        return None;
     }
     if is_root && meta.uid() != 0 {
-        return false;
+        return None;
     }
-    let mut cur = canonical.parent();
-    while let Some(dir) = cur {
-        let Ok(dm) = std::fs::symlink_metadata(dir) else {
-            return false;
-        };
-        if !dm.is_dir() || (dm.mode() & forbidden_bits) != 0 {
-            return false;
-        }
-        if is_root && dm.uid() != 0 {
-            return false;
-        }
-        cur = dir.parent();
+    if let Some(parent) = canonical.parent()
+        && !verify_canonical_dir_chain(parent)
+    {
+        return None;
     }
-    true
+    Some(canonical)
+}
+
+#[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+pub(crate) fn unix_is_trusted_exec_path(path: &std::path::Path) -> bool {
+    unix_resolve_trusted_exec_path(path).is_some()
 }
 
 /// Verifies that a candidate binary path actually names an `openconnect` executable

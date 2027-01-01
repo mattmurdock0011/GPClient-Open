@@ -100,12 +100,23 @@ pub fn extract_array_session_cookie(set_cookies: &[String], body: &str) -> Optio
 }
 
 fn decode_html_entities(raw: &str) -> String {
-    raw.replace("&amp;", "&")
-        .replace("&quot;", "\"")
+    raw.replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&apos;", "'")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn is_preferred_array_otp_field(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n == "pwd2"
+        || n.contains("passcode")
+        || n.contains("otp")
+        || n.contains("token")
+        || n.contains("code")
+        || n.contains("sms")
+        || n.contains("challenge")
 }
 
 fn is_cancel_submit(name: &str, value: &str) -> bool {
@@ -156,14 +167,13 @@ pub fn parse_array_login_response(
         return ArrayLoginOutcome::Authenticated { session_cookie };
     }
 
-    if let Some(cap) = ERR_RE.captures(body)
-        && let Some(msg) = cap.get(1)
-    {
-        let clean = msg.as_str().trim();
-        if !clean.is_empty() {
-            return ArrayLoginOutcome::Error(format!("Array VPN login failed: {clean}"));
-        }
-    }
+    // Evaluate explicit 2FA challenge forms BEFORE generic HTTP-200 warning/alert banner regexes
+    // so Array challenge pages with info/retry banners are not aborted as login errors.
+    let err_banner = ERR_RE
+        .captures(body)
+        .and_then(|c| c.get(1))
+        .map(|m| decode_html_entities(m.as_str().trim()))
+        .filter(|s| !s.is_empty());
 
     let form_scope = FORM_BLOCK_RE
         .find_iter(body)
@@ -196,10 +206,13 @@ pub fn parse_array_login_response(
             .unwrap_or_else(|| "/prx/000/http/localhost/login".to_string());
 
         let mut hidden_fields = Vec::new();
-        let mut code_field = String::new();
+        let mut preferred_code_field = String::new();
+        let mut fallback_code_field = String::new();
 
         for m in INPUT_TAG_RE.find_iter(scope) {
-            let attrs = parse_tag_attrs(m.as_str());
+            let tag_str = m.as_str();
+            let tag_lower = tag_str.to_ascii_lowercase();
+            let attrs = parse_tag_attrs(tag_str);
             let itype = attrs
                 .iter()
                 .find(|(k, _)| k == "type")
@@ -215,29 +228,48 @@ pub fn parse_array_login_response(
                 .find(|(k, _)| k == "value")
                 .map(|(_, v)| v.clone())
                 .unwrap_or_default();
+            let is_readonly = attrs.iter().any(|(k, _)| k == "readonly" || k == "disabled")
+                || tag_lower.contains(" readonly")
+                || tag_lower.contains(" disabled");
             if name.is_empty() || itype == "reset" || itype == "button" {
                 continue;
             }
             if itype == "hidden" || (itype == "submit" && !is_cancel_submit(&name, &value)) {
                 hidden_fields.push((name, value));
-            } else if (itype == "password" || itype == "text" || itype == "tel" || itype == "number")
-                && code_field.is_empty()
+            } else if !is_readonly
+                && (itype == "password" || itype == "text" || itype == "tel" || itype == "number")
             {
-                code_field = name;
+                if preferred_code_field.is_empty() && is_preferred_array_otp_field(&name) {
+                    preferred_code_field = name;
+                } else if fallback_code_field.is_empty() {
+                    fallback_code_field = name;
+                }
             }
         }
+
+        let mut code_field = if !preferred_code_field.is_empty() {
+            preferred_code_field
+        } else {
+            fallback_code_field
+        };
 
         if !code_field.is_empty() || scope.to_ascii_lowercase().contains("pwd2") {
             if code_field.is_empty() {
                 code_field = "pwd2".to_string();
             }
+            let prompt = err_banner
+                .unwrap_or_else(|| "Enter your Array Networks verification code".to_string());
             return ArrayLoginOutcome::Challenge {
-                prompt: "Enter your Array Networks verification code".to_string(),
+                prompt,
                 form_action,
                 code_field,
                 hidden_fields,
             };
         }
+    }
+
+    if let Some(clean) = err_banner {
+        return ArrayLoginOutcome::Error(format!("Array VPN login failed: {clean}"));
     }
 
     ArrayLoginOutcome::Error(
@@ -260,9 +292,12 @@ pub fn parse_array_addrcfg(body: &str) -> Result<ArrayTunnelConfig, String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let pair = line
-            .split_once('=')
-            .or_else(|| line.split_once(':'));
+        let pair = match (line.find('='), line.find(':')) {
+            (Some(eq), Some(col)) if col < eq => line.split_once(':'),
+            (Some(_), _) => line.split_once('='),
+            (None, Some(_)) => line.split_once(':'),
+            (None, None) => None,
+        };
         let Some((k, v)) = pair else {
             continue;
         };
@@ -489,12 +524,29 @@ tunnel_path=/vpntunnel\n";
         assert_eq!(cfg.tunnel_path, "/vpntunnel");
 
         // Non-contiguous netmask must be ignored and spoofed cookie header names rejected
-        let bad_mask_cfg = parse_array_addrcfg("assign_ip=10.88.14.22\nnetmask=255.0.255.0\n").unwrap();
+        let bad_mask_cfg = parse_array_addrcfg("assign_ip=10.88.14.22\nnetmask=255.0.255.0\nX-AN-Tunnel: /vpntunnel?a=1\n").unwrap();
         assert!(bad_mask_cfg.netmask.is_empty());
+        assert_eq!(bad_mask_cfg.tunnel_path, "/vpntunnel?a=1");
         assert_eq!(
             extract_array_session_cookie(&["X_an_session=forged123456; Path=/".to_string()], ""),
             None
         );
+
+        // HTTP 200 2FA challenge with warn banner + readonly username must return Challenge
+        let warn_2fa = r#"
+<div class="warn">Enter OTP token</div>
+<form action="login" method="post">
+  <input type="text" name="uname" value="jdoe" readonly />
+  <input type="password" name="pwd2" />
+</form>"#;
+        match parse_array_login_response(200, &[], warn_2fa) {
+            ArrayLoginOutcome::Challenge { code_field, prompt, .. } => {
+                assert_eq!(code_field, "pwd2");
+                assert_eq!(prompt, "Enter OTP token");
+            }
+            other => panic!("Expected Challenge, got {other:?}"),
+        }
+        assert_eq!(decode_html_entities("a&amp;gt;b"), "a&gt;b");
     }
 
     #[test]

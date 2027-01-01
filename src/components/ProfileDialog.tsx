@@ -102,6 +102,8 @@ export function ProfileDialog({
   const pinFetchSessionRef = useRef<number>(0);
   const totpImgSessionRef = useRef<number>(0);
   const gwProbeSessionRef = useRef<number>(0);
+  const opGenRef = useRef<number>(0);
+  const totpCopyTimerRef = useRef<number | null>(null);
 
   const stopTotpCamera = () => {
     cameraSessionRef.current += 1;
@@ -117,7 +119,10 @@ export function ProfileDialog({
   };
 
   useEffect(() => {
-    return () => stopTotpCamera();
+    return () => {
+      stopTotpCamera();
+      if (totpCopyTimerRef.current !== null) window.clearTimeout(totpCopyTimerRef.current);
+    };
   }, []);
 
   useEffect(() => {
@@ -127,19 +132,19 @@ export function ProfileDialog({
     }
     let active = true;
     let fetching = false;
-    let remainingSec = 0;
+    let expiresAtMs = 0;
     const fetchOnce = async () => {
       if (!active || fetching || document.visibilityState === "hidden") return;
       fetching = true;
       try {
         const snap = await vpnApi.getProfileTotpCode(editing.id);
         if (active) {
-          remainingSec = snap.secondsRemaining;
+          expiresAtMs = Date.now() + snap.secondsRemaining * 1000;
           setLiveTotp(snap);
         }
       } catch {
         if (active) {
-          remainingSec = 0;
+          expiresAtMs = 0;
           setLiveTotp(null);
         }
       } finally {
@@ -149,22 +154,25 @@ export function ProfileDialog({
     void fetchOnce();
     const id = window.setInterval(() => {
       if (document.visibilityState === "hidden") return;
-      if (remainingSec <= 1) {
+      const rem = Math.ceil((expiresAtMs - Date.now()) / 1000);
+      if (rem <= 0) {
         void fetchOnce();
         return;
       }
-      remainingSec -= 1;
-      const nextRem = remainingSec;
-      setLiveTotp((prev) => (prev ? { ...prev, secondsRemaining: nextRem } : prev));
+      setLiveTotp((prev) =>
+        prev && prev.secondsRemaining !== rem ? { ...prev, secondsRemaining: rem } : prev
+      );
     }, 1000);
-    const onVis = () => {
+    const onResume = () => {
       if (document.visibilityState === "visible") void fetchOnce();
     };
-    document.addEventListener("visibilitychange", onVis);
+    document.addEventListener("visibilitychange", onResume);
+    window.addEventListener("focus", onResume);
     return () => {
       active = false;
       window.clearInterval(id);
-      document.removeEventListener("visibilitychange", onVis);
+      document.removeEventListener("visibilitychange", onResume);
+      window.removeEventListener("focus", onResume);
     };
   }, [open, editing?.id, editing?.hasTotpSecret]);
 
@@ -249,9 +257,11 @@ export function ProfileDialog({
       if (!dlg.open) dlg.showModal();
     } else {
       initializedKeyRef.current = null;
+      opGenRef.current += 1;
       pinFetchSessionRef.current += 1;
       totpImgSessionRef.current += 1;
       gwProbeSessionRef.current += 1;
+      setSaving(false);
       setPassword("");
       setTotpSecret("");
       setClientCertPassword("");
@@ -431,6 +441,8 @@ export function ProfileDialog({
         .map((s) => s.trim())
         .filter((s) => s.length > 0);
 
+    if (saving) return;
+    const opGen = ++opGenRef.current;
     setSaving(true);
     setError(null);
     try {
@@ -460,14 +472,15 @@ export function ProfileDialog({
             : null
           : clientCertPassword || null,
       });
+      if (opGenRef.current !== opGen) return;
       setPassword("");
       setTotpSecret("");
       setClientCertPassword("");
       onClose();
     } catch (err) {
-      setError(String(err));
+      if (opGenRef.current === opGen) setError(String(err));
     } finally {
-      setSaving(false);
+      if (opGenRef.current === opGen) setSaving(false);
     }
   };
 
@@ -556,6 +569,7 @@ export function ProfileDialog({
                   <button
                     type="button"
                     className="btn btn-sm"
+                    disabled={saving}
                     onClick={() => xmlFileRef.current?.click()}
                   >
                     {t.importXmlFileBtn}
@@ -568,17 +582,19 @@ export function ProfileDialog({
                     onChange={async (e) => {
                       const f = e.target.files?.[0];
                       e.target.value = "";
-                      if (!f) return;
+                      if (!f || saving) return;
                       if (f.size > 5 * 1024 * 1024) {
                         setError(t.importInvalid);
                         return;
                       }
+                      const opGen = ++opGenRef.current;
                       let drafts;
                       try {
                         const text = await f.text();
+                        if (opGenRef.current !== opGen) return;
                         drafts = parseCiscoAnyConnectXml(text).slice(0, 256);
                       } catch {
-                        setError(t.importInvalid);
+                        if (opGenRef.current === opGen) setError(t.importInvalid);
                         return;
                       }
                       if (drafts.length === 0) {
@@ -596,12 +612,16 @@ export function ProfileDialog({
                         setNotes(d.notes);
                         setImportNotice(t.importXmlSuccess.replace("{count}", "1"));
                       } else {
+                        setSaving(true);
                         try {
                           const count = await onImportBatch(drafts.map(draftToSaveProfileInput));
+                          if (opGenRef.current !== opGen) return;
                           setImportNotice(t.importXmlSuccess.replace("{count}", String(count)));
                           onClose();
                         } catch (saveErr) {
-                          setError(String(saveErr));
+                          if (opGenRef.current === opGen) setError(String(saveErr));
+                        } finally {
+                          if (opGenRef.current === opGen) setSaving(false);
                         }
                       }
                     }}
@@ -631,6 +651,7 @@ export function ProfileDialog({
               <label htmlFor="prof-protocol">{t.protocolLabel}</label>
               <AppSelect<VpnProtocol>
                 id="prof-protocol"
+                ariaLabel={t.protocolLabel}
                 fullWidth
                 disabled={isManaged}
                 value={protocol}
@@ -643,6 +664,7 @@ export function ProfileDialog({
               <label htmlFor="prof-env">{t.environmentLabel}</label>
               <AppSelect<ProfileEnvironment>
                 id="prof-env"
+                ariaLabel={t.environmentLabel}
                 fullWidth
                 disabled={isManaged}
                 value={environment}
@@ -798,7 +820,11 @@ export function ProfileDialog({
           <details
             className="disclosure-group"
             open={advancedOpen}
-            onToggle={(e) => setAdvancedOpen((e.currentTarget as HTMLDetailsElement).open)}
+            onToggle={(e) => {
+              const isOpen = (e.currentTarget as HTMLDetailsElement).open;
+              setAdvancedOpen(isOpen);
+              if (!isOpen) stopTotpCamera();
+            }}
           >
             <summary className="disclosure-summary">{t.advancedOptions}</summary>
             <div className="disclosure-body">
@@ -876,7 +902,13 @@ export function ProfileDialog({
                         try {
                           await vpnApi.copySecretToClipboard(codeVal, 45);
                           setTotpCopied(true);
-                          window.setTimeout(() => setTotpCopied(false), 1600);
+                          if (totpCopyTimerRef.current !== null) {
+                            window.clearTimeout(totpCopyTimerRef.current);
+                          }
+                          totpCopyTimerRef.current = window.setTimeout(() => {
+                            totpCopyTimerRef.current = null;
+                            setTotpCopied(false);
+                          }, 1600);
                         } catch {
                           // ignore clipboard failure
                         }
@@ -1129,14 +1161,16 @@ export function ProfileDialog({
               className="btn"
               disabled={saving}
               onClick={async () => {
+                if (saving) return;
+                const opGen = ++opGenRef.current;
                 setSaving(true);
                 try {
                   await onDuplicate(editing.id);
-                  onClose();
+                  if (opGenRef.current === opGen) onClose();
                 } catch (err) {
-                  setError(String(err));
+                  if (opGenRef.current === opGen) setError(String(err));
                 } finally {
-                  setSaving(false);
+                  if (opGenRef.current === opGen) setSaving(false);
                 }
               }}
             >

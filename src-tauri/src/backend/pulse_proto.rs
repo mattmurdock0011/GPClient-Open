@@ -80,12 +80,23 @@ pub fn extract_dsid_from_cookies(set_cookies: &[String]) -> Option<String> {
 }
 
 fn decode_html_entities(raw: &str) -> String {
-    raw.replace("&amp;", "&")
-        .replace("&quot;", "\"")
+    raw.replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&apos;", "'")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn is_preferred_pulse_otp_field(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n == "password#2"
+        || n.contains("passcode")
+        || n.contains("otp")
+        || n.contains("token")
+        || n.contains("code")
+        || n.contains("sms")
+        || n.contains("response")
 }
 
 fn is_cancel_submit(name: &str, value: &str) -> bool {
@@ -139,14 +150,13 @@ pub fn parse_pulse_login_response(
         return PulseLoginOutcome::Authenticated { dsid };
     }
 
-    if let Some(cap) = ERR_MSG_RE.captures(body)
-        && let Some(msg) = cap.get(1)
-    {
-        let clean = msg.as_str().trim();
-        if !clean.is_empty() {
-            return PulseLoginOutcome::Error(format!("Pulse login failed: {clean}"));
-        }
-    }
+    // Check explicit 2FA challenge forms BEFORE generic HTTP-200 error/alert banner regexes
+    // so Pulse/Ivanti challenge pages showing `<div class="alert">Enter SMS code</div>` succeed.
+    let err_banner = ERR_MSG_RE
+        .captures(body)
+        .and_then(|c| c.get(1))
+        .map(|m| decode_html_entities(m.as_str().trim()))
+        .filter(|s| !s.is_empty());
 
     let form_scope = FORM_BLOCK_RE
         .find_iter(body)
@@ -184,10 +194,13 @@ pub fn parse_pulse_login_response(
             .unwrap_or_else(|| "/dana-na/auth/url_default/login.cgi".to_string());
 
         let mut hidden_fields = Vec::new();
-        let mut code_field = String::new();
+        let mut preferred_code_field = String::new();
+        let mut fallback_code_field = String::new();
 
         for m in INPUT_TAG_RE.find_iter(scope) {
-            let attrs = parse_tag_attrs(m.as_str());
+            let tag_str = m.as_str();
+            let tag_lower = tag_str.to_ascii_lowercase();
+            let attrs = parse_tag_attrs(tag_str);
             let itype = attrs
                 .iter()
                 .find(|(k, _)| k == "type")
@@ -203,18 +216,31 @@ pub fn parse_pulse_login_response(
                 .find(|(k, _)| k == "value")
                 .map(|(_, v)| v.clone())
                 .unwrap_or_default();
+            let is_readonly = attrs.iter().any(|(k, _)| k == "readonly" || k == "disabled")
+                || tag_lower.contains(" readonly")
+                || tag_lower.contains(" disabled");
 
             if name.is_empty() || itype == "reset" || itype == "button" {
                 continue;
             }
             if itype == "hidden" || (itype == "submit" && !is_cancel_submit(&name, &value)) {
                 hidden_fields.push((name, value));
-            } else if (itype == "password" || itype == "text" || itype == "tel" || itype == "number")
-                && code_field.is_empty()
+            } else if !is_readonly
+                && (itype == "password" || itype == "text" || itype == "tel" || itype == "number")
             {
-                code_field = name;
+                if preferred_code_field.is_empty() && is_preferred_pulse_otp_field(&name) {
+                    preferred_code_field = name;
+                } else if fallback_code_field.is_empty() {
+                    fallback_code_field = name;
+                }
             }
         }
+
+        let mut code_field = if !preferred_code_field.is_empty() {
+            preferred_code_field
+        } else {
+            fallback_code_field
+        };
 
         if !code_field.is_empty()
             || scope.to_ascii_lowercase().contains("frmdefender")
@@ -224,13 +250,19 @@ pub fn parse_pulse_login_response(
             if code_field.is_empty() {
                 code_field = "password#2".to_string();
             }
+            let prompt = err_banner
+                .unwrap_or_else(|| "Enter your Ivanti / Pulse verification code".to_string());
             return PulseLoginOutcome::Challenge {
-                prompt: "Enter your Ivanti / Pulse verification code".to_string(),
+                prompt,
                 form_action,
                 code_field,
                 hidden_fields,
             };
         }
+    }
+
+    if let Some(clean) = err_banner {
+        return PulseLoginOutcome::Error(format!("Pulse login failed: {clean}"));
     }
 
     PulseLoginOutcome::Error("Pulse login did not return a DSID session cookie (check credentials or realm).".to_string())
@@ -502,5 +534,21 @@ mod tests {
             extract_dsid_from_cookies(&["NotDSID=spoofed; Path=/".to_string()]),
             None
         );
+
+        // HTTP 200 2FA challenge with alert banner + readonly username must still return Challenge
+        let banner_2fa = r#"
+<div class="alert">Enter your SMS passcode</div>
+<form name="frmDefender" action="login.cgi" method="POST">
+  <input type="text" name="username" value="jdoe" readonly />
+  <input type="password" name="password#2" />
+</form>"#;
+        match parse_pulse_login_response(200, &[], banner_2fa) {
+            PulseLoginOutcome::Challenge { code_field, prompt, .. } => {
+                assert_eq!(code_field, "password#2");
+                assert_eq!(prompt, "Enter your SMS passcode");
+            }
+            other => panic!("Expected Challenge, got {other:?}"),
+        }
+        assert_eq!(decode_html_entities("x&amp;lt;y"), "x&lt;y");
     }
 }

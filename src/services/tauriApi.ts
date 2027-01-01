@@ -196,6 +196,7 @@ let previewLogs: LogEntry[] = [
 
 const previewStateListeners = new Set<(s: VpnStatusSnapshot) => void>();
 const previewLogListeners = new Set<(l: LogEntry) => void>();
+let fallbackClipboardTimer: number | null = null;
 
 function emitPreviewState(next: VpnStatusSnapshot) {
   previewStatus = next;
@@ -223,7 +224,7 @@ export const vpnApi = {
       {
         os: "windows",
         arch: "x86_64",
-        appVersion: "1.9.13",
+        appVersion: "1.9.14",
         openconnectPath: "C:\\Program Files\\GPClient Open\\runtime\\openconnect-v9.12-222-win64\\openconnect.exe",
         openconnectAvailable: true,
         openconnectVersion: "OpenConnect version v9.12-222 (Built-in)",
@@ -555,7 +556,7 @@ export const vpnApi = {
       osName: "windows",
       hostName: "DESKTOP-LOCAL",
       architecture: "x86_64",
-      xmlPreview: `<?xml version="1.0" encoding="UTF-8"?>\n<hip-report name="hip-report">\n  <host-info>\n    <os>windows</os>\n    <arch>x86_64</arch>\n    <client-version>GPClient Open 1.9.13</client-version>\n  </host-info>\n</hip-report>`,
+      xmlPreview: `<?xml version="1.0" encoding="UTF-8"?>\n<hip-report name="hip-report">\n  <host-info>\n    <os>windows</os>\n    <arch>x86_64</arch>\n    <client-version>GPClient Open 1.9.14</client-version>\n  </host-info>\n</hip-report>`,
     };
   },
 
@@ -572,7 +573,7 @@ export const vpnApi = {
     return {
       os: "windows",
       arch: "x86_64",
-      appVersion: "1.9.13",
+      appVersion: "1.9.14",
       openconnectPath: "C:\\Program Files\\GPClient Open\\runtime\\openconnect-v9.12-222-win64\\openconnect.exe",
       openconnectAvailable: true,
       openconnectVersion: "OpenConnect version v9.12-222 (Built-in)",
@@ -589,8 +590,8 @@ export const vpnApi = {
     }
     return {
       updateAvailable: false,
-      currentVersion: "1.9.13",
-      latestVersion: "1.9.13",
+      currentVersion: "1.9.14",
+      latestVersion: "1.9.14",
       releaseUrl: "https://github.com/mattmurdock0011/GPClient-Open/releases/latest",
       publishedAt: null,
       releaseNotes: "",
@@ -694,43 +695,56 @@ export const vpnApi = {
     if (isTauriRuntime()) {
       return invokeTauri("export_sanitized_diagnostics");
     }
-    return "=== GPClient Open Sanitized Diagnostics Report ===\nApp Version: 1.9.13\nPlatform: windows/x86_64\nLogs scrubbed: 0 sensitive tokens.\n";
+    return "=== GPClient Open Sanitized Diagnostics Report ===\nApp Version: 1.9.14\nPlatform: windows/x86_64\nLogs scrubbed: 0 sensitive tokens.\n";
+  },
+
+  async consumePendingQuickConnect(): Promise<boolean> {
+    if (isTauriRuntime()) {
+      return invokeTauri<boolean>("consume_pending_quick_connect").catch(() => false);
+    }
+    return false;
   },
 
   async saveExportedFile(
     filename: string,
     content: string,
     mimeType: string,
-    isMobile: boolean
+    os?: string
   ): Promise<"saved" | "shared" | "cancelled"> {
     if (isTauriRuntime()) {
-      if (!isMobile) {
-        const { save } = await import("@tauri-apps/plugin-dialog");
-        const ext = filename.includes(".") ? filename.split(".").pop() ?? "" : "";
-        const destPath = await save({
-          defaultPath: filename,
-          filters: ext ? [{ name: ext.toUpperCase(), extensions: [ext] }] : undefined,
-        });
-        if (!destPath) return "cancelled";
-        await invokeTauri<string>("save_exported_file", {
+      if (os === "ios") {
+        if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
+          const file = new File([content], filename, {
+            type: mimeType || "application/octet-stream",
+          });
+          if (!navigator.canShare || navigator.canShare({ files: [file] })) {
+            try {
+              await navigator.share({ files: [file], title: filename });
+              return "shared";
+            } catch (err) {
+              if (err instanceof DOMException && err.name === "AbortError") {
+                return "cancelled";
+              }
+              throw err;
+            }
+          }
+        }
+        throw new Error("File export sharing is not supported on this iOS runtime.");
+      }
+      if (os === "android") {
+        const res = await invokeTauri<string>("save_exported_file", {
           filename,
           content,
           mimeType,
-          destPath,
         });
-        return "saved";
+        return res === "cancelled" ? "cancelled" : "shared";
       }
-      try {
-        await invokeTauri<string>("save_exported_file", {
-          filename,
-          content,
-          mimeType,
-          destPath: null,
-        });
-        return "shared";
-      } catch {
-        // Fallback to WebView download if platform (e.g. iOS) doesn't support Android share bridge
-      }
+      const res = await invokeTauri<string>("save_exported_file", {
+        filename,
+        content,
+        mimeType,
+      });
+      return res === "cancelled" ? "cancelled" : "saved";
     }
     const blob = new Blob([content], { type: mimeType });
     const url = URL.createObjectURL(blob);
@@ -754,17 +768,27 @@ export const vpnApi = {
       }
     }
     await navigator.clipboard.writeText(secret);
-    window.setTimeout(() => {
+    if (fallbackClipboardTimer !== null) {
+      window.clearTimeout(fallbackClipboardTimer);
+      fallbackClipboardTimer = null;
+    }
+    const expected = secret;
+    fallbackClipboardTimer = window.setTimeout(() => {
+      fallbackClipboardTimer = null;
       void navigator.clipboard
         ?.readText?.()
         .then((cur) => {
-          if (cur === secret) return navigator.clipboard.writeText("");
+          if (cur === expected) return navigator.clipboard.writeText("");
         })
         .catch(() => {});
-    }, Math.max(5, ttlSeconds) * 1000);
+    }, Math.max(5, Math.min(300, ttlSeconds)) * 1000);
   },
 
   async clearSecretClipboard(): Promise<void> {
+    if (fallbackClipboardTimer !== null) {
+      window.clearTimeout(fallbackClipboardTimer);
+      fallbackClipboardTimer = null;
+    }
     if (isTauriRuntime()) {
       await invokeTauri("clear_secret_clipboard").catch(() => {});
     }
@@ -800,7 +824,14 @@ export const vpnApi = {
 
   async openExternalUrl(url: string): Promise<void> {
     const trimmed = url.trim();
-    if (/[\r\n\0]/.test(trimmed)) {
+    if (
+      !trimmed ||
+      trimmed.length > 8192 ||
+      Array.from(trimmed).some((ch) => {
+        const code = ch.charCodeAt(0);
+        return code <= 0x1f || code === 0x7f;
+      })
+    ) {
       throw new Error("Invalid URL.");
     }
     let parsed: URL;
@@ -809,8 +840,8 @@ export const vpnApi = {
     } catch {
       throw new Error("Invalid URL.");
     }
-    if (parsed.protocol !== "https:" || !parsed.hostname) {
-      throw new Error("Only HTTPS URLs are permitted.");
+    if (parsed.protocol !== "https:" || !parsed.hostname || parsed.username || parsed.password) {
+      throw new Error("Only credential-free HTTPS URLs are permitted.");
     }
     if (isTauriRuntime()) {
       const { openUrl } = await import("@tauri-apps/plugin-opener");
@@ -836,31 +867,36 @@ export const vpnApi = {
     onSmsOtp?: (code: string) => void,
     onQuickConnect?: () => void,
     onUpdateProgress?: (progress: UpdateProgressEvent) => void,
-    onImportUri?: (uri: string) => void
+    onImportUri?: (uri: string) => void,
+    onUpdateError?: (message: string) => void
   ): Promise<() => void> {
     if (isTauriRuntime()) {
       const { listen } = await import("@tauri-apps/api/event");
-      const [unState, unLog, unStore, unSms, unQuick, unUpd, unImport] = await Promise.all([
-        listen<VpnStatusSnapshot>("vpn://state", (e) => onState(e.payload)),
-        listen<LogEntry>("vpn://log", (e) => onLog(e.payload)),
-        onStore
-          ? listen<PersistedStore>("vpn://store", (e) => onStore(e.payload))
-          : Promise.resolve(null),
-        onSmsOtp
-          ? listen<string>("vpn://sms-otp", (e) => onSmsOtp(e.payload))
-          : Promise.resolve(null),
-        onQuickConnect
-          ? listen<boolean>("vpn://quick-connect", () => onQuickConnect())
-          : Promise.resolve(null),
-        onUpdateProgress
-          ? listen<UpdateProgressEvent>("vpn://update-progress", (e) =>
-              onUpdateProgress(e.payload)
-            )
-          : Promise.resolve(null),
-        onImportUri
-          ? listen<string>("vpn://import-uri", (e) => onImportUri(e.payload))
-          : Promise.resolve(null),
-      ]);
+      const [unState, unLog, unStore, unSms, unQuick, unUpd, unImport, unUpdErr] =
+        await Promise.all([
+          listen<VpnStatusSnapshot>("vpn://state", (e) => onState(e.payload)),
+          listen<LogEntry>("vpn://log", (e) => onLog(e.payload)),
+          onStore
+            ? listen<PersistedStore>("vpn://store", (e) => onStore(e.payload))
+            : Promise.resolve(null),
+          onSmsOtp
+            ? listen<string>("vpn://sms-otp", (e) => onSmsOtp(e.payload))
+            : Promise.resolve(null),
+          onQuickConnect
+            ? listen<boolean>("vpn://quick-connect", () => onQuickConnect())
+            : Promise.resolve(null),
+          onUpdateProgress
+            ? listen<UpdateProgressEvent>("vpn://update-progress", (e) =>
+                onUpdateProgress(e.payload)
+              )
+            : Promise.resolve(null),
+          onImportUri
+            ? listen<string>("vpn://import-uri", (e) => onImportUri(e.payload))
+            : Promise.resolve(null),
+          onUpdateError
+            ? listen<string>("vpn://update-error", (e) => onUpdateError(e.payload))
+            : Promise.resolve(null),
+        ]);
       return () => {
         unState();
         unLog();
@@ -869,6 +905,7 @@ export const vpnApi = {
         unQuick?.();
         unUpd?.();
         unImport?.();
+        unUpdErr?.();
       };
     }
     previewStateListeners.add(onState);

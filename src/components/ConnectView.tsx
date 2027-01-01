@@ -136,6 +136,15 @@ export function ConnectView({
   const smsSubmitBtnRef = useRef<HTMLButtonElement>(null);
   const gwProbeGenRef = useRef<number>(0);
   const actionBusyRef = useRef<boolean>(false);
+  const ipCopyTimerRef = useRef<number | null>(null);
+  const totpCopyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (ipCopyTimerRef.current !== null) window.clearTimeout(ipCopyTimerRef.current);
+      if (totpCopyTimerRef.current !== null) window.clearTimeout(totpCopyTimerRef.current);
+    };
+  }, []);
 
   const runAction = async (fn: () => Promise<void>) => {
     if (actionBusyRef.current) return;
@@ -160,6 +169,7 @@ export function ConnectView({
   const isBusyOrConnected =
     status.state === "connected" ||
     status.state === "connecting" ||
+    status.state === "disconnecting" ||
     status.state === "waiting_for_sms" ||
     status.state === "verifying_sms" ||
     status.state === "waiting_for_gateway_selection" ||
@@ -257,19 +267,19 @@ export function ConnectView({
     }
     let active = true;
     let fetching = false;
-    let remainingSec = 0;
+    let expiresAtMs = 0;
     const fetchOnce = async () => {
       if (!active || fetching || document.visibilityState === "hidden") return;
       fetching = true;
       try {
         const snap = await vpnApi.getProfileTotpCode(activeStatusProfile.id);
         if (active) {
-          remainingSec = snap.secondsRemaining;
+          expiresAtMs = Date.now() + snap.secondsRemaining * 1000;
           setLiveTotp(snap);
         }
       } catch {
         if (active) {
-          remainingSec = 0;
+          expiresAtMs = 0;
           setLiveTotp(null);
         }
       } finally {
@@ -279,22 +289,25 @@ export function ConnectView({
     void fetchOnce();
     const id = window.setInterval(() => {
       if (document.visibilityState === "hidden") return;
-      if (remainingSec <= 1) {
+      const rem = Math.ceil((expiresAtMs - Date.now()) / 1000);
+      if (rem <= 0) {
         void fetchOnce();
         return;
       }
-      remainingSec -= 1;
-      const nextRem = remainingSec;
-      setLiveTotp((prev) => (prev ? { ...prev, secondsRemaining: nextRem } : prev));
+      setLiveTotp((prev) =>
+        prev && prev.secondsRemaining !== rem ? { ...prev, secondsRemaining: rem } : prev
+      );
     }, 1000);
-    const onVis = () => {
+    const onResume = () => {
       if (document.visibilityState === "visible") void fetchOnce();
     };
-    document.addEventListener("visibilitychange", onVis);
+    document.addEventListener("visibilitychange", onResume);
+    window.addEventListener("focus", onResume);
     return () => {
       active = false;
       window.clearInterval(id);
-      document.removeEventListener("visibilitychange", onVis);
+      document.removeEventListener("visibilitychange", onResume);
+      window.removeEventListener("focus", onResume);
     };
   }, [pauseTotpPolling, activeStatusProfile?.id, activeStatusProfile?.hasTotpSecret]);
 
@@ -368,7 +381,8 @@ export function ConnectView({
     if (status.state !== "waiting_for_sms" || !receivedSmsOtp?.code) return;
     setSmsCode(receivedSmsOtp.code);
     setSmsAutoFilled(true);
-    window.setTimeout(() => smsSubmitBtnRef.current?.focus(), 60);
+    const timer = window.setTimeout(() => smsSubmitBtnRef.current?.focus(), 60);
+    return () => window.clearTimeout(timer);
   }, [status.state, receivedSmsOtp]);
 
   const statusGlyphKind: "connected" | "warning" | "error" | "idle" =
@@ -504,7 +518,13 @@ export function ConnectView({
                       try {
                         await vpnApi.copySecretToClipboard(codeVal, 45);
                         setTotpCopied(true);
-                        window.setTimeout(() => setTotpCopied(false), 1600);
+                        if (totpCopyTimerRef.current !== null) {
+                          window.clearTimeout(totpCopyTimerRef.current);
+                        }
+                        totpCopyTimerRef.current = window.setTimeout(() => {
+                          totpCopyTimerRef.current = null;
+                          setTotpCopied(false);
+                        }, 1600);
                       } catch {
                         // ignore clipboard failure
                       }
@@ -532,7 +552,7 @@ export function ConnectView({
           </div>
 
           {status.state === "connected" && (
-            <div className="telemetry-inline" aria-label="Tunnel telemetry">
+            <div className="telemetry-inline" aria-label={dict.connect.tunnelTelemetryLabel}>
               <div className="telemetry-item">
                 <span className="telemetry-label">{dict.connect.assignedIp}</span>
                 <span className="telemetry-value telemetry-value-row">
@@ -547,7 +567,13 @@ export function ConnectView({
                         try {
                           await navigator.clipboard.writeText(status.assignedIp);
                           setIpCopied(true);
-                          window.setTimeout(() => setIpCopied(false), 1600);
+                          if (ipCopyTimerRef.current !== null) {
+                            window.clearTimeout(ipCopyTimerRef.current);
+                          }
+                          ipCopyTimerRef.current = window.setTimeout(() => {
+                            ipCopyTimerRef.current = null;
+                            setIpCopied(false);
+                          }, 1600);
                         } catch {
                           // ignore clipboard failure
                         }
@@ -603,10 +629,8 @@ export function ConnectView({
                 <button
                   type="button"
                   className="btn btn-sm btn-primary"
-                  onClick={() => {
-                    setActionError(null);
-                    void onRefreshSession().catch((err) => setActionError(String(err)));
-                  }}
+                  disabled={actionBusy}
+                  onClick={() => void runAction(() => onRefreshSession())}
                 >
                   <IconRefresh size={12} />
                   <span>{dict.connect.refreshSessionBtn}</span>
@@ -720,6 +744,16 @@ export function ConnectView({
               >
                 {dict.connect.samlOpenBrowserBtn}
               </button>
+              {(() => {
+                try {
+                  const u = new URL(status.pendingSamlUrl);
+                  return u.protocol === "https:" && u.host ? (
+                    <span className="setting-mono">{u.host}</span>
+                  ) : null;
+                } catch {
+                  return null;
+                }
+              })()}
             </div>
           )}
           <form
@@ -777,7 +811,7 @@ export function ConnectView({
             </p>
           ) : null}
           <form className="sms-form" onSubmit={handleSmsSubmit}>
-            <label htmlFor="sms-otp-input" className="setting-title" style={{ position: "absolute", width: 1, height: 1, overflow: "hidden" }}>
+            <label htmlFor="sms-otp-input" className="sr-only">
               {dict.connect.smsCodeLabel}
             </label>
             <input
@@ -1003,7 +1037,7 @@ export function ConnectView({
 
         {profiles.length > 3 && (
           <div className="field">
-            <label htmlFor="profile-search" style={{ position: "absolute", width: 1, height: 1, overflow: "hidden" }}>
+            <label htmlFor="profile-search" className="sr-only">
               {dict.common.searchPlaceholder}
             </label>
             <input

@@ -8,7 +8,7 @@ import { IconClose, IconDownload, IconEye, IconEyeOff } from "./Icons";
 interface BackupDialogProps {
   open: boolean;
   profiles: VpnProfile[];
-  isMobile?: boolean;
+  os?: string;
   biometricRequired: boolean;
   withBiometricGuard?: <T>(fn: () => Promise<T>) => Promise<T>;
   dict: Dictionary;
@@ -19,7 +19,7 @@ interface BackupDialogProps {
 export function BackupDialog({
   open,
   profiles,
-  isMobile = false,
+  os,
   biometricRequired,
   withBiometricGuard,
   dict,
@@ -126,7 +126,7 @@ export function BackupDialog({
         `gpclient-backup-${dateStamp}.gpclient`,
         encryptedJson,
         "application/octet-stream",
-        isMobile
+        os
       );
       if (opGenRef.current !== opGen) return;
       if (outcome !== "cancelled") {
@@ -233,11 +233,13 @@ export function BackupDialog({
               id="backup-tab-export"
               type="button"
               role="tab"
+              disabled={busy}
               tabIndex={mode === "export" ? 0 : -1}
               aria-selected={mode === "export"}
               aria-controls="backup-tabpanel"
               className={`segmented-btn ${mode === "export" ? "active" : ""}`}
               onClick={() => {
+                if (busy) return;
                 setMode("export");
                 setPassphrase("");
                 setShowPass(false);
@@ -245,6 +247,7 @@ export function BackupDialog({
                 setStatusMsg(null);
               }}
               onKeyDown={(e) => {
+                if (busy) return;
                 if (e.key === "ArrowRight" || e.key === "ArrowLeft" || e.key === "End") {
                   e.preventDefault();
                   setMode("import");
@@ -263,11 +266,13 @@ export function BackupDialog({
               id="backup-tab-import"
               type="button"
               role="tab"
+              disabled={busy}
               tabIndex={mode === "import" ? 0 : -1}
               aria-selected={mode === "import"}
               aria-controls="backup-tabpanel"
               className={`segmented-btn ${mode === "import" ? "active" : ""}`}
               onClick={() => {
+                if (busy) return;
                 setMode("import");
                 setPassphrase("");
                 setShowPass(false);
@@ -275,6 +280,7 @@ export function BackupDialog({
                 setStatusMsg(null);
               }}
               onKeyDown={(e) => {
+                if (busy) return;
                 if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "Home") {
                   e.preventDefault();
                   setMode("export");

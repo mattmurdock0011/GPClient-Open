@@ -46,7 +46,6 @@ class SamlAuthActivity : Activity() {
     private var expectedHost: String = ""
     private var expectedPort: Int = 443
     private var samlGen: Long = 0L
-    private var proxyOverrideApplied = false
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -249,33 +248,79 @@ class SamlAuthActivity : Activity() {
                 null
             }
             val scheme = parsedProxy?.scheme?.lowercase().orEmpty()
+            val rawHost = parsedProxy?.host?.trim().orEmpty()
             val hasUserInfo = !parsedProxy?.userInfo.isNullOrEmpty()
             if (parsedProxy == null
                 || (scheme != "http" && scheme != "https")
+                || rawHost.isEmpty()
                 || hasUserInfo
                 || !WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)
             ) {
                 finish()
                 return
             }
+            val port = if (parsedProxy.port > 0) {
+                parsedProxy.port
+            } else if (scheme == "https") {
+                443
+            } else {
+                8080
+            }
+            val hostFmt = if (rawHost.contains(':') && !rawHost.startsWith("[")) {
+                "[$rawHost]"
+            } else {
+                rawHost
+            }
+            val normalizedProxyRule = "$scheme://$hostFmt:$port"
             try {
                 val proxyCfg = ProxyConfig.Builder()
-                    .addProxyRule(rawProxyUrl)
+                    .addProxyRule(normalizedProxyRule)
+                    .addBypassRule("<local>")
+                    .addBypassRule("tauri.localhost")
                     .build()
+                VpnBridge.samlProxyOverrideApplied.set(true)
                 ProxyController.getInstance().setProxyOverride(
                     proxyCfg,
                     { r -> runOnUiThread(r) },
                     {
-                        proxyOverrideApplied = true
-                        startCookieCleanupAndLoad()
+                        if (isFinishing || isDestroyed) {
+                            if (VpnBridge.samlProxyOverrideApplied.getAndSet(false)) {
+                                try {
+                                    ProxyController.getInstance().clearProxyOverride({ r -> r.run() }, {})
+                                } catch (_: Throwable) {
+                                }
+                            }
+                        } else {
+                            startCookieCleanupAndLoad()
+                        }
                     }
                 )
             } catch (_: Throwable) {
+                if (VpnBridge.samlProxyOverrideApplied.getAndSet(false)) {
+                    try {
+                        ProxyController.getInstance().clearProxyOverride({ r -> r.run() }, {})
+                    } catch (_: Throwable) {
+                    }
+                }
                 finish()
                 return
             }
         } else {
-            startCookieCleanupAndLoad()
+            // Clear any stale process-wide ProxyController override left by an interrupted session.
+            if (VpnBridge.samlProxyOverrideApplied.getAndSet(false)
+                && WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)
+            ) {
+                try {
+                    ProxyController.getInstance().clearProxyOverride(
+                        { r -> runOnUiThread(r) },
+                        { startCookieCleanupAndLoad() }
+                    )
+                } catch (_: Throwable) {
+                    startCookieCleanupAndLoad()
+                }
+            } else {
+                startCookieCleanupAndLoad()
+            }
         }
     }
 
@@ -371,15 +416,16 @@ class SamlAuthActivity : Activity() {
             VpnBridge.notifySamlCancelled()
         }
         try {
-            // Only purge shared CookieManager / WebStorage when no newer SAML challenge (e.g.
-            // Portal -> Gateway handoff) is actively open, preventing mid-login session wipes.
-            if (isLatestChallenge) {
-                if (proxyOverrideApplied && WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+            // Only purge shared CookieManager / WebStorage / ProxyController when no newer SAML
+            // challenge is open AND this is not an Activity configuration-change recreation.
+            if (isLatestChallenge && !isChangingConfigurations) {
+                if (VpnBridge.samlProxyOverrideApplied.getAndSet(false)
+                    && WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)
+                ) {
                     try {
                         ProxyController.getInstance().clearProxyOverride({ r -> r.run() }, {})
                     } catch (_: Throwable) {
                     }
-                    proxyOverrideApplied = false
                 }
                 val cm = CookieManager.getInstance()
                 cm.removeAllCookies {

@@ -1622,55 +1622,110 @@ impl AndroidVpnBackend {
         let Ok(resolved_gw_addrs) = (gw_host_only.as_str(), udp_port).to_socket_addrs() else {
             return Ok(GpstExitReason::EspFallbackToTls);
         };
-        let resolved_addrs: Vec<std::net::SocketAddr> = resolved_gw_addrs.collect();
+        // Filter out non-routable / loopback / IPv4-mapped bypass addresses and prefer IPv4
+        // (consistent with Android TUN IPv4 setup).
+        let mut resolved_v4 = Vec::new();
+        let mut resolved_v6 = Vec::new();
+        for sa in resolved_gw_addrs {
+            if !is_routable_probe_ip(sa.ip()) {
+                continue;
+            }
+            if sa.is_ipv4() {
+                if !resolved_v4.contains(&sa) {
+                    resolved_v4.push(sa);
+                }
+            } else if !resolved_v6.contains(&sa) {
+                resolved_v6.push(sa);
+            }
+        }
+        let mut resolved_addrs = resolved_v4;
+        resolved_addrs.extend(resolved_v6);
         if resolved_addrs.is_empty() {
             return Ok(GpstExitReason::EspFallbackToTls);
         }
-        // Only honor XML `<gw-address>` if it matches an IP actually resolved for the authenticated
-        // TLS gateway host (prevents a compromised/malicious XML response redirecting ESP traffic).
-        let addr = esp
+
+        // Build candidate ESP peer list: honor XML `<gw-address>` if it matches a resolved IP
+        // OR sits in the same routable IPv4 /24 as a resolved gateway IP (handles GeoDNS / VIP
+        // split gateways while preventing arbitrary SSRF pivoting), then fall back to resolved IPs.
+        let mut candidates: Vec<std::net::SocketAddr> = Vec::new();
+        if let Some(claimed_ip) = esp
             .params()
             .gw_address
             .as_deref()
             .and_then(|raw| raw.trim().parse::<std::net::IpAddr>().ok())
-            .and_then(|claimed_ip| resolved_addrs.iter().copied().find(|sa| sa.ip() == claimed_ip))
-            .unwrap_or(resolved_addrs[0]);
-
-        let bind_addr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
-        let Ok(udp) = UdpSocket::bind(bind_addr) else {
-            return Ok(GpstExitReason::EspFallbackToTls);
-        };
-        if udp.connect(addr).is_err() {
-            return Ok(GpstExitReason::EspFallbackToTls);
+            .filter(|ip| is_routable_probe_ip(*ip))
+        {
+            let exact_match = resolved_addrs.iter().any(|sa| sa.ip() == claimed_ip);
+            let same_v4_slash24 = match claimed_ip {
+                std::net::IpAddr::V4(c4) => resolved_addrs.iter().any(|sa| match sa.ip() {
+                    std::net::IpAddr::V4(r4) => c4.octets()[0..3] == r4.octets()[0..3],
+                    _ => false,
+                }),
+                _ => false,
+            };
+            if exact_match || same_v4_slash24 {
+                candidates.push(std::net::SocketAddr::new(claimed_ip, udp_port));
+            }
         }
-        let _ = udp.set_read_timeout(Some(Duration::from_millis(150)));
-        let _ = udp.set_write_timeout(Some(Duration::from_secs(5)));
+        for sa in resolved_addrs {
+            if !candidates.contains(&sa) && candidates.len() < 3 {
+                candidates.push(sa);
+            }
+        }
 
-        // Send initial ESP probe and verify gateway replies within 2.5s (otherwise fall back to TLS)
         let probe_pkt = match esp.build_keepalive_packet() {
             Ok(p) => p,
             Err(_) => return Ok(GpstExitReason::EspFallbackToTls),
         };
-        if udp.send(&probe_pkt).is_err() {
-            return Ok(GpstExitReason::EspFallbackToTls);
-        }
-
         let mut udp_buf = vec![0u8; 4096];
-        let probe_deadline = Instant::now() + Duration::from_millis(2500);
-        let mut esp_verified = false;
-        while Instant::now() < probe_deadline && !stop_flag.load(Ordering::SeqCst) {
-            if let Ok(n) = udp.recv(&mut udp_buf)
-                && esp.decrypt_packet(&udp_buf[..n]).is_ok() {
-                    esp_verified = true;
-                    break;
+        let total_probe_deadline = Instant::now() + Duration::from_millis(2500);
+        let mut verified_udp: Option<UdpSocket> = None;
+
+        for (idx, addr) in candidates.iter().enumerate() {
+            if stop_flag.load(Ordering::SeqCst) || Instant::now() >= total_probe_deadline {
+                break;
+            }
+            let bind_addr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+            let Ok(cand_udp) = UdpSocket::bind(bind_addr) else {
+                continue;
+            };
+            if cand_udp.connect(*addr).is_err() {
+                continue;
+            }
+            let _ = cand_udp.set_read_timeout(Some(Duration::from_millis(25)));
+            let _ = cand_udp.set_write_timeout(Some(Duration::from_secs(5)));
+            if cand_udp.send(&probe_pkt).is_err() {
+                continue;
+            }
+            let remaining_cands = (candidates.len() - idx) as u32;
+            let slice_ms = (total_probe_deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64)
+                / (remaining_cands as u64).max(1);
+            let cand_deadline = Instant::now() + Duration::from_millis(slice_ms.clamp(400, 2500));
+            while Instant::now() < cand_deadline && !stop_flag.load(Ordering::SeqCst) {
+                match cand_udp.recv(&mut udp_buf) {
+                    Ok(n) if n > 0 && esp.decrypt_packet(&udp_buf[..n]).is_ok() => {
+                        verified_udp = Some(cand_udp);
+                        break;
+                    }
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut
+                            || e.kind() == std::io::ErrorKind::Interrupted => {}
+                    _ => {}
                 }
+            }
+            if verified_udp.is_some() {
+                break;
+            }
         }
         if stop_flag.load(Ordering::SeqCst) {
             return Ok(GpstExitReason::Stopped);
         }
-        if !esp_verified {
+        let Some(udp) = verified_udp else {
             return Ok(GpstExitReason::EspFallbackToTls);
-        }
+        };
 
         let snap = {
             let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
@@ -1748,7 +1803,8 @@ impl AndroidVpnBackend {
                 Ok(_) => {}
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut => {}
+                        || e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => {
                     if stop_flag.load(Ordering::SeqCst) {
                         return Ok(GpstExitReason::Stopped);
@@ -1891,6 +1947,7 @@ impl AndroidVpnBackend {
         let mut hdr = [0u8; 16];
         let mut pkt_buf = vec![0u8; 65536];
         let mut last_dpd = Instant::now();
+        let mut last_inbound = Instant::now();
         let mut last_stats = Instant::now();
         let mut prev_rx = *total_rx;
         let mut prev_tx = *total_tx;
@@ -1929,12 +1986,15 @@ impl AndroidVpnBackend {
                 }
             }
 
-            // 2) Send periodic GPST DPD keepalive every 20s
+            // 2) Send periodic GPST DPD keepalive every 20s and detect dead peer after 65s
             if last_dpd.elapsed() >= Duration::from_secs(20) {
                 tls.write_all(&GPST_DPD_PKT)
+                    .and_then(|_| tls.flush())
                     .map_err(|e| format!("GPST keepalive error: {e}"))?;
-                let _ = tls.flush();
                 last_dpd = Instant::now();
+            }
+            if last_inbound.elapsed() >= Duration::from_secs(65) {
+                return Err("GPST gateway stopped responding (DPD timeout).".to_string());
             }
 
             // 3) Read inbound GPST frame from TLS -> Android TUN fd
@@ -1951,11 +2011,11 @@ impl AndroidVpnBackend {
                     if hdr[0..4] != GPST_MAGIC {
                         return Err("GPST packet synchronization lost.".to_string());
                     }
+                    last_inbound = Instant::now();
                     let ethertype = u16::from_be_bytes([hdr[4], hdr[5]]);
                     let payload_len = u16::from_be_bytes([hdr[6], hdr[7]]) as usize;
                     if ethertype == 0 && payload_len == 0 {
-                        let _ = tls.write_all(&GPST_DPD_PKT);
-                        let _ = tls.flush();
+                        let _ = tls.write_all(&GPST_DPD_PKT).and_then(|_| tls.flush());
                     } else if payload_len > 0 {
                         read_exact_interruptible(&mut tls, &mut pkt_buf[..payload_len], &stop_flag)
                             .map_err(|e| format!("GPST payload read error: {e}"))?;
@@ -1969,7 +2029,8 @@ impl AndroidVpnBackend {
                 Ok(_) => {}
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut => {}
+                        || e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => {
                     if stop_flag.load(Ordering::SeqCst) {
                         return Ok(GpstExitReason::Stopped);
@@ -2044,7 +2105,7 @@ impl AndroidVpnBackend {
         let origin = format!("https://{host_port}");
         self.emit_log("INFO", format!("[GPClient Open] Connecting to Cisco AnyConnect: {host_port}"));
 
-        let init_resp = Zeroizing::new(match client
+        let init_http = match client
             .post(&origin)
             .header("X-Transcend-Version", "1")
             .header("X-Aggregate-Auth", "1")
@@ -2052,7 +2113,7 @@ impl AndroidVpnBackend {
             .body(cstp_proto::build_init_xml(&profile.auth_group))
             .send()
         {
-            Ok(r) => gp_auth::read_response_text_limited(r, 2 * 1024 * 1024),
+            Ok(r) => r,
             Err(e) => {
                 self.fail_with(gp_auth::format_reqwest_error(
                     "Could not reach AnyConnect server",
@@ -2061,7 +2122,9 @@ impl AndroidVpnBackend {
                 ));
                 return;
             }
-        });
+        };
+        let mut current_auth_url = init_http.url().to_string();
+        let init_resp = Zeroizing::new(gp_auth::read_response_text_limited(init_http, 2 * 1024 * 1024));
 
         let mut step = cstp_proto::parse_cstp_auth_xml(&init_resp);
         let mut session_token = None;
@@ -2081,14 +2144,15 @@ impl AndroidVpnBackend {
                     prompt,
                     group_name,
                     is_challenge,
-                    ..
+                    secondary_field,
                 } => {
                     let group = if !profile.auth_group.trim().is_empty() {
                         profile.auth_group.clone()
                     } else {
                         group_name.unwrap_or_default()
                     };
-                    let otp_opt = if is_challenge {
+                    let needs_otp = is_challenge || secondary_field.is_some();
+                    let otp_opt = if needs_otp {
                         let Some(code) = self.wait_for_sms(&prompt) else {
                             self.fail_with("Connection cancelled.".to_string());
                             return;
@@ -2097,13 +2161,16 @@ impl AndroidVpnBackend {
                     } else {
                         None
                     };
-                    let post_url = match gp_auth::resolve_same_origin_https_action(&origin, &action_path) {
-                        Ok(u) => u,
-                        Err(e) => {
-                            self.fail_with(e);
-                            return;
-                        }
-                    };
+                    let post_url =
+                        match gp_auth::resolve_same_origin_https_action(&current_auth_url, &action_path) {
+                            Ok(u) => u,
+                            Err(e) => {
+                                self.fail_with(e);
+                                return;
+                            }
+                        };
+                    // For single-step dual-auth (`secondary_field.is_some() && !is_challenge`),
+                    // keep the primary password in `<password>` and send the OTP in `<secondary_password>` / `<answer>`.
                     let secret = if is_challenge {
                         otp_opt.as_deref().map(|s| s.as_str()).unwrap_or("")
                     } else {
@@ -2116,7 +2183,7 @@ impl AndroidVpnBackend {
                         secret,
                         otp_opt.as_deref().map(|s| s.as_str()),
                     ));
-                    let next_body = Zeroizing::new(match client
+                    let next_http = match client
                         .post(&post_url)
                         .header("X-Transcend-Version", "1")
                         .header("X-Aggregate-Auth", "1")
@@ -2124,7 +2191,7 @@ impl AndroidVpnBackend {
                         .body((*reply_xml).clone())
                         .send()
                     {
-                        Ok(r) => gp_auth::read_response_text_limited(r, 2 * 1024 * 1024),
+                        Ok(r) => r,
                         Err(e) => {
                             self.fail_with(gp_auth::format_reqwest_error(
                                 "AnyConnect authentication request failed",
@@ -2133,7 +2200,12 @@ impl AndroidVpnBackend {
                             ));
                             return;
                         }
-                    });
+                    };
+                    current_auth_url = next_http.url().to_string();
+                    let next_body = Zeroizing::new(gp_auth::read_response_text_limited(
+                        next_http,
+                        2 * 1024 * 1024,
+                    ));
                     step = cstp_proto::parse_cstp_auth_xml(&next_body);
                 }
             }
@@ -2290,12 +2362,14 @@ X-CSTP-Address-Type: IPv4\r\n\r\n",
         let mut hdr = [0u8; 8];
         let mut pkt_buf = vec![0u8; 65536];
         let mut last_dpd = Instant::now();
+        let mut last_inbound = Instant::now();
         let mut last_stats = Instant::now();
         let mut total_rx: u64 = 0;
         let mut total_tx: u64 = 0;
         let mut prev_rx: u64 = 0;
         let mut prev_tx: u64 = 0;
         let mut err_msg: Option<String> = None;
+        ROAM_REQUESTED.store(false, Ordering::SeqCst);
         let latency_atomic = spawn_android_latency_probe(
             host_only.to_string(),
             !settings.proxy_url.trim().is_empty(),
@@ -2303,6 +2377,10 @@ X-CSTP-Address-Type: IPv4\r\n\r\n",
         );
 
         while !stop_flag.load(Ordering::SeqCst) {
+            if ROAM_REQUESTED.swap(false, Ordering::SeqCst) {
+                err_msg = Some("Network interface changed; please reconnect AnyConnect tunnel.".to_string());
+                break;
+            }
             let mut burst = 0usize;
             while burst < 48 && !stop_flag.load(Ordering::SeqCst) {
                 let n = unsafe {
@@ -2328,9 +2406,18 @@ X-CSTP-Address-Type: IPv4\r\n\r\n",
             }
 
             if last_dpd.elapsed() >= Duration::from_secs(20) {
-                let _ = tls.write_all(&cstp_proto::encode_cstp_frame(CSTP_PKT_DPD_REQ, &[]));
-                let _ = tls.flush();
+                if let Err(e) = tls
+                    .write_all(&cstp_proto::encode_cstp_frame(CSTP_PKT_DPD_REQ, &[]))
+                    .and_then(|_| tls.flush())
+                {
+                    err_msg = Some(format!("CSTP keepalive error: {e}"));
+                    break;
+                }
                 last_dpd = Instant::now();
+            }
+            if last_inbound.elapsed() >= Duration::from_secs(65) {
+                err_msg = Some("AnyConnect gateway stopped responding (DPD timeout).".to_string());
+                break;
             }
 
             match tls.read(&mut hdr[..1]) {
@@ -2351,6 +2438,7 @@ X-CSTP-Address-Type: IPv4\r\n\r\n",
                         err_msg = Some("CSTP frame synchronization lost.".to_string());
                         break;
                     }
+                    last_inbound = Instant::now();
                     let plen = u16::from_be_bytes([hdr[4], hdr[5]]) as usize;
                     let ptype = hdr[6];
                     if plen > 0
@@ -2378,7 +2466,8 @@ X-CSTP-Address-Type: IPv4\r\n\r\n",
                 Ok(_) => {}
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut => {}
+                        || e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => {
                     if !stop_flag.load(Ordering::SeqCst) {
                         err_msg = Some(format!("CSTP read error: {e}"));
@@ -2826,12 +2915,14 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
 
         let mut tun_buf = vec![0u8; 4096];
         let mut last_echo = Instant::now();
+        let mut last_inbound = Instant::now();
         let mut last_stats = Instant::now();
         let mut total_rx: u64 = 0;
         let mut total_tx: u64 = 0;
         let mut prev_rx: u64 = 0;
         let mut prev_tx: u64 = 0;
         let mut err_msg: Option<String> = None;
+        ROAM_REQUESTED.store(false, Ordering::SeqCst);
         let latency_atomic = spawn_android_latency_probe(
             host_only.to_string(),
             !settings.proxy_url.trim().is_empty(),
@@ -2839,6 +2930,10 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
         );
 
         while !stop_flag.load(Ordering::SeqCst) {
+            if ROAM_REQUESTED.swap(false, Ordering::SeqCst) {
+                err_msg = Some("Network interface changed; please reconnect Fortinet tunnel.".to_string());
+                break;
+            }
             let mut burst = 0usize;
             while burst < 48 && !stop_flag.load(Ordering::SeqCst) {
                 let n = unsafe {
@@ -2866,9 +2961,18 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
             if last_echo.elapsed() >= Duration::from_secs(20) {
                 lcp_id = lcp_id.wrapping_add(1);
                 let echo = fortinet_proto::build_ppp_ctrl_packet(LCP_ECHO_REQ, lcp_id, &[0, 0, 0, 0]);
-                let _ = tls.write_all(&fortinet_proto::encode_forti_ppp_frame(PPP_PROTO_LCP, &echo));
-                let _ = tls.flush();
+                if let Err(e) = tls
+                    .write_all(&fortinet_proto::encode_forti_ppp_frame(PPP_PROTO_LCP, &echo))
+                    .and_then(|_| tls.flush())
+                {
+                    err_msg = Some(format!("Fortinet keepalive error: {e}"));
+                    break;
+                }
                 last_echo = Instant::now();
+            }
+            if last_inbound.elapsed() >= Duration::from_secs(65) {
+                err_msg = Some("FortiGate gateway stopped responding (LCP echo timeout).".to_string());
+                break;
             }
 
             match tls.read(&mut hdr[..1]) {
@@ -2895,6 +2999,7 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
                         }
                         break;
                     }
+                    last_inbound = Instant::now();
                     let proto = u16::from_be_bytes([frame_buf[0], frame_buf[1]]);
                     let payload = &frame_buf[2..ppp_len];
                     if proto == PPP_PROTO_IPV4 && !payload.is_empty() {
@@ -2905,6 +3010,12 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
                         && let Some((code, id, body)) = parse_ppp_ctrl_fields(payload)
                     {
                         match code {
+                            LCP_CONF_REQ => {
+                                let ack = fortinet_proto::build_ppp_ctrl_packet(LCP_CONF_ACK, id, body);
+                                let _ = tls
+                                    .write_all(&fortinet_proto::encode_forti_ppp_frame(PPP_PROTO_LCP, &ack))
+                                    .and_then(|_| tls.flush());
+                            }
                             LCP_ECHO_REQ => {
                                 let rep = fortinet_proto::build_ppp_ctrl_packet(
                                     LCP_ECHO_REPLY,
@@ -2941,7 +3052,8 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
                 Ok(_) => {}
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut => {}
+                        || e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => {
                     if !stop_flag.load(Ordering::SeqCst) {
                         err_msg = Some(format!("Fortinet read error: {e}"));
@@ -3069,6 +3181,7 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
         };
 
         let status_code = resp.status().as_u16();
+        let resp_url = resp.url().to_string();
         let mut cookies: Vec<String> = resp
             .headers()
             .get_all(reqwest::header::SET_COOKIE)
@@ -3086,7 +3199,7 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
                 hidden_fields,
             } => {
                 let code = match self.wait_for_sms(&prompt) {
-                    Some(c) => c,
+                    Some(c) => Zeroizing::new(c),
                     None => {
                         for c in &mut cookies {
                             c.zeroize();
@@ -3095,7 +3208,7 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
                         return;
                     }
                 };
-                let action_url = match gp_auth::resolve_same_origin_https_action(&origin, &form_action) {
+                let action_url = match gp_auth::resolve_same_origin_https_action(&resp_url, &form_action) {
                     Ok(u) => u,
                     Err(e) => {
                         for c in &mut cookies {
@@ -3106,7 +3219,7 @@ User-Agent: Mozilla/5.0 (compatible; GPClient-Open)\r\n\r\n",
                     }
                 };
                 let mut chal_form = hidden_fields;
-                chal_form.push((code_field, code));
+                chal_form.push((code_field, (*code).clone()));
                 let cookie_hdr = Zeroizing::new(
                     cookies
                         .iter()
@@ -3392,12 +3505,14 @@ Cookie: {}\r\n\r\n",
 
         let mut tun_buf = vec![0u8; 4096];
         let mut last_ka = Instant::now();
+        let mut last_inbound = Instant::now();
         let mut last_stats = Instant::now();
         let mut total_rx: u64 = 0;
         let mut total_tx: u64 = 0;
         let mut prev_rx: u64 = 0;
         let mut prev_tx: u64 = 0;
         let mut err_msg: Option<String> = None;
+        ROAM_REQUESTED.store(false, Ordering::SeqCst);
         let latency_atomic = spawn_android_latency_probe(
             host_only.to_string(),
             !settings.proxy_url.trim().is_empty(),
@@ -3405,6 +3520,10 @@ Cookie: {}\r\n\r\n",
         );
 
         while !stop_flag.load(Ordering::SeqCst) {
+            if ROAM_REQUESTED.swap(false, Ordering::SeqCst) {
+                err_msg = Some("Network interface changed; please reconnect Pulse tunnel.".to_string());
+                break;
+            }
             let mut burst = 0usize;
             while burst < 48 && !stop_flag.load(Ordering::SeqCst) {
                 let n = unsafe {
@@ -3438,8 +3557,15 @@ Cookie: {}\r\n\r\n",
             if last_ka.elapsed() >= Duration::from_secs(20) {
                 let ka = pulse_proto::encode_ift_frame(IFT_VENDOR_JUNIPER, IFT_TYPE_KEEPALIVE, seq_id, &[]);
                 seq_id = seq_id.wrapping_add(1);
-                let _ = tls.write_all(&ka).and_then(|_| tls.flush());
+                if let Err(e) = tls.write_all(&ka).and_then(|_| tls.flush()) {
+                    err_msg = Some(format!("Pulse keepalive error: {e}"));
+                    break;
+                }
                 last_ka = Instant::now();
+            }
+            if last_inbound.elapsed() >= Duration::from_secs(65) {
+                err_msg = Some("Pulse gateway stopped responding (IF-T timeout).".to_string());
+                break;
             }
 
             match tls.read(&mut ift_hdr[..1]) {
@@ -3460,6 +3586,7 @@ Cookie: {}\r\n\r\n",
                         err_msg = Some("Pulse IF-T framing desynced.".to_string());
                         break;
                     };
+                    last_inbound = Instant::now();
                     if plen > 0 {
                         if let Err(e) = read_exact_interruptible(&mut tls, &mut ift_buf[..plen], &stop_flag) {
                             if !stop_flag.load(Ordering::SeqCst) {
@@ -3478,7 +3605,8 @@ Cookie: {}\r\n\r\n",
                 Ok(_) => {}
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut => {}
+                        || e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => {
                     if !stop_flag.load(Ordering::SeqCst) {
                         err_msg = Some(format!("Pulse read error: {e}"));
@@ -3602,6 +3730,7 @@ Cookie: {}\r\n\r\n",
             }
         };
         let status_code = resp.status().as_u16();
+        let resp_url = resp.url().to_string();
         let mut cookies: Vec<String> = resp
             .headers()
             .get_all(reqwest::header::SET_COOKIE)
@@ -3618,14 +3747,14 @@ Cookie: {}\r\n\r\n",
                 code_field,
                 hidden_fields,
             } => {
-                let Some(code) = self.wait_for_sms(&prompt) else {
+                let Some(code) = self.wait_for_sms(&prompt).map(Zeroizing::new) else {
                     for c in &mut cookies {
                         c.zeroize();
                     }
                     self.fail_with("2FA verification cancelled.".to_string());
                     return;
                 };
-                let action_url = match gp_auth::resolve_same_origin_https_action(&origin, &form_action) {
+                let action_url = match gp_auth::resolve_same_origin_https_action(&resp_url, &form_action) {
                     Ok(u) => u,
                     Err(e) => {
                         for c in &mut cookies {
@@ -3636,7 +3765,7 @@ Cookie: {}\r\n\r\n",
                     }
                 };
                 let mut chal_form = hidden_fields;
-                chal_form.push((code_field, code));
+                chal_form.push((code_field, (*code).clone()));
                 let cookie_hdr = Zeroizing::new(
                     cookies
                         .iter()
@@ -3895,12 +4024,14 @@ Cookie: {}\r\n\r\n",
 
         let mut tun_buf = vec![0u8; 4096];
         let mut last_ka = Instant::now();
+        let mut last_inbound = Instant::now();
         let mut last_stats = Instant::now();
         let mut total_rx: u64 = 0;
         let mut total_tx: u64 = 0;
         let mut prev_rx: u64 = 0;
         let mut prev_tx: u64 = 0;
         let mut err_msg: Option<String> = None;
+        ROAM_REQUESTED.store(false, Ordering::SeqCst);
         let latency_atomic = spawn_android_latency_probe(
             host_only.to_string(),
             !settings.proxy_url.trim().is_empty(),
@@ -3908,6 +4039,10 @@ Cookie: {}\r\n\r\n",
         );
 
         while !stop_flag.load(Ordering::SeqCst) {
+            if ROAM_REQUESTED.swap(false, Ordering::SeqCst) {
+                err_msg = Some("Network interface changed; please reconnect Juniper NC tunnel.".to_string());
+                break;
+            }
             let mut burst = 0usize;
             while burst < 48 && !stop_flag.load(Ordering::SeqCst) {
                 let n = unsafe {
@@ -3933,10 +4068,18 @@ Cookie: {}\r\n\r\n",
             }
 
             if last_ka.elapsed() >= Duration::from_secs(20) {
-                let _ = tls
+                if let Err(e) = tls
                     .write_all(&nc_proto::encode_oncp_keepalive())
-                    .and_then(|_| tls.flush());
+                    .and_then(|_| tls.flush())
+                {
+                    err_msg = Some(format!("Juniper oNCP keepalive error: {e}"));
+                    break;
+                }
                 last_ka = Instant::now();
+            }
+            if last_inbound.elapsed() >= Duration::from_secs(65) {
+                err_msg = Some("Juniper NC gateway stopped responding (oNCP timeout).".to_string());
+                break;
             }
 
             match tls.read(&mut len_hdr[..1]) {
@@ -3953,6 +4096,7 @@ Cookie: {}\r\n\r\n",
                         }
                         break;
                     }
+                    last_inbound = Instant::now();
                     let rec_len = u16::from_le_bytes(len_hdr) as usize;
                     if rec_len == 0 {
                         continue;
@@ -3972,7 +4116,8 @@ Cookie: {}\r\n\r\n",
                 Ok(_) => {}
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut => {}
+                        || e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => {
                     if !stop_flag.load(Ordering::SeqCst) {
                         err_msg = Some(format!("Juniper oNCP read error: {e}"));
@@ -4112,6 +4257,7 @@ Cookie: {}\r\n\r\n",
             }
         };
         let status_code = resp.status().as_u16();
+        let resp_url = resp.url().to_string();
         let location = resp
             .headers()
             .get(reqwest::header::LOCATION)
@@ -4139,7 +4285,7 @@ Cookie: {}\r\n\r\n",
                 code_field,
                 hidden_fields,
             } => {
-                let Some(code) = self.wait_for_sms(&prompt) else {
+                let Some(code) = self.wait_for_sms(&prompt).map(Zeroizing::new) else {
                     for c in &mut cookies {
                         c.zeroize();
                     }
@@ -4152,7 +4298,7 @@ Cookie: {}\r\n\r\n",
                 for c in &mut cookies {
                     c.zeroize();
                 }
-                let action_url = match gp_auth::resolve_same_origin_https_action(&origin, &form_action) {
+                let action_url = match gp_auth::resolve_same_origin_https_action(&resp_url, &form_action) {
                     Ok(u) => u,
                     Err(e) => {
                         self.fail_with(e);
@@ -4160,7 +4306,7 @@ Cookie: {}\r\n\r\n",
                     }
                 };
                 let mut chal_form = hidden_fields;
-                chal_form.push((code_field, code));
+                chal_form.push((code_field, (*code).clone()));
                 let mut req2 = client.post(&action_url).form(&chal_form);
                 if let Some(ref s) = cur_sess {
                     let hdr2 = Zeroizing::new(format!("MRHSession={}", s.as_str()));
@@ -4486,12 +4632,14 @@ Cookie: {}\r\n\r\n",
 
         let mut tun_buf = vec![0u8; 4096];
         let mut last_echo = Instant::now();
+        let mut last_inbound = Instant::now();
         let mut last_stats = Instant::now();
         let mut total_rx: u64 = 0;
         let mut total_tx: u64 = 0;
         let mut prev_rx: u64 = 0;
         let mut prev_tx: u64 = 0;
         let mut err_msg: Option<String> = None;
+        ROAM_REQUESTED.store(false, Ordering::SeqCst);
         let latency_atomic = spawn_android_latency_probe(
             host_only.to_string(),
             !settings.proxy_url.trim().is_empty(),
@@ -4499,6 +4647,10 @@ Cookie: {}\r\n\r\n",
         );
 
         while !stop_flag.load(Ordering::SeqCst) {
+            if ROAM_REQUESTED.swap(false, Ordering::SeqCst) {
+                err_msg = Some("Network interface changed; please reconnect F5 BIG-IP tunnel.".to_string());
+                break;
+            }
             let mut burst = 0usize;
             while burst < 48 && !stop_flag.load(Ordering::SeqCst) {
                 let n = unsafe {
@@ -4526,10 +4678,18 @@ Cookie: {}\r\n\r\n",
             if last_echo.elapsed() >= Duration::from_secs(20) {
                 lcp_id = lcp_id.wrapping_add(1);
                 let echo = fortinet_proto::build_ppp_ctrl_packet(LCP_ECHO_REQ, lcp_id, &[0, 0, 0, 0]);
-                let _ = tls
+                if let Err(e) = tls
                     .write_all(&f5_proto::encode_f5_ppp_frame(PPP_PROTO_LCP, &echo))
-                    .and_then(|_| tls.flush());
+                    .and_then(|_| tls.flush())
+                {
+                    err_msg = Some(format!("F5 keepalive error: {e}"));
+                    break;
+                }
                 last_echo = Instant::now();
+            }
+            if last_inbound.elapsed() >= Duration::from_secs(65) {
+                err_msg = Some("F5 BIG-IP gateway stopped responding (LCP echo timeout).".to_string());
+                break;
             }
 
             match tls.read(&mut len_hdr[..1]) {
@@ -4546,6 +4706,7 @@ Cookie: {}\r\n\r\n",
                         }
                         break;
                     }
+                    last_inbound = Instant::now();
                     let flen = u16::from_be_bytes(len_hdr) as usize;
                     if flen == 0 {
                         continue;
@@ -4565,6 +4726,12 @@ Cookie: {}\r\n\r\n",
                             && let Some((code, id, body)) = parse_ppp_ctrl_fields(payload)
                         {
                             match code {
+                                LCP_CONF_REQ => {
+                                    let ack = fortinet_proto::build_ppp_ctrl_packet(LCP_CONF_ACK, id, body);
+                                    let _ = tls
+                                        .write_all(&f5_proto::encode_f5_ppp_frame(PPP_PROTO_LCP, &ack))
+                                        .and_then(|_| tls.flush());
+                                }
                                 LCP_ECHO_REQ => {
                                     let rep = fortinet_proto::build_ppp_ctrl_packet(
                                         LCP_ECHO_REPLY,
@@ -4602,7 +4769,8 @@ Cookie: {}\r\n\r\n",
                 Ok(_) => {}
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut => {}
+                        || e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => {
                     if !stop_flag.load(Ordering::SeqCst) {
                         err_msg = Some(format!("F5 PPP read error: {e}"));
@@ -4721,6 +4889,7 @@ Cookie: {}\r\n\r\n",
             }
         };
         let status_code = resp.status().as_u16();
+        let resp_url = resp.url().to_string();
         let mut cookies: Vec<String> = resp
             .headers()
             .get_all(reqwest::header::SET_COOKIE)
@@ -4737,14 +4906,14 @@ Cookie: {}\r\n\r\n",
                 code_field,
                 hidden_fields,
             } => {
-                let Some(code) = self.wait_for_sms(&prompt) else {
+                let Some(code) = self.wait_for_sms(&prompt).map(Zeroizing::new) else {
                     for c in &mut cookies {
                         c.zeroize();
                     }
                     self.fail_with("2FA verification cancelled.".to_string());
                     return;
                 };
-                let action_url = match gp_auth::resolve_same_origin_https_action(&origin, &form_action) {
+                let action_url = match gp_auth::resolve_same_origin_https_action(&resp_url, &form_action) {
                     Ok(u) => u,
                     Err(e) => {
                         for c in &mut cookies {
@@ -4755,7 +4924,7 @@ Cookie: {}\r\n\r\n",
                     }
                 };
                 let mut chal_form = hidden_fields;
-                chal_form.push((code_field, code));
+                chal_form.push((code_field, (*code).clone()));
                 let cookie_hdr = Zeroizing::new(
                     cookies
                         .iter()
@@ -4992,12 +5161,14 @@ Cookie: {}\r\n\r\n",
         let mut arr_hdr = [0u8; 4];
         let mut pkt_buf = vec![0u8; 65536];
         let mut last_ka = Instant::now();
+        let mut last_inbound = Instant::now();
         let mut last_stats = Instant::now();
         let mut total_rx: u64 = 0;
         let mut total_tx: u64 = 0;
         let mut prev_rx: u64 = 0;
         let mut prev_tx: u64 = 0;
         let mut err_msg: Option<String> = None;
+        ROAM_REQUESTED.store(false, Ordering::SeqCst);
         let latency_atomic = spawn_android_latency_probe(
             host_only.to_string(),
             !settings.proxy_url.trim().is_empty(),
@@ -5005,6 +5176,10 @@ Cookie: {}\r\n\r\n",
         );
 
         while !stop_flag.load(Ordering::SeqCst) {
+            if ROAM_REQUESTED.swap(false, Ordering::SeqCst) {
+                err_msg = Some("Network interface changed; please reconnect Array VPN tunnel.".to_string());
+                break;
+            }
             let mut burst = 0usize;
             while burst < 48 && !stop_flag.load(Ordering::SeqCst) {
                 let n = unsafe {
@@ -5031,8 +5206,15 @@ Cookie: {}\r\n\r\n",
 
             if last_ka.elapsed() >= Duration::from_secs(20) {
                 let ka = array_proto::encode_array_frame(ARRAY_FLAG_KEEPALIVE, &[]);
-                let _ = tls.write_all(&ka).and_then(|_| tls.flush());
+                if let Err(e) = tls.write_all(&ka).and_then(|_| tls.flush()) {
+                    err_msg = Some(format!("Array keepalive error: {e}"));
+                    break;
+                }
                 last_ka = Instant::now();
+            }
+            if last_inbound.elapsed() >= Duration::from_secs(65) {
+                err_msg = Some("Array VPN gateway stopped responding (tunnel timeout).".to_string());
+                break;
             }
 
             match tls.read(&mut arr_hdr[..1]) {
@@ -5053,6 +5235,7 @@ Cookie: {}\r\n\r\n",
                         err_msg = Some("Array VPN framing desynced.".to_string());
                         break;
                     };
+                    last_inbound = Instant::now();
                     if plen > 0
                         && let Err(e) = read_exact_interruptible(&mut tls, &mut pkt_buf[..plen], &stop_flag) {
                             if !stop_flag.load(Ordering::SeqCst) {
@@ -5074,7 +5257,8 @@ Cookie: {}\r\n\r\n",
                 Ok(_) => {}
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut => {}
+                        || e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => {
                     if !stop_flag.load(Ordering::SeqCst) {
                         err_msg = Some(format!("Array tunnel read error: {e}"));
@@ -5363,7 +5547,8 @@ fn read_exact_with_deadline<R: Read>(
             }
             Err(e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
+                    || e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::Interrupted =>
             {
                 continue;
             }
@@ -5389,10 +5574,14 @@ fn is_routable_probe_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => gp_auth::is_usable_tunnel_ipv4(v4) && !v4.is_link_local(),
         std::net::IpAddr::V6(v6) => {
-            !v6.is_unspecified()
-                && !v6.is_loopback()
-                && !v6.is_multicast()
-                && (v6.segments()[0] & 0xffc0) != 0xfe80
+            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                gp_auth::is_usable_tunnel_ipv4(v4) && !v4.is_link_local()
+            } else {
+                !v6.is_unspecified()
+                    && !v6.is_loopback()
+                    && !v6.is_multicast()
+                    && (v6.segments()[0] & 0xffc0) != 0xfe80
+            }
         }
     }
 }
@@ -5414,35 +5603,64 @@ fn pick_fastest_gateway(
         return candidates[0].clone();
     }
     let overall_deadline = Instant::now() + Duration::from_secs(4);
-    let mut best = candidates[0];
-    let mut best_rtt = Duration::from_secs(10);
-    for gw in candidates {
-        if stop_flag.load(Ordering::SeqCst) || Instant::now() >= overall_deadline {
-            break;
-        }
-        if let Some((host, port)) = crate::models::parse_host_port(&gw.host, 443)
-            && let Some(addr) = (host.as_str(), port)
-                .to_socket_addrs()
-                .ok()
-                .and_then(|mut it| it.find(|a| is_routable_probe_ip(a.ip())))
-        {
-            let rem = overall_deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(650));
-            if rem.is_zero() {
-                break;
-            }
-            let start = Instant::now();
-            if TcpStream::connect_timeout(&addr, rem).is_ok() {
-                let rtt = start.elapsed();
-                if rtt < best_rtt {
-                    best_rtt = rtt;
-                    best = gw;
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Duration)>();
+    let total_spawned = candidates.len();
+
+    // Run bounded parallel DNS+TCP probes so a single unresponsive DNS lookup never stalls connect.
+    for (idx, gw) in candidates.iter().enumerate() {
+        let Some((host, port)) = crate::models::parse_host_port(&gw.host, 443) else {
+            continue;
+        };
+        let tx_c = tx.clone();
+        std::thread::spawn(move || {
+            let Ok(addrs) = (host.as_str(), port).to_socket_addrs() else {
+                return;
+            };
+            let mut v4_pick = None;
+            let mut v6_pick = None;
+            for a in addrs {
+                if !is_routable_probe_ip(a.ip()) {
+                    continue;
+                }
+                if a.is_ipv4() && v4_pick.is_none() {
+                    v4_pick = Some(a);
+                    break;
+                } else if a.is_ipv6() && v6_pick.is_none() {
+                    v6_pick = Some(a);
                 }
             }
+            let Some(addr) = v4_pick.or(v6_pick) else {
+                return;
+            };
+            let start = Instant::now();
+            if TcpStream::connect_timeout(&addr, Duration::from_millis(1200)).is_ok() {
+                let _ = tx_c.send((idx, start.elapsed()));
+            }
+        });
+    }
+    drop(tx);
+
+    let mut best_idx = 0usize;
+    let mut best_rtt = Duration::from_secs(10);
+    let mut received = 0usize;
+    while received < total_spawned && !stop_flag.load(Ordering::SeqCst) {
+        let rem = overall_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(rem.min(Duration::from_millis(100))) {
+            Ok((idx, rtt)) => {
+                received += 1;
+                if rtt < best_rtt {
+                    best_rtt = rtt;
+                    best_idx = idx;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    best.clone()
+    candidates[best_idx].clone()
 }
 
 fn normalize_valid_cidr(raw: &str) -> Option<String> {
@@ -5567,7 +5785,13 @@ fn apply_profile_custom_network(
     let custom_dns: Vec<String> = profile
         .custom_dns
         .iter()
-        .filter_map(|s| s.trim().parse::<Ipv4Addr>().ok().map(|ip| ip.to_string()))
+        .filter_map(|s| {
+            s.trim()
+                .parse::<Ipv4Addr>()
+                .ok()
+                .filter(|ip| gp_auth::is_usable_tunnel_ipv4(*ip))
+                .map(|ip| ip.to_string())
+        })
         .collect();
     if !custom_dns.is_empty() {
         *dns_servers = custom_dns;
@@ -5839,6 +6063,11 @@ static SMS_OTP_APP_HANDLE: LazyLock<Mutex<Option<tauri::AppHandle>>> =
 static SMS_CONSENT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ROAM_REQUESTED: AtomicBool = AtomicBool::new(false);
 static NETWORK_ONLINE: AtomicBool = AtomicBool::new(true);
+static PENDING_QUICK_CONNECT: AtomicBool = AtomicBool::new(false);
+
+pub fn take_pending_quick_connect() -> bool {
+    PENDING_QUICK_CONNECT.swap(false, Ordering::SeqCst)
+}
 
 enum GpstExitReason {
     Stopped,
@@ -6475,12 +6704,61 @@ pub extern "system" fn Java_org_gpclientopen_desktop_VpnBridge_nativeRequestQuic
     _class: JClass<'_>,
 ) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        PENDING_QUICK_CONNECT.store(true, Ordering::SeqCst);
         let handle_opt = SMS_OTP_APP_HANDLE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         if let Some(app_handle) = handle_opt {
             let _ = app_handle.emit("vpn://quick-connect", true);
+        }
+    }));
+}
+
+/// Called by `VpnBridge` when a deferred Android APK installation resumes after returning from
+/// Android "Install unknown apps" permission settings (clears `permission_required` or reports errors).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_gpclientopen_desktop_VpnBridge_nativeOnUpdateProgress(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    stage: JString<'_>,
+    error_message: JString<'_>,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let stage_str = env
+            .get_string(&stage)
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        clear_jni_exception(&mut env);
+        let err_str = env
+            .get_string(&error_message)
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        clear_jni_exception(&mut env);
+
+        let handle_opt = SMS_OTP_APP_HANDLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(app_handle) = handle_opt {
+            if !stage_str.trim().is_empty() {
+                let _ = app_handle.emit(
+                    "vpn://update-progress",
+                    crate::models::UpdateProgressEvent {
+                        downloaded_bytes: 0,
+                        total_bytes: 0,
+                        percent: 100,
+                        stage: stage_str.trim().to_string(),
+                    },
+                );
+            }
+            if !err_str.trim().is_empty() {
+                if let Some(st) = app_handle.try_state::<crate::commands::AppState>() {
+                    st.backend
+                        .emit_external_log("ERROR", format!("[GPClient Open] {err_str}"));
+                }
+                let _ = app_handle.emit("vpn://update-error", err_str.trim().to_string());
+            }
         }
     }));
 }

@@ -158,37 +158,56 @@ export function SettingsView({
   const [hipScriptDraft, setHipScriptDraft] = useState(settings.hipScriptPath ?? "");
   const [ocPathDraft, setOcPathDraft] = useState(settings.openconnectPath ?? "");
   const [settingsError, setSettingsError] = useState<string | null>(null);
+  const loadedAppsRef = useRef<boolean>(false);
+  const resetTimerRef = useRef<number | null>(null);
 
+  const dirtyDraftsRef = useRef({
+    proxyUrl: false,
+    hipScriptPath: false,
+    openconnectPath: false,
+  });
   const latestDraftsRef = useRef({
     proxyUrl: proxyDraft,
     hipScriptPath: hipScriptDraft,
     openconnectPath: ocPathDraft,
-    savedProxyUrl: settings.proxyUrl ?? "",
-    savedHipScriptPath: settings.hipScriptPath ?? "",
-    savedOpenconnectPath: settings.openconnectPath ?? "",
   });
   latestDraftsRef.current = {
     proxyUrl: proxyDraft,
     hipScriptPath: hipScriptDraft,
     openconnectPath: ocPathDraft,
-    savedProxyUrl: settings.proxyUrl ?? "",
-    savedHipScriptPath: settings.hipScriptPath ?? "",
-    savedOpenconnectPath: settings.openconnectPath ?? "",
   };
 
   useEffect(() => {
     setProxyDraft(settings.proxyUrl ?? "");
+    dirtyDraftsRef.current.proxyUrl = false;
   }, [settings.proxyUrl]);
   useEffect(() => {
     setHipScriptDraft(settings.hipScriptPath ?? "");
+    dirtyDraftsRef.current.hipScriptPath = false;
   }, [settings.hipScriptPath]);
   useEffect(() => {
     setOcPathDraft(settings.openconnectPath ?? "");
+    dirtyDraftsRef.current.openconnectPath = false;
   }, [settings.openconnectPath]);
 
   useEffect(() => {
     setSettingsError(null);
   }, [section]);
+
+  useEffect(() => {
+    return () => {
+      if (resetTimerRef.current !== null) window.clearTimeout(resetTimerRef.current);
+    };
+  }, []);
+
+  const showTransientMessage = (msg: string) => {
+    setResetMessage(msg);
+    if (resetTimerRef.current !== null) window.clearTimeout(resetTimerRef.current);
+    resetTimerRef.current = window.setTimeout(() => {
+      resetTimerRef.current = null;
+      setResetMessage(null);
+    }, 3000);
+  };
 
   const patch = (partial: Partial<AppSettings>) => {
     setSettingsError(null);
@@ -201,11 +220,21 @@ export function SettingsView({
 
   useEffect(() => {
     return () => {
+      const flags = dirtyDraftsRef.current;
       const d = latestDraftsRef.current;
       const dirty: Partial<AppSettings> = {};
-      if (d.proxyUrl !== d.savedProxyUrl) dirty.proxyUrl = d.proxyUrl;
-      if (d.hipScriptPath !== d.savedHipScriptPath) dirty.hipScriptPath = d.hipScriptPath;
-      if (d.openconnectPath !== d.savedOpenconnectPath) dirty.openconnectPath = d.openconnectPath;
+      if (flags.proxyUrl) {
+        dirty.proxyUrl = d.proxyUrl;
+        flags.proxyUrl = false;
+      }
+      if (flags.hipScriptPath) {
+        dirty.hipScriptPath = d.hipScriptPath;
+        flags.hipScriptPath = false;
+      }
+      if (flags.openconnectPath) {
+        dirty.openconnectPath = d.openconnectPath;
+        flags.openconnectPath = false;
+      }
       if (Object.keys(dirty).length > 0) {
         patchRef.current(dirty);
       }
@@ -231,6 +260,8 @@ export function SettingsView({
         { name: "HIP Script", extensions: ["sh", "bat", "cmd", "ps1", "exe"] },
       ]);
       if (picked) {
+        dirtyDraftsRef.current.hipScriptPath = false;
+        setHipScriptDraft(picked);
         patch({ hipScriptPath: picked, hipGenerationMode: "custom_script" });
       }
     } catch {
@@ -240,21 +271,25 @@ export function SettingsView({
 
   const handleReset = async () => {
     if (!window.confirm(dict.settings.diagnostics.resetConfirm)) return;
+    setSettingsError(null);
     try {
+      dirtyDraftsRef.current.proxyUrl = false;
+      dirtyDraftsRef.current.hipScriptPath = false;
+      dirtyDraftsRef.current.openconnectPath = false;
       await onResetSettings();
-      setResetMessage(dict.settings.diagnostics.resetDone);
-      window.setTimeout(() => setResetMessage(null), 3000);
+      showTransientMessage(dict.settings.diagnostics.resetDone);
     } catch (err) {
-      setDiagError(String(err));
+      setSettingsError(String(err));
     }
   };
 
   const handlePreviewHip = async () => {
+    setSettingsError(null);
     try {
       const report = await vpnApi.previewHipReport();
       setHipPreview(report);
-    } catch {
-      // Ignore preview error
+    } catch (err) {
+      setSettingsError(String(err));
     }
   };
 
@@ -272,6 +307,7 @@ export function SettingsView({
   };
 
   const handleExportDiagnostics = async () => {
+    setSettingsError(null);
     try {
       const text = await vpnApi.exportSanitizedDiagnostics();
       const stamp = new Date().toISOString().slice(0, 10);
@@ -279,14 +315,13 @@ export function SettingsView({
         `gpclient-diagnostics-${stamp}.txt`,
         text,
         "text/plain;charset=utf-8",
-        isMobile
+        envInfo?.os
       );
       if (outcome !== "cancelled") {
-        setResetMessage(dict.settings.diagnostics.exportDiagDone);
-        window.setTimeout(() => setResetMessage(null), 3000);
+        showTransientMessage(dict.settings.diagnostics.exportDiagDone);
       }
     } catch (err) {
-      setDiagError(String(err));
+      setSettingsError(String(err));
     }
   };
 
@@ -309,17 +344,43 @@ export function SettingsView({
   );
 
   useEffect(() => {
-    if (section !== "settings/connection") return;
-    void vpnApi.getCurrentWifiSsid().then(setCurrentWifiSsid).catch(() => setCurrentWifiSsid(null));
-    if (isAndroid && installedApps.length === 0) {
-      setAppsLoading(true);
-      void vpnApi
-        .listInstalledApps()
-        .then(setInstalledApps)
-        .catch(() => setInstalledApps([]))
-        .finally(() => setAppsLoading(false));
-    }
-  }, [section, isAndroid, installedApps.length]);
+    if (section !== "settings/connection" || isIos) return;
+    let cancelled = false;
+    void vpnApi
+      .getCurrentWifiSsid()
+      .then((ssid) => {
+        if (!cancelled) setCurrentWifiSsid(ssid);
+      })
+      .catch(() => {
+        if (!cancelled) setCurrentWifiSsid(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [section, isIos]);
+
+  useEffect(() => {
+    if (section !== "settings/connection" || !isAndroid || loadedAppsRef.current) return;
+    let cancelled = false;
+    setAppsLoading(true);
+    void vpnApi
+      .listInstalledApps()
+      .then((apps) => {
+        if (!cancelled) {
+          loadedAppsRef.current = true;
+          setInstalledApps(apps);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setInstalledApps([]);
+      })
+      .finally(() => {
+        if (!cancelled) setAppsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [section, isAndroid]);
 
   const addTrustedWifi = (ssid: string) => {
     const clean = ssid.trim();
@@ -392,6 +453,7 @@ export function SettingsView({
                 <div className="setting-control">
                   <AppSelect<LanguageCode>
                     id="sel-app-language"
+                    ariaLabel={dict.settings.general.languageTitle}
                     value={settings.language}
                     onChange={(v) => patch({ language: v })}
                     options={[
@@ -452,6 +514,7 @@ export function SettingsView({
                     <div className="setting-control">
                       <AppSelect<string>
                         id="sel-hotkey-combo"
+                        ariaLabel={dict.settings.general.hotkeyKeyTitle}
                         disabled={!(settings.globalShortcutEnabled ?? true)}
                         value={settings.globalShortcut || "CommandOrControl+Alt+V"}
                         onChange={(v) => patch({ globalShortcut: v })}
@@ -479,6 +542,7 @@ export function SettingsView({
                     <div className="setting-control">
                       <AppSelect<AppSettings["atLogin"]>
                         id="sel-at-login"
+                        ariaLabel={dict.settings.general.atLoginTitle}
                         value={settings.atLogin}
                         onChange={(v) => patch({ atLogin: v })}
                         options={[
@@ -500,6 +564,7 @@ export function SettingsView({
                     <div className="setting-control">
                       <AppSelect<AppSettings["onManualLaunch"]>
                         id="sel-manual-launch"
+                        ariaLabel={dict.settings.general.manualLaunchTitle}
                         value={settings.onManualLaunch}
                         onChange={(v) => patch({ onManualLaunch: v })}
                         options={[
@@ -612,6 +677,7 @@ export function SettingsView({
                     <div className="setting-control">
                       <AppSelect<AppSettings["gatewayIpPreference"]>
                         id="sel-gw-ip"
+                        ariaLabel={dict.settings.connection.gatewayIpPrefTitle}
                         value={settings.gatewayIpPreference}
                         onChange={(v) => patch({ gatewayIpPreference: v })}
                         options={[
@@ -670,16 +736,19 @@ export function SettingsView({
                     className="text-input mono settings-inline-input"
                     value={proxyDraft}
                     disabled={lockedSet.has("proxyUrl")}
-                    onChange={(e) => setProxyDraft(e.target.value)}
+                    onChange={(e) => {
+                      dirtyDraftsRef.current.proxyUrl = true;
+                      setProxyDraft(e.target.value);
+                    }}
                     onBlur={() => {
-                      if (proxyDraft !== (settings.proxyUrl ?? "")) {
-                        latestDraftsRef.current.savedProxyUrl = proxyDraft;
+                      if (dirtyDraftsRef.current.proxyUrl) {
+                        dirtyDraftsRef.current.proxyUrl = false;
                         patch({ proxyUrl: proxyDraft });
                       }
                     }}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter" && proxyDraft !== (settings.proxyUrl ?? "")) {
-                        latestDraftsRef.current.savedProxyUrl = proxyDraft;
+                      if (e.key === "Enter" && dirtyDraftsRef.current.proxyUrl) {
+                        dirtyDraftsRef.current.proxyUrl = false;
                         patch({ proxyUrl: proxyDraft });
                       }
                     }}
@@ -721,15 +790,16 @@ export function SettingsView({
                     <div className="setting-control">
                       <AppSelect<string>
                         id="sel-expiry-warn"
+                        ariaLabel={dict.settings.connection.expiryWarnTitle}
                         disabled={lockedSet.has("sessionExpiryWarnMinutes")}
                         value={String(settings.sessionExpiryWarnMinutes ?? 10)}
                         onChange={(v) => patch({ sessionExpiryWarnMinutes: Number(v) })}
                         options={[
                           { value: "0", label: dict.common.off },
-                          { value: "5", label: "5 min" },
-                          { value: "10", label: "10 min" },
-                          { value: "15", label: "15 min" },
-                          { value: "30", label: "30 min" },
+                          { value: "5", label: `5 ${dict.settings.connection.minutesShort}` },
+                          { value: "10", label: `10 ${dict.settings.connection.minutesShort}` },
+                          { value: "15", label: `15 ${dict.settings.connection.minutesShort}` },
+                          { value: "30", label: `30 ${dict.settings.connection.minutesShort}` },
                         ]}
                       />
                     </div>
@@ -882,6 +952,7 @@ export function SettingsView({
                 <div className="setting-control">
                   <AppSelect<AppSettings["trustedWifiAction"]>
                     id="sel-wifi-action"
+                    ariaLabel={dict.settings.connection.trustedWifiActionTitle}
                     value={settings.trustedWifiAction ?? "none"}
                     onChange={(v) => patch({ trustedWifiAction: v })}
                     options={[
@@ -1026,6 +1097,7 @@ export function SettingsView({
                     <div className="setting-control">
                       <AppSelect<AppSettings["hipGenerationMode"]>
                         id="sel-hip-mode"
+                        ariaLabel={dict.settings.hip.modeTitle}
                         value={settings.hipGenerationMode}
                         disabled={lockedSet.has("hipGenerationMode")}
                         onChange={(v) => patch({ hipGenerationMode: v })}
@@ -1058,17 +1130,20 @@ export function SettingsView({
                             type="text"
                             className="text-input mono settings-inline-input"
                             value={hipScriptDraft}
-                            disabled={lockedSet.has("allowDesktopHooks") || !settings.allowDesktopHooks}
-                            onChange={(e) => setHipScriptDraft(e.target.value)}
+                            disabled={!settings.allowDesktopHooks}
+                            onChange={(e) => {
+                              dirtyDraftsRef.current.hipScriptPath = true;
+                              setHipScriptDraft(e.target.value);
+                            }}
                             onBlur={() => {
-                              if (hipScriptDraft !== settings.hipScriptPath) {
-                                latestDraftsRef.current.savedHipScriptPath = hipScriptDraft;
+                              if (dirtyDraftsRef.current.hipScriptPath) {
+                                dirtyDraftsRef.current.hipScriptPath = false;
                                 patch({ hipScriptPath: hipScriptDraft });
                               }
                             }}
                             onKeyDown={(e) => {
-                              if (e.key === "Enter" && hipScriptDraft !== settings.hipScriptPath) {
-                                latestDraftsRef.current.savedHipScriptPath = hipScriptDraft;
+                              if (e.key === "Enter" && dirtyDraftsRef.current.hipScriptPath) {
+                                dirtyDraftsRef.current.hipScriptPath = false;
                                 patch({ hipScriptPath: hipScriptDraft });
                               }
                             }}
@@ -1078,7 +1153,7 @@ export function SettingsView({
                             type="button"
                             className="btn"
                             aria-label={dict.common.browse}
-                            disabled={lockedSet.has("allowDesktopHooks") || !settings.allowDesktopHooks}
+                            disabled={!settings.allowDesktopHooks}
                             onClick={handlePickHipScript}
                           >
                             ...
@@ -1218,6 +1293,7 @@ export function SettingsView({
                     <div className="setting-control">
                       <AppSelect<AppSettings["browser"]>
                         id="sel-browser"
+                        ariaLabel={dict.settings.auth.browserTitle}
                         disabled={!settings.useSystemBrowser}
                         value={settings.browser}
                         onChange={(v) => patch({ browser: v })}
@@ -1361,6 +1437,7 @@ export function SettingsView({
                 <div className="setting-control">
                   <AppSelect<AppSettings["logLevel"]>
                     id="sel-log-level"
+                    ariaLabel={dict.settings.diagnostics.logLevelTitle}
                     value={settings.logLevel}
                     onChange={(v) => patch({ logLevel: v })}
                     options={[
@@ -1397,7 +1474,7 @@ export function SettingsView({
                       type="button"
                       className="btn"
                       onClick={() =>
-                        void vpnApi.revealLogFile().catch((err) => setDiagError(String(err)))
+                        void vpnApi.revealLogFile().catch((err) => setSettingsError(String(err)))
                       }
                     >
                       {dict.common.reveal}
@@ -1434,7 +1511,7 @@ export function SettingsView({
               </div>
 
               {diagError && (
-                <div className="setting-row">
+                <div className="setting-row" role="alert">
                   <span className="field-error">{diagError}</span>
                 </div>
               )}
@@ -1488,7 +1565,7 @@ export function SettingsView({
                   type="button"
                   className="btn"
                   onClick={() =>
-                    void onClearSessionHistory().catch((err) => setDiagError(String(err)))
+                    void onClearSessionHistory().catch((err) => setSettingsError(String(err)))
                   }
                 >
                   {dict.settings.diagnostics.clearHistoryBtn}
@@ -1601,6 +1678,8 @@ export function SettingsView({
                                 : [{ name: "OpenConnect", extensions: ["*"] }];
                             const picked = await vpnApi.pickFile(filters);
                             if (picked) {
+                              dirtyDraftsRef.current.openconnectPath = false;
+                              setOcPathDraft(picked);
                               await onUpdateSettings({ openconnectPath: picked });
                               await onRefreshEnv();
                             }
@@ -1618,10 +1697,13 @@ export function SettingsView({
                       className="text-input mono"
                       value={ocPathDraft}
                       disabled={lockedSet.has("openconnectPath")}
-                      onChange={(e) => setOcPathDraft(e.target.value)}
+                      onChange={(e) => {
+                        dirtyDraftsRef.current.openconnectPath = true;
+                        setOcPathDraft(e.target.value);
+                      }}
                       onBlur={() => {
-                        if (ocPathDraft !== settings.openconnectPath) {
-                          latestDraftsRef.current.savedOpenconnectPath = ocPathDraft;
+                        if (dirtyDraftsRef.current.openconnectPath) {
+                          dirtyDraftsRef.current.openconnectPath = false;
                           setSettingsError(null);
                           void onUpdateSettings({ openconnectPath: ocPathDraft })
                             .then(() => onRefreshEnv())
@@ -1629,8 +1711,8 @@ export function SettingsView({
                         }
                       }}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter" && ocPathDraft !== settings.openconnectPath) {
-                          latestDraftsRef.current.savedOpenconnectPath = ocPathDraft;
+                        if (e.key === "Enter" && dirtyDraftsRef.current.openconnectPath) {
+                          dirtyDraftsRef.current.openconnectPath = false;
                           setSettingsError(null);
                           void onUpdateSettings({ openconnectPath: ocPathDraft })
                             .then(() => onRefreshEnv())
@@ -1725,7 +1807,7 @@ export function SettingsView({
               <div className="about-title-row">
                 <h1 className="about-title">{dict.appName}</h1>
                 <span className="about-version">
-                  v{envInfo?.appVersion || "1.9.13"}
+                  v{envInfo?.appVersion || "1.9.14"}
                 </span>
                 <span className="tag saved">{dict.settings.about.openSourceBadge}</span>
               </div>
@@ -1956,13 +2038,24 @@ export function SettingsView({
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            const mtuNum = draftMtu.trim() ? Number(draftMtu.trim()) : null;
-            const dpdNum = draftDpd.trim() ? Number(draftDpd.trim()) : null;
+            const parsedReconnect = Number(draftReconnect);
+            const reconnectTimeout =
+              Number.isFinite(parsedReconnect) && parsedReconnect > 0
+                ? Math.min(3600, Math.max(10, Math.round(parsedReconnect)))
+                : 300;
+            const mtuRaw = draftMtu.trim() ? Number(draftMtu.trim()) : null;
+            const dpdRaw = draftDpd.trim() ? Number(draftDpd.trim()) : null;
             patch({
               customHostname: draftHostname.trim(),
-              reconnectTimeout: Math.max(10, Number(draftReconnect) || 300),
-              mtu: mtuNum && !Number.isNaN(mtuNum) ? mtuNum : null,
-              dpdInterval: dpdNum && !Number.isNaN(dpdNum) ? dpdNum : null,
+              reconnectTimeout,
+              mtu:
+                mtuRaw !== null && Number.isFinite(mtuRaw)
+                  ? Math.min(1500, Math.max(576, Math.round(mtuRaw)))
+                  : null,
+              dpdInterval:
+                dpdRaw !== null && Number.isFinite(dpdRaw)
+                  ? Math.min(600, Math.max(10, Math.round(dpdRaw)))
+                  : null,
             });
             setTunablesOpen(false);
           }}
@@ -2042,9 +2135,8 @@ export function SettingsView({
       {/* HIP XML Preview Dialog */}
       <dialog
         ref={hipDialogRef}
-        className="app-dialog"
+        className="app-dialog app-dialog-wide"
         aria-labelledby="hip-preview-dialog-title"
-        style={{ width: "min(620px, calc(100vw - 24px))" }}
         onCancel={(e) => {
           e.preventDefault();
           setHipPreview(null);
@@ -2064,7 +2156,7 @@ export function SettingsView({
           </button>
         </div>
         <div className="dialog-body">
-          <pre className="log-viewer">{hipPreview?.xmlPreview ?? ""}</pre>
+          <pre className="log-viewer" tabIndex={0}>{hipPreview?.xmlPreview ?? ""}</pre>
         </div>
         <div className="dialog-footer">
           <button type="button" className="btn btn-primary" onClick={() => setHipPreview(null)}>

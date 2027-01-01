@@ -81,7 +81,7 @@ const tauriConfPath = path.join(root, "src-tauri", "tauri.conf.json");
 const tauriConf = fs.existsSync(tauriConfPath)
   ? JSON.parse(fs.readFileSync(tauriConfPath, "utf8"))
   : {};
-const fallbackVersionName = String(tauriConf.version || "1.9.13");
+const fallbackVersionName = String(tauriConf.version || "1.9.14");
 const verParts = fallbackVersionName.split(".").map((n) => Number.parseInt(n, 10) || 0);
 // Match Tauri v2 CLI Android versionCode formula: major * 1_000_000 + minor * 1_000 + patch
 const fallbackVersionCode = String(

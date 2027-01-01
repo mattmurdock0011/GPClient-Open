@@ -9,6 +9,9 @@ public enum IosSecurityBridge {
     private static let serviceName = "org.gpclientopen.ios.vault"
     private static let accessGroupSuffix = "group.org.gpclientopen.ios"
     private static let biometricLock = NSLock()
+    private static let accessGroupLock = NSLock()
+    private static var cachedAccessGroup: String?
+    private static var accessGroupResolved = false
 
     public static func acquireBiometricLock() -> Bool {
         biometricLock.try()
@@ -18,18 +21,84 @@ public enum IosSecurityBridge {
         biometricLock.unlock()
     }
 
-    /// Resolves `$(AppIdentifierPrefix)group.org.gpclientopen.ios` from Info.plist at runtime.
-    /// Fails closed (returns `nil`) if `AppIdentifierPrefix` is missing/unresolved so the Main App
-    /// and PacketTunnel extension never silently diverge across different Keychain access groups.
+    /// Resolves `<TeamID>.group.org.gpclientopen.ios` at runtime:
+    /// 1) Checks Info.plist `TeamIdentifierPrefix` / `AppIdentifierPrefix` if expanded by Xcode.
+    /// 2) Probes Apple's Keychain access group via a temporary generic password item to read the
+    ///    actual code-signed Team ID prefix (works identically in Main App and PacketTunnelExtension
+    ///    even when Xcode does not expand `$(AppIdentifierPrefix)` in Info.plist).
+    /// Fails closed (`nil`) if no valid Team ID prefix can be resolved.
     private static func resolvedAccessGroup() -> String? {
-        if let rawPrefix = Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String {
-            let trimmed = rawPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty && !trimmed.contains("$(") {
-                let normalized = trimmed.hasSuffix(".") ? trimmed : "\(trimmed)."
-                return "\(normalized)\(accessGroupSuffix)"
+        accessGroupLock.lock()
+        if accessGroupResolved {
+            let cached = cachedAccessGroup
+            accessGroupLock.unlock()
+            return cached
+        }
+        accessGroupLock.unlock()
+
+        let resolved = resolveFromInfoPlist() ?? resolveViaKeychainProbe()
+
+        accessGroupLock.lock()
+        cachedAccessGroup = resolved
+        accessGroupResolved = true
+        accessGroupLock.unlock()
+        return resolved
+    }
+
+    private static func resolveFromInfoPlist() -> String? {
+        for key in ["TeamIdentifierPrefix", "AppIdentifierPrefix"] {
+            if let rawPrefix = Bundle.main.object(forInfoDictionaryKey: key) as? String {
+                let trimmed = rawPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+                let clean = trimmed.hasSuffix(".") ? String(trimmed.dropLast()) : trimmed
+                if !clean.isEmpty
+                    && !clean.contains("$(")
+                    && clean.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) })
+                {
+                    return "\(clean).\(accessGroupSuffix)"
+                }
             }
         }
         return nil
+    }
+
+    private static func resolveViaKeychainProbe() -> String? {
+        let probeService = "org.gpclientopen.ios.prefix-probe"
+        let probeAccount = "prefix-probe-\(UUID().uuidString)"
+        let deleteQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: probeService,
+            kSecAttrAccount as String: probeAccount
+        ]
+        var addQuery = deleteQuery
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        addQuery[kSecValueData as String] = Data([0x01])
+        addQuery[kSecReturnAttributes as String] = kCFBooleanTrue as Any
+
+        var result: AnyObject?
+        let status = SecItemAdd(addQuery as CFDictionary, &result)
+        defer { SecItemDelete(deleteQuery as CFDictionary) }
+
+        if status != errSecSuccess {
+            var fetchQuery = deleteQuery
+            fetchQuery[kSecReturnAttributes as String] = kCFBooleanTrue as Any
+            fetchQuery[kSecMatchLimit as String] = kSecMatchLimitOne
+            guard SecItemCopyMatching(fetchQuery as CFDictionary, &result) == errSecSuccess else {
+                return nil
+            }
+        }
+        guard let attrs = result as? [String: Any],
+              let fullGroup = attrs[kSecAttrAccessGroup as String] as? String,
+              let dotIdx = fullGroup.firstIndex(of: ".")
+        else {
+            return nil
+        }
+        let prefix = String(fullGroup[..<dotIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prefix.isEmpty,
+              prefix.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) })
+        else {
+            return nil
+        }
+        return "\(prefix).\(accessGroupSuffix)"
     }
 
     private static func baseQuery(account: String) -> [String: Any]? {

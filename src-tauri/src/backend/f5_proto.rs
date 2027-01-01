@@ -76,12 +76,40 @@ pub fn extract_mrh_session(set_cookies: &[String]) -> Option<String> {
 }
 
 fn decode_html_entities(raw: &str) -> String {
-    raw.replace("&amp;", "&")
-        .replace("&quot;", "\"")
+    raw.replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&apos;", "'")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn location_path_lower(loc: &str) -> String {
+    let trimmed = loc.trim();
+    let without_scheme = if let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    {
+        rest.find('/').map(|i| &rest[i..]).unwrap_or("/")
+    } else {
+        trimmed
+    };
+    without_scheme
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn is_preferred_f5_otp_field(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n == "_f5_challenge"
+        || n.contains("challenge")
+        || n.contains("passcode")
+        || n.contains("otp")
+        || n.contains("token")
+        || n.contains("sms")
+        || n.contains("code")
 }
 
 fn is_cancel_submit(name: &str, value: &str) -> bool {
@@ -136,6 +164,7 @@ pub fn parse_f5_login_response(
         .or_else(|| existing_session.map(|s| s.to_string()).filter(|s| !s.is_empty()));
 
     let loc_lower = location.unwrap_or("").to_ascii_lowercase();
+    let loc_path = location.map(location_path_lower).unwrap_or_default();
     let lower = body.to_ascii_lowercase();
 
     if loc_lower.contains("hangup.php3")
@@ -147,13 +176,13 @@ pub fn parse_f5_login_response(
         );
     }
 
-    if status < 400
-        && (loc_lower.contains("/vdesk/webtop")
-            || loc_lower.contains("/vdesk/vpn/")
-            || loc_lower.contains("webtop")
-            || ((200..300).contains(&status)
-                && (lower.contains("/vdesk/webtop") || lower.contains("/vdesk/vpn/"))))
-    {
+    let is_webtop_redirect = (300..400).contains(&status)
+        && (loc_path.starts_with("/vdesk/webtop") || loc_path.starts_with("/vdesk/vpn/"));
+    let is_webtop_200 = (200..300).contains(&status)
+        && !FORM_BLOCK_RE.is_match(body)
+        && (lower.contains("/vdesk/webtop") || lower.contains("/vdesk/vpn/"));
+
+    if is_webtop_redirect || is_webtop_200 {
         if let Some(mrh_session) = session {
             return F5LoginOutcome::Authenticated { mrh_session };
         }
@@ -162,14 +191,14 @@ pub fn parse_f5_login_response(
         );
     }
 
-    if let Some(cap) = ERR_RE.captures(body)
-        && let Some(msg) = cap.get(1)
-    {
-        let clean = msg.as_str().trim();
-        if !clean.is_empty() {
-            return F5LoginOutcome::Error(format!("F5 BIG-IP login failed: {clean}"));
-        }
-    }
+    // Evaluate explicit 2FA challenge forms BEFORE generic HTTP-200 banner regexes so APM
+    // challenge pages that render a prompt/retry banner inside `credentials_table_postheader`
+    // are not misclassified as fatal login errors.
+    let err_banner = ERR_RE
+        .captures(body)
+        .and_then(|c| c.get(1))
+        .map(|m| decode_html_entities(m.as_str().trim()))
+        .filter(|s| !s.is_empty());
 
     let form_scope = FORM_BLOCK_RE
         .find_iter(body)
@@ -202,10 +231,13 @@ pub fn parse_f5_login_response(
             .unwrap_or_else(|| "/my.policy".to_string());
 
         let mut hidden_fields = Vec::new();
-        let mut code_field = String::new();
+        let mut preferred_code_field = String::new();
+        let mut fallback_code_field = String::new();
 
         for m in INPUT_TAG_RE.find_iter(scope) {
-            let attrs = parse_tag_attrs(m.as_str());
+            let tag_str = m.as_str();
+            let tag_lower = tag_str.to_ascii_lowercase();
+            let attrs = parse_tag_attrs(tag_str);
             let itype = attrs
                 .iter()
                 .find(|(k, _)| k == "type")
@@ -221,29 +253,49 @@ pub fn parse_f5_login_response(
                 .find(|(k, _)| k == "value")
                 .map(|(_, v)| v.clone())
                 .unwrap_or_default();
+            let is_readonly = attrs.iter().any(|(k, _)| k == "readonly" || k == "disabled")
+                || tag_lower.contains(" readonly")
+                || tag_lower.contains(" disabled");
             if name.is_empty() || itype == "reset" || itype == "button" {
                 continue;
             }
             if itype == "hidden" || (itype == "submit" && !is_cancel_submit(&name, &value)) {
                 hidden_fields.push((name, value));
-            } else if (itype == "password" || itype == "text" || itype == "tel" || itype == "number")
-                && code_field.is_empty()
+            } else if !is_readonly
+                && (itype == "password" || itype == "text" || itype == "tel" || itype == "number")
             {
-                code_field = name;
+                if preferred_code_field.is_empty() && is_preferred_f5_otp_field(&name) {
+                    preferred_code_field = name;
+                } else if fallback_code_field.is_empty() {
+                    fallback_code_field = name;
+                }
             }
         }
+
+        let mut code_field = if !preferred_code_field.is_empty() {
+            preferred_code_field
+        } else {
+            fallback_code_field
+        };
 
         if !code_field.is_empty() || scope.to_ascii_lowercase().contains("_f5_challenge") {
             if code_field.is_empty() {
                 code_field = "_F5_challenge".to_string();
             }
+            let prompt = err_banner.unwrap_or_else(|| {
+                "Enter your F5 BIG-IP APM verification code".to_string()
+            });
             return F5LoginOutcome::Challenge {
-                prompt: "Enter your F5 BIG-IP APM verification code".to_string(),
+                prompt,
                 form_action,
                 code_field,
                 hidden_fields,
             };
         }
+    }
+
+    if let Some(clean) = err_banner {
+        return F5LoginOutcome::Error(format!("F5 BIG-IP login failed: {clean}"));
     }
 
     F5LoginOutcome::Error(
@@ -546,5 +598,31 @@ mod tests {
             extract_mrh_session(&["X_MRHSession=forged; Path=/".to_string()]),
             None
         );
+    }
+
+    #[test]
+    fn f5_handles_2fa_banner_webtop_query_and_entity_order() {
+        let cookies = vec!["MRHSession=abcdef0123456789; Path=/; Secure".to_string()];
+        // Redirect to /my.policy?return=/vdesk/webtop must NOT be treated as Authenticated
+        assert!(matches!(
+            parse_f5_login_response(302, Some("/my.policy?return=/vdesk/webtop"), &cookies, "", None),
+            F5LoginOutcome::Error(_)
+        ));
+        // HTTP 200 2FA challenge with credentials_table_postheader banner + readonly username must return Challenge
+        let html = r#"
+<td id="credentials_table_postheader">Enter your SMS passcode</td>
+<form action="/my.policy" method="post">
+  <input type="text" name="username" value="jdoe" readonly />
+  <input type="password" name="_F5_challenge" />
+</form>"#;
+        match parse_f5_login_response(200, None, &cookies, html, None) {
+            F5LoginOutcome::Challenge { code_field, prompt, .. } => {
+                assert_eq!(code_field, "_F5_challenge");
+                assert_eq!(prompt, "Enter your SMS passcode");
+            }
+            other => panic!("Expected Challenge, got {other:?}"),
+        }
+        // &amp; must be decoded last so &amp;quot; stays &quot;
+        assert_eq!(decode_html_entities("a&amp;quot;b&amp;c"), "a&quot;b&c");
     }
 }

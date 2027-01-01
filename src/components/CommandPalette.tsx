@@ -99,6 +99,9 @@ export function CommandPalette({
       }
     }
 
+    const activeProf =
+      profiles.find((p) => p.id === activeProfileId) ?? profiles[0];
+
     if (isBusyOrConnected) {
       list.push({
         id: "act:disconnect",
@@ -111,14 +114,13 @@ export function CommandPalette({
           onDisconnect();
         },
       });
-    } else if (activeProfileId) {
-      const activeProf = profiles.find((p) => p.id === activeProfileId);
+    } else if (activeProf) {
       list.push({
         id: "act:connect",
         group: "actions",
         label: t.actionConnect,
-        meta: activeProf?.name,
-        keywords: `connect start on ${t.actionConnect} ${activeProf?.name ?? ""}`.toLowerCase(),
+        meta: activeProf.name,
+        keywords: `connect start on ${t.actionConnect} ${activeProf.name}`.toLowerCase(),
         onSelect: () => {
           onClose();
           onConnectActive();
@@ -152,10 +154,7 @@ export function CommandPalette({
       },
     });
 
-    const activeProfForDup = activeProfileId
-      ? profiles.find((p) => p.id === activeProfileId)
-      : undefined;
-    if (activeProfForDup && !activeProfForDup.managed) {
+    if (activeProf && !activeProf.managed) {
       list.push({
         id: "act:duplicate",
         group: "actions",

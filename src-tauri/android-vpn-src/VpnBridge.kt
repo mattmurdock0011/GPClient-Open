@@ -1,5 +1,6 @@
 package org.gpclientopen.desktop
 
+import android.Manifest
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipDescription
@@ -16,10 +17,13 @@ import android.net.VpnService
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PersistableBundle
 import android.provider.Settings
 import android.service.quicksettings.TileService
 import android.util.Log
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.content.pm.PackageInfoCompat
@@ -28,6 +32,7 @@ import org.json.JSONObject
 import java.io.File
 import java.lang.ref.WeakReference
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
@@ -39,10 +44,18 @@ import java.util.concurrent.atomic.AtomicLong
 object VpnBridge {
     const val REQ_VPN_PERMISSION = 4102
     const val REQ_UNKNOWN_APP_SOURCES = 4104
+    const val REQ_POST_NOTIFICATIONS = 4105
     const val TILE_DISCONNECTED = 0
     const val TILE_CONNECTING = 1
     const val TILE_CONNECTED = 2
     private const val TAG = "VpnBridge"
+    private const val UPDATE_PREFS_NAME = "gpclient_update_prefs"
+    private const val PREF_PENDING_APK_PATH = "pending_apk_path"
+    private const val PREF_PENDING_APK_TS = "pending_apk_ts"
+    private const val PENDING_APK_MAX_AGE_MS = 15L * 60L * 1000L
+    private const val EXPORT_MAX_AGE_MS = 15L * 60L * 1000L
+    private const val CLIP_NONCE_KEY = "org.gpclientopen.secret_nonce"
+    private const val EXTRA_IS_SENSITIVE_COMPAT = "android.content.extra.IS_SENSITIVE"
 
     @Volatile
     private var activityRef: WeakReference<Activity>? = null
@@ -64,15 +77,21 @@ object VpnBridge {
     @Volatile
     private var activeVpnDnsCsv: String = ""
 
-    @Volatile
-    private var pendingApkInstallPath: String? = null
+    // Process-wide flag tracking whether WebView ProxyController has an active SAML proxy override.
+    val samlProxyOverrideApplied = AtomicBoolean(false)
+
+    private val pendingApkResuming = AtomicBoolean(false)
+    private val notifPermissionRequested = AtomicBoolean(false)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val secureRandom = SecureRandom()
 
     private val clipboardScheduler = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "gpclient-clipboard-clear").apply { isDaemon = true }
     }
     private val clipboardLock = Any()
     private var clipboardClearTask: ScheduledFuture<*>? = null
-    private var lastClipboardSecret: String? = null
+    private var activeClipboardNonce: String? = null
+    private var pendingClearNonce: String? = null
 
     fun setActiveVpnDns(csv: String) {
         activeVpnDnsCsv = csv
@@ -102,6 +121,9 @@ object VpnBridge {
 
     @JvmStatic
     external fun nativeOnSamlCancelled()
+
+    @JvmStatic
+    external fun nativeOnUpdateProgress(stage: String, errorMessage: String)
 
     fun attachActivity(activity: Activity) {
         activityRef = WeakReference(activity)
@@ -228,18 +250,93 @@ object VpnBridge {
         }
     }
 
+    fun notifyUpdateProgress(stage: String, errorMessage: String = "") {
+        jniEventExecutor.execute {
+            try {
+                nativeOnUpdateProgress(stage, errorMessage)
+            } catch (e: Throwable) {
+                Log.w(TAG, "nativeOnUpdateProgress warning: ${e.message}")
+            }
+        }
+    }
+
+    private fun savePendingApkPath(appCtx: Context, path: String) {
+        try {
+            appCtx.getSharedPreferences(UPDATE_PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(PREF_PENDING_APK_PATH, path)
+                .putLong(PREF_PENDING_APK_TS, System.currentTimeMillis())
+                .apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun clearPendingApkPath(appCtx: Context) {
+        try {
+            appCtx.getSharedPreferences(UPDATE_PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .remove(PREF_PENDING_APK_PATH)
+                .remove(PREF_PENDING_APK_TS)
+                .apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun loadPendingApkPath(appCtx: Context): String? {
+        return try {
+            val prefs = appCtx.getSharedPreferences(UPDATE_PREFS_NAME, Context.MODE_PRIVATE)
+            val path = prefs.getString(PREF_PENDING_APK_PATH, null)?.trim().orEmpty()
+            val ts = prefs.getLong(PREF_PENDING_APK_TS, 0L)
+            if (path.isEmpty()) return null
+            val expired = ts <= 0L || (System.currentTimeMillis() - ts) > PENDING_APK_MAX_AGE_MS
+            val file = File(path)
+            if (expired || !file.isFile) {
+                clearPendingApkPath(appCtx)
+                null
+            } else {
+                path
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     fun onActivityResult(context: Context, requestCode: Int, resultCode: Int) {
         if (requestCode == REQ_VPN_PERMISSION) {
             consentGranted.set(resultCode == Activity.RESULT_OK)
             consentLatch?.countDown()
         } else if (requestCode == REQ_UNKNOWN_APP_SOURCES) {
-            val pending = pendingApkInstallPath
-            if (pending != null && context.packageManager.canRequestPackageInstalls()) {
-                pendingApkInstallPath = null
-                jniEventExecutor.execute {
-                    val outcome = installDownloadedApk(context.applicationContext, pending)
-                    Log.i(TAG, "Resumed APK install after permission grant: $outcome")
+            val appCtx = context.applicationContext
+            val pending = loadPendingApkPath(appCtx)
+            if (pending != null) {
+                if (appCtx.packageManager.canRequestPackageInstalls()) {
+                    resumePendingApkInstall(context)
+                } else {
+                    // User returned without granting permission; clear banner so UI doesn't stay stuck.
+                    clearPendingApkPath(appCtx)
+                    notifyUpdateProgress("idle")
                 }
+            }
+        }
+    }
+
+    fun resumePendingApkInstall(context: Context) {
+        val appCtx = context.applicationContext
+        val pending = loadPendingApkPath(appCtx) ?: return
+        if (!appCtx.packageManager.canRequestPackageInstalls()) return
+        if (!pendingApkResuming.compareAndSet(false, true)) return
+        jniEventExecutor.execute {
+            try {
+                clearPendingApkPath(appCtx)
+                val outcome = installDownloadedApk(appCtx, pending)
+                Log.i(TAG, "Resumed APK install: $outcome")
+                when {
+                    outcome == "launched" -> notifyUpdateProgress("done")
+                    outcome == "permission_required" -> notifyUpdateProgress("permission_required")
+                    outcome.startsWith("error:") -> notifyUpdateProgress("error", outcome.removePrefix("error:"))
+                }
+            } finally {
+                pendingApkResuming.set(false)
             }
         }
     }
@@ -263,17 +360,45 @@ object VpnBridge {
     }
 
     @JvmStatic
-    fun cleanupApkUpdatesCache(context: Context) {
+    fun cleanupApkUpdatesCache(context: Context, isRecreation: Boolean = false) {
+        if (isRecreation) return
         val appCtx = context.applicationContext
         jniEventExecutor.execute {
-            for (dirName in listOf("apk_updates", "exports")) {
-                try {
-                    val dir = File(appCtx.cacheDir, dirName)
-                    if (dir.exists()) {
-                        dir.deleteRecursively()
+            val activePending = try {
+                loadPendingApkPath(appCtx)?.let { File(it).canonicalPath }
+            } catch (_: Throwable) {
+                null
+            }
+            try {
+                val apkDir = File(appCtx.cacheDir, "apk_updates")
+                if (apkDir.exists()) {
+                    apkDir.listFiles()?.forEach { child ->
+                        val childCanonical = try {
+                            child.canonicalPath
+                        } catch (_: Throwable) {
+                            child.absolutePath
+                        }
+                        val keep = activePending != null &&
+                            (activePending == childCanonical ||
+                                activePending.startsWith(childCanonical + File.separator))
+                        if (!keep) {
+                            child.deleteRecursively()
+                        }
                     }
-                } catch (_: Throwable) {
                 }
+            } catch (_: Throwable) {
+            }
+            try {
+                val expDir = File(appCtx.cacheDir, "exports")
+                val cutoff = System.currentTimeMillis() - EXPORT_MAX_AGE_MS
+                if (expDir.exists()) {
+                    expDir.listFiles()?.forEach { child ->
+                        if (child.lastModified() < cutoff) {
+                            child.deleteRecursively()
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
             }
         }
     }
@@ -281,8 +406,19 @@ object VpnBridge {
     private fun extractCertDigests(pkgInfo: PackageInfo): Set<String> {
         val md = MessageDigest.getInstance("SHA-256")
         val rawSigs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            pkgInfo.signingInfo?.let { si ->
-                if (si.hasMultipleSigners()) si.apkContentsSigners else si.signingCertificateHistory
+            val fromSigningInfo = pkgInfo.signingInfo?.let { si ->
+                if (si.hasMultipleSigners()) {
+                    si.apkContentsSigners
+                } else {
+                    si.signingCertificateHistory?.takeIf { it.isNotEmpty() }
+                        ?: si.apkContentsSigners
+                }
+            }
+            if (fromSigningInfo != null && fromSigningInfo.isNotEmpty()) {
+                fromSigningInfo
+            } else {
+                @Suppress("DEPRECATION")
+                pkgInfo.signatures
             }
         } else {
             @Suppress("DEPRECATION")
@@ -295,6 +431,42 @@ object VpnBridge {
             out.add(digest.joinToString("") { "%02x".format(it) })
         }
         return out
+    }
+
+    @Suppress("DEPRECATION")
+    private fun queryArchivePackageInfo(pm: PackageManager, apkPath: String): PackageInfo? {
+        val combinedFlags = PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES
+        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageArchiveInfo(apkPath, PackageManager.PackageInfoFlags.of(combinedFlags.toLong()))
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            pm.getPackageArchiveInfo(apkPath, combinedFlags)
+        } else {
+            pm.getPackageArchiveInfo(apkPath, PackageManager.GET_SIGNATURES)
+        }
+        if (info != null && extractCertDigests(info).isNotEmpty()) {
+            return info
+        }
+        // Fallback for Android 9-13 OEM PackageParser builds that return null signingInfo on archives.
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageArchiveInfo(
+                apkPath,
+                PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNATURES.toLong())
+            )
+        } else {
+            pm.getPackageArchiveInfo(apkPath, PackageManager.GET_SIGNATURES)
+        } ?: info
+    }
+
+    @Suppress("DEPRECATION")
+    private fun queryInstalledPackageInfo(pm: PackageManager, pkgName: String): PackageInfo {
+        val combinedFlags = PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageInfo(pkgName, PackageManager.PackageInfoFlags.of(combinedFlags.toLong()))
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            pm.getPackageInfo(pkgName, combinedFlags)
+        } else {
+            pm.getPackageInfo(pkgName, PackageManager.GET_SIGNATURES)
+        }
     }
 
     @JvmStatic
@@ -315,35 +487,13 @@ object VpnBridge {
             }
 
             val pm = appCtx.packageManager
-            val archiveInfo: PackageInfo? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.getPackageArchiveInfo(
-                    apkFile.path,
-                    PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
-                )
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                @Suppress("DEPRECATION")
-                pm.getPackageArchiveInfo(apkFile.path, PackageManager.GET_SIGNING_CERTIFICATES)
-            } else {
-                @Suppress("DEPRECATION")
-                pm.getPackageArchiveInfo(apkFile.path, PackageManager.GET_SIGNATURES)
-            }
+            val archiveInfo = queryArchivePackageInfo(pm, apkFile.path)
             if (archiveInfo == null || archiveInfo.packageName != appCtx.packageName) {
                 apkFile.delete()
                 return "error:Downloaded APK package ID does not match GPClient Open."
             }
 
-            val installedInfo: PackageInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.getPackageInfo(
-                    appCtx.packageName,
-                    PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
-                )
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                @Suppress("DEPRECATION")
-                pm.getPackageInfo(appCtx.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
-            } else {
-                @Suppress("DEPRECATION")
-                pm.getPackageInfo(appCtx.packageName, PackageManager.GET_SIGNATURES)
-            }
+            val installedInfo = queryInstalledPackageInfo(pm, appCtx.packageName)
 
             if (PackageInfoCompat.getLongVersionCode(archiveInfo) <= PackageInfoCompat.getLongVersionCode(installedInfo)) {
                 apkFile.delete()
@@ -358,7 +508,7 @@ object VpnBridge {
             }
 
             if (!pm.canRequestPackageInstalls()) {
-                pendingApkInstallPath = apkFile.path
+                savePendingApkPath(appCtx, apkFile.path)
                 val permIntent = Intent(
                     Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                     Uri.parse("package:${appCtx.packageName}")
@@ -381,7 +531,15 @@ object VpnBridge {
                 return "permission_required"
             }
 
-            pendingApkInstallPath = null
+            val act = activityRef?.get()
+            if (act == null || act.isFinishing || act.isDestroyed) {
+                // Defer installer launch until Activity returns to foreground so Android 10-15 BAL
+                // never silently drops the package installer Intent.
+                savePendingApkPath(appCtx, apkFile.path)
+                return "permission_required"
+            }
+
+            clearPendingApkPath(appCtx)
             val apkUri = FileProvider.getUriForFile(
                 appCtx,
                 "${appCtx.packageName}.fileprovider",
@@ -390,10 +548,28 @@ object VpnBridge {
             val installIntent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(apkUri, "application/vnd.android.package-archive")
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            appCtx.startActivity(installIntent)
-            "launched"
+            val launched = AtomicBoolean(false)
+            val launchLatch = CountDownLatch(1)
+            act.runOnUiThread {
+                try {
+                    if (!act.isFinishing && !act.isDestroyed) {
+                        act.startActivity(installIntent)
+                        launched.set(true)
+                    }
+                } catch (e: Throwable) {
+                    Log.e(TAG, "Foreground APK installer launch failed", e)
+                } finally {
+                    launchLatch.countDown()
+                }
+            }
+            launchLatch.await(3, TimeUnit.SECONDS)
+            if (launched.get()) {
+                "launched"
+            } else {
+                savePendingApkPath(appCtx, apkFile.path)
+                "permission_required"
+            }
         } catch (e: Throwable) {
             Log.e(TAG, "installDownloadedApk failed", e)
             "error:${e.message ?: "Failed to launch Android package installer."}"
@@ -414,12 +590,38 @@ object VpnBridge {
                 type = mimeType.ifBlank { "application/octet-stream" }
                 putExtra(Intent.EXTRA_STREAM, uri)
                 putExtra(Intent.EXTRA_TITLE, target.name)
+                clipData = ClipData.newRawUri(target.name, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             val chooser = Intent.createChooser(send, target.name).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            appCtx.startActivity(chooser)
+            val act = activityRef?.get()
+            if (act != null && !act.isFinishing && !act.isDestroyed) {
+                val ok = AtomicBoolean(false)
+                val latch = CountDownLatch(1)
+                act.runOnUiThread {
+                    try {
+                        act.startActivity(chooser)
+                        ok.set(true)
+                    } catch (e: Throwable) {
+                        Log.w(TAG, "Foreground share chooser failed: ${e.message}")
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+                latch.await(3, TimeUnit.SECONDS)
+                if (!ok.get()) return false
+            } else {
+                chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                appCtx.startActivity(chooser)
+            }
+            clipboardScheduler.schedule({
+                try {
+                    if (target.exists()) target.delete()
+                } catch (_: Throwable) {
+                }
+            }, 15, TimeUnit.MINUTES)
             true
         } catch (e: Throwable) {
             Log.w(TAG, "shareExportedFile failed: ${e.message}")
@@ -427,31 +629,61 @@ object VpnBridge {
         }
     }
 
+    private fun generateClipboardNonce(): String {
+        val bytes = ByteArray(16)
+        secureRandom.nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
     @JvmStatic
     fun copySecretToClipboard(context: Context, secret: String, ttlSeconds: Int): Boolean {
         val appCtx = context.applicationContext
-        return try {
-            val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
-            val clip = ClipData.newPlainText("GPClient Open", secret)
+        val nonce = generateClipboardNonce()
+        val clip = ClipData.newPlainText("GPClient Open", secret)
+        clip.description.extras = PersistableBundle().apply {
+            putBoolean(EXTRA_IS_SENSITIVE_COMPAT, true)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                clip.description.extras = PersistableBundle().apply {
-                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            }
+            putString(CLIP_NONCE_KEY, nonce)
+        }
+        val ok = AtomicBoolean(false)
+        val writeAction = {
+            try {
+                val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                if (cm != null) {
+                    cm.setPrimaryClip(clip)
+                    ok.set(true)
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "copySecretToClipboard failed: ${e.message}")
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            writeAction()
+        } else {
+            val latch = CountDownLatch(1)
+            mainHandler.post {
+                try {
+                    writeAction()
+                } finally {
+                    latch.countDown()
                 }
             }
-            cm.setPrimaryClip(clip)
-            val delaySecs = ttlSeconds.coerceIn(5, 120).toLong()
-            synchronized(clipboardLock) {
-                clipboardClearTask?.cancel(false)
-                lastClipboardSecret = secret
-                clipboardClearTask = clipboardScheduler.schedule({
-                    clearSecretClipboardInternal(appCtx, secret)
-                }, delaySecs, TimeUnit.SECONDS)
-            }
-            true
-        } catch (e: Throwable) {
-            Log.w(TAG, "copySecretToClipboard failed: ${e.message}")
-            false
+            latch.await(2, TimeUnit.SECONDS)
         }
+        if (!ok.get()) return false
+
+        val delaySecs = ttlSeconds.coerceIn(5, 300).toLong()
+        synchronized(clipboardLock) {
+            clipboardClearTask?.cancel(false)
+            activeClipboardNonce = nonce
+            pendingClearNonce = null
+            clipboardClearTask = clipboardScheduler.schedule({
+                clearSecretClipboardByNonce(appCtx, nonce)
+            }, delaySecs, TimeUnit.SECONDS)
+        }
+        return true
     }
 
     @JvmStatic
@@ -460,27 +692,99 @@ object VpnBridge {
         val expected = synchronized(clipboardLock) {
             clipboardClearTask?.cancel(false)
             clipboardClearTask = null
-            val prev = lastClipboardSecret
-            lastClipboardSecret = null
+            val prev = activeClipboardNonce ?: pendingClearNonce
+            activeClipboardNonce = null
+            pendingClearNonce = null
             prev
         }
         if (expected != null) {
-            clearSecretClipboardInternal(appCtx, expected)
+            clearSecretClipboardByNonce(appCtx, expected)
         }
     }
 
-    private fun clearSecretClipboardInternal(appCtx: Context, expected: String) {
-        try {
-            val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-            val cur = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
-            if (cur == expected) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    cm.clearPrimaryClip()
+    fun onWindowFocusGained(activity: Activity) {
+        val appCtx = activity.applicationContext
+        val pending = synchronized(clipboardLock) {
+            val p = pendingClearNonce
+            pendingClearNonce = null
+            p
+        } ?: return
+        clearSecretClipboardByNonce(appCtx, pending)
+    }
+
+    private fun clearSecretClipboardByNonce(appCtx: Context, expectedNonce: String) {
+        mainHandler.post {
+            try {
+                val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    ?: return@post
+                // Inspect only ClipDescription extras (never reads primaryClip text -> zero Android 12+ toast).
+                val desc = cm.primaryClipDescription
+                if (desc != null) {
+                    val curNonce = desc.extras?.getString(CLIP_NONCE_KEY)
+                    if (curNonce != expectedNonce) {
+                        synchronized(clipboardLock) {
+                            if (activeClipboardNonce == expectedNonce) activeClipboardNonce = null
+                            if (pendingClearNonce == expectedNonce) pendingClearNonce = null
+                        }
+                        return@post
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        cm.clearPrimaryClip()
+                    } else {
+                        cm.setPrimaryClip(ClipData.newPlainText("", ""))
+                    }
+                    synchronized(clipboardLock) {
+                        if (activeClipboardNonce == expectedNonce) activeClipboardNonce = null
+                        if (pendingClearNonce == expectedNonce) pendingClearNonce = null
+                    }
                 } else {
-                    cm.setPrimaryClip(ClipData.newPlainText("", ""))
+                    // Android 10+ may hide primaryClipDescription while app is backgrounded.
+                    // Attempt clearPrimaryClip on API 28+ (OP_WRITE_CLIPBOARD); also defer retry on focus.
+                    var cleared = false
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        try {
+                            cm.clearPrimaryClip()
+                            cleared = !cm.hasPrimaryClip()
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    synchronized(clipboardLock) {
+                        if (cleared) {
+                            if (activeClipboardNonce == expectedNonce) activeClipboardNonce = null
+                            if (pendingClearNonce == expectedNonce) pendingClearNonce = null
+                        } else {
+                            pendingClearNonce = expectedNonce
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                synchronized(clipboardLock) {
+                    pendingClearNonce = expectedNonce
                 }
             }
-        } catch (_: Throwable) {
+        }
+    }
+
+    private fun ensureNotificationPermission(act: Activity?) {
+        if (act == null || act.isFinishing || act.isDestroyed) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (ContextCompat.checkSelfPermission(act, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        if (!notifPermissionRequested.compareAndSet(false, true)) return
+        act.runOnUiThread {
+            try {
+                if (!act.isFinishing && !act.isDestroyed) {
+                    ActivityCompat.requestPermissions(
+                        act,
+                        arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                        REQ_POST_NOTIFICATIONS
+                    )
+                }
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -686,6 +990,10 @@ object VpnBridge {
                         return@synchronized -1
                     }
                 }
+
+                // Request POST_NOTIFICATIONS right before starting the foreground VPN service
+                // (never in MainActivity.onCreate, where it would dismiss launch BiometricPrompt).
+                ensureNotificationPermission(activityRef?.get())
 
                 val latch = CountDownLatch(1)
                 val staleFd = synchronized(pfdLock) {
