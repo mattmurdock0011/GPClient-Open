@@ -4825,14 +4825,10 @@ fn is_trusted_csd_wrapper(raw: &str) -> bool {
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if matches!(
+        !(matches!(
             fname.as_str(),
             "sh" | "bash" | "dash" | "zsh" | "ksh" | "csh" | "tcsh" | "env" | "perl" | "ruby" | "osascript" | "awk" | "node"
-        ) || fname.starts_with("python")
-        {
-            return false;
-        }
-        true
+        ) || fname.starts_with("python"))
     }
 }
 
